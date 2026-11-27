@@ -11,6 +11,7 @@ import heapq
 import json
 import math
 import operator
+import os
 import queue
 import shutil
 import struct
@@ -95,8 +96,39 @@ _SCHED_STRUCT = struct.Struct("<QI")  # 12 bytes/batch: (id_offset, count)
 assert _SCHED_STRUCT.size == 12
 _SCHED_DTYPE = np.dtype([("id_offset", "<u8"), ("count", "<u4")])
 assert _SCHED_DTYPE.itemsize == _SCHED_STRUCT.size
+_RUN_META_STRUCT = struct.Struct("<QQ")  # 16 bytes/run: (offset_u64, byte_len_u64)
+assert _RUN_META_STRUCT.size == 16
 _ID_SIZE = 4  # <u4 round index in ids.bin
+UINT32_MAX: int = 0xFFFF_FFFF  # 4,294,967,295
+MAX_BC_ROUND_ID: int = UINT32_MAX
+MAX_BC_ROUNDS: int = UINT32_MAX
 _SENTINEL = object()
+
+
+def _validate_bc_round_capacity(count: int, *, context: str = "num_rounds") -> int:
+    """Enforce uint32 Round ID limit (0 .. MAX_BC_ROUNDS inclusive) fail-closed."""
+    if isinstance(count, bool):
+        raise ValueError(f"{context} must be an integer, got bool.")
+    val = int(count)
+    if val < 0 or val > MAX_BC_ROUNDS:
+        raise ValueError(
+            f"{context}={val} exceeds supported uint32 BC dataset capacity [0, {MAX_BC_ROUNDS}]."
+        )
+    return val
+
+
+def _checked_u32_round_ids(rids: np.ndarray) -> np.ndarray:
+    """Validate integer round IDs fit in uint32 without silent overflow before casting."""
+    if rids.dtype.kind not in ("i", "u"):
+        raise ValueError(f"Expected integer round_id array, got dtype={rids.dtype}.")
+    if rids.size > 0:
+        if rids.dtype.kind == "i" and bool((rids < 0).any()):
+            raise ValueError("Round ID cannot be negative.")
+        if bool((rids > np.uint64(MAX_BC_ROUND_ID)).any()):
+            raise ValueError(
+                f"Round ID exceeds MAX_BC_ROUND_ID={MAX_BC_ROUND_ID} (uint32 limit)."
+            )
+    return rids.astype("<u4", copy=False)
 
 _SM_C0 = np.uint64(0x9E3779B97F4A7C15)
 _SM_C1 = np.uint64(0xBF58476D1CE4E5B9)
@@ -387,39 +419,45 @@ def _unpack_round_record(
     }
 
 
-def _iter_run_records(
+def _iter_run_slice(
     fp: Any,
+    offset: int,
+    byte_len: int,
     dtype: np.dtype[Any],
     sort_fields: tuple[str, ...],
     chunk_records: int,
 ) -> Iterator[tuple[Any, bytes]]:
     rec_size = dtype.itemsize
+    if byte_len < 0 or byte_len % rec_size != 0:
+        raise RuntimeError(
+            f"Corrupt external merge run slice byte_len={byte_len} (rec_size={rec_size})."
+        )
+    if byte_len == 0:
+        return
+    fp.seek(offset)
+    remaining = int(byte_len)
     chunk_bytes = max(1, int(chunk_records)) * rec_size
-    if len(sort_fields) == 1:
-        f0 = sort_fields[0]
-        while True:
-            raw = fp.read(chunk_bytes)
-            if not raw:
-                break
-            arr = np.frombuffer(raw, dtype=dtype)
-            keys = arr[f0].tolist()
-            mv = memoryview(raw)
-            for idx, k0 in enumerate(keys):
-                yield k0, bytes(mv[idx * rec_size : (idx + 1) * rec_size])
-    elif len(sort_fields) == 2:
-        f0, f1 = sort_fields
-        while True:
-            raw = fp.read(chunk_bytes)
-            if not raw:
-                break
-            arr = np.frombuffer(raw, dtype=dtype)
-            k0s = arr[f0].tolist()
-            k1s = arr[f1].tolist()
-            mv = memoryview(raw)
-            for idx, (k0, k1) in enumerate(zip(k0s, k1s, strict=True)):
-                yield (k0, k1), bytes(mv[idx * rec_size : (idx + 1) * rec_size])
-    else:
-        raise ValueError(f"Unsupported sort_fields arity {len(sort_fields)}: {sort_fields}.")
+    arity = len(sort_fields)
+    if arity not in (1, 2):
+        raise ValueError(f"Unsupported sort_fields arity {arity}: {sort_fields}.")
+    while remaining > 0:
+        to_read = min(chunk_bytes, remaining)
+        raw = fp.read(to_read)
+        if not raw or len(raw) % rec_size != 0:
+            raise RuntimeError(
+                f"Truncated external merge run slice on disk at offset={offset}: "
+                f"expected {to_read} bytes, got {len(raw) if raw else 0}."
+            )
+        remaining -= len(raw)
+        arr = np.frombuffer(raw, dtype=dtype)
+        n_recs = len(raw) // rec_size
+        if arity == 1:
+            keys = arr[sort_fields[0]].tolist()
+        else:
+            keys = zip(arr[sort_fields[0]].tolist(), arr[sort_fields[1]].tolist(), strict=True)
+        for idx, k in enumerate(keys):
+            base = idx * rec_size
+            yield k, raw[base : base + rec_size]
 
 
 def _external_merge_sorted_runs(
@@ -433,71 +471,157 @@ def _external_merge_sorted_runs(
     run_prefix: str = "run",
     emit_fn: Callable[[Iterator[bytes]], None],
 ) -> None:
-    """External fixed-fan-in multi-pass merge sort keeping open FDs <= max_fan_in + 1."""
+    """Strict O(1)-RAM external fixed-fan-in multi-pass merge sort using disk-backed Run manifests."""
     if max_fan_in < 2:
         raise ValueError(f"max_fan_in must be >= 2, got {max_fan_in}.")
     rec_size = dtype.itemsize
     run_chunk_bytes = max(1, int(run_records)) * rec_size
-    runs: list[Path] = []
+    flush_bytes = 64 * 1024
+    read_recs = max(16, min(512, (256 * 1024) // max(1, max_fan_in * rec_size)))
     work_dir.mkdir(parents=True, exist_ok=True)
     key_get = operator.itemgetter(0)
-    try:
-        with unsorted_path.open("rb") as ufp:
-            run_idx = 0
-            while True:
-                raw = ufp.read(run_chunk_bytes)
-                if not raw:
-                    break
-                rarr = np.frombuffer(raw, dtype=dtype).copy()
-                rarr.sort(order=list(sort_fields))
-                if run_idx == 0 and (len(raw) < run_chunk_bytes or ufp.peek(1) == b""):
-                    emit_fn(iter((rarr.tobytes(),)))
-                    return
-                rpath = work_dir / f"{run_prefix}_p0_{run_idx:06d}.bin"
-                rarr.tofile(rpath)
-                del rarr, raw
-                runs.append(rpath)
-                run_idx += 1
+
+    def _cleanup_prefix_files() -> None:
         unsorted_path.unlink(missing_ok=True)
-        if not runs:
+        if not work_dir.is_dir():
+            return
+        prefix_tag = f"{run_prefix}_"
+        with os.scandir(work_dir) as it:
+            for entry in it:
+                if entry.name.startswith(prefix_tag):
+                    try:
+                        os.unlink(entry.path)
+                    except FileNotFoundError:
+                        pass
+
+    cur_dat: Path | None = None
+    cur_man: Path | None = None
+    try:
+        single_chunk_arr: np.ndarray | None = None
+        p0_dat = work_dir / f"{run_prefix}_p0.dat"
+        p0_man = work_dir / f"{run_prefix}_manifest_p0.bin"
+        num_runs = 0
+        p0_off = 0
+        with unsorted_path.open("rb") as ufp:
+            dat_fp: Any = None
+            man_fp: Any = None
+            try:
+                while True:
+                    raw = ufp.read(run_chunk_bytes)
+                    if not raw:
+                        break
+                    if len(raw) % rec_size != 0:
+                        raise RuntimeError(
+                            f"Corrupt unsorted record file {unsorted_path}: size {len(raw)} not divisible by {rec_size}."
+                        )
+                    rarr = np.frombuffer(raw, dtype=dtype).copy()
+                    del raw
+                    rarr.sort(order=list(sort_fields), kind="mergesort")
+                    run_nbytes = int(rarr.shape[0]) * rec_size
+                    if num_runs == 0 and (run_nbytes < run_chunk_bytes or not ufp.peek(1)):
+                        single_chunk_arr = rarr
+                        break
+                    if dat_fp is None:
+                        dat_fp = p0_dat.open("wb")
+                        man_fp = p0_man.open("wb")
+                        cur_dat = p0_dat
+                        cur_man = p0_man
+                    rarr.tofile(dat_fp)
+                    man_fp.write(_RUN_META_STRUCT.pack(p0_off, run_nbytes))
+                    del rarr
+                    p0_off += run_nbytes
+                    num_runs += 1
+            finally:
+                for fp in (man_fp, dat_fp):
+                    if fp is not None:
+                        fp.close()
+
+        unsorted_path.unlink(missing_ok=True)
+
+        if single_chunk_arr is not None:
+            raw_bytes = single_chunk_arr.tobytes()
+            del single_chunk_arr
+
+            def _single_chunk_iter() -> Iterator[bytes]:
+                mv = memoryview(raw_bytes)
+                for off in range(0, len(raw_bytes), flush_bytes):
+                    yield bytes(mv[off : off + flush_bytes])
+
+            gen = _single_chunk_iter()
+            try:
+                emit_fn(gen)
+            finally:
+                gen.close()
+            return
+
+        if num_runs == 0 or cur_dat is None or cur_man is None:
             emit_fn(iter(()))
             return
 
-        read_recs = max(16, min(512, (256 * 1024) // max(1, max_fan_in * rec_size)))
-        flush_bytes = 64 * 1024
         pass_idx = 1
-        while len(runs) > max_fan_in:
-            next_runs: list[Path] = []
-            for g_idx in range(0, len(runs), max_fan_in):
-                group = runs[g_idx : g_idx + max_fan_in]
-                if len(group) == 1:
-                    next_runs.append(group[0])
-                    continue
-                out_path = work_dir / f"{run_prefix}_p{pass_idx}_{len(next_runs):06d}.bin"
+        while num_runs > max_fan_in:
+            nxt_dat = work_dir / f"{run_prefix}_p{pass_idx}.dat"
+            nxt_man = work_dir / f"{run_prefix}_manifest_p{pass_idx}.bin"
+            nxt_dat.unlink(missing_ok=True)
+            nxt_man.unlink(missing_ok=True)
+            out_offset = 0
+            next_num_runs = 0
+            for g_idx in range(0, num_runs, max_fan_in):
+                take = min(max_fan_in, num_runs - g_idx)
+                with cur_man.open("rb") as mfp:
+                    mfp.seek(g_idx * _RUN_META_STRUCT.size)
+                    man_bytes = mfp.read(take * _RUN_META_STRUCT.size)
+                if len(man_bytes) != take * _RUN_META_STRUCT.size:
+                    raise RuntimeError(f"Truncated external merge manifest {cur_man}.")
+                group_slices = list(_RUN_META_STRUCT.iter_unpack(man_bytes))
+
+                written_bytes = 0
                 with contextlib.ExitStack() as stack:
-                    fps = [stack.enter_context(rp.open("rb")) for rp in group]
-                    out_fp = stack.enter_context(out_path.open("wb"))
-                    iters = [_iter_run_records(fp, dtype, sort_fields, read_recs) for fp in fps]
+                    fps = [stack.enter_context(cur_dat.open("rb")) for _ in range(take)]
+                    out_fp = stack.enter_context(nxt_dat.open("ab"))
+                    iters = [
+                        _iter_run_slice(fp, off, blen, dtype, sort_fields, read_recs)
+                        for fp, (off, blen) in zip(fps, group_slices, strict=True)
+                    ]
                     out_buf: list[bytes] = []
-                    out_bytes = 0
+                    out_buf_bytes = 0
                     for _k, rec_bytes in heapq.merge(*iters, key=key_get):
                         out_buf.append(rec_bytes)
-                        out_bytes += rec_size
-                        if out_bytes >= flush_bytes:
+                        out_buf_bytes += rec_size
+                        written_bytes += rec_size
+                        if out_buf_bytes >= flush_bytes:
                             out_fp.writelines(out_buf)
                             out_buf.clear()
-                            out_bytes = 0
+                            out_buf_bytes = 0
                     if out_buf:
                         out_fp.writelines(out_buf)
-                for rp in group:
-                    rp.unlink(missing_ok=True)
-                next_runs.append(out_path)
-            runs = next_runs
+                        out_buf.clear()
+
+                with nxt_man.open("ab") as nmfp:
+                    nmfp.write(_RUN_META_STRUCT.pack(out_offset, written_bytes))
+                out_offset += written_bytes
+                next_num_runs += 1
+
+            cur_dat.unlink(missing_ok=True)
+            cur_man.unlink(missing_ok=True)
+            cur_dat = nxt_dat
+            cur_man = nxt_man
+            num_runs = next_num_runs
             pass_idx += 1
 
+        with cur_man.open("rb") as mfp:
+            man_bytes = mfp.read(num_runs * _RUN_META_STRUCT.size)
+        if len(man_bytes) != num_runs * _RUN_META_STRUCT.size:
+            raise RuntimeError(f"Truncated final external merge manifest {cur_man}.")
+        final_slices = list(_RUN_META_STRUCT.iter_unpack(man_bytes))
+        cur_man.unlink(missing_ok=True)
+
         with contextlib.ExitStack() as stack:
-            fps = [stack.enter_context(rp.open("rb")) for rp in runs]
-            iters = [_iter_run_records(fp, dtype, sort_fields, read_recs) for fp in fps]
+            fps = [stack.enter_context(cur_dat.open("rb")) for _ in range(num_runs)]
+            iters = [
+                _iter_run_slice(fp, off, blen, dtype, sort_fields, read_recs)
+                for fp, (off, blen) in zip(fps, final_slices, strict=True)
+            ]
 
             def _chunked_merged() -> Iterator[bytes]:
                 buf: list[bytes] = []
@@ -512,11 +636,83 @@ def _external_merge_sorted_runs(
                 if buf:
                     yield b"".join(buf)
 
-            emit_fn(_chunked_merged())
+            gen = _chunked_merged()
+            try:
+                emit_fn(gen)
+            finally:
+                gen.close()
     finally:
-        unsorted_path.unlink(missing_ok=True)
-        for rp in runs:
-            rp.unlink(missing_ok=True)
+        _cleanup_prefix_files()
+
+
+def _close_handle_pair(pair: tuple[Any, Any]) -> None:
+    for fp in pair:
+        try:
+            fp.close()
+        except Exception:
+            pass
+
+
+def _cleanup_tracked_handles(
+    handles: dict[int, tuple[Any, Any]],
+    temp_dir: tempfile.TemporaryDirectory[str] | None,
+) -> None:
+    for pair in list(handles.values()):
+        _close_handle_pair(pair)
+    handles.clear()
+    if temp_dir is not None:
+        temp_dir.cleanup()
+
+
+def _close_current_thread_pair(
+    handles: dict[int, tuple[Any, Any]],
+    lock: threading.Lock,
+    tls: threading.local,
+) -> None:
+    pair = getattr(tls, "pair", None)
+    if pair is None:
+        return
+    tls.pair = None
+    with lock:
+        handles.pop(id(pair), None)
+    _close_handle_pair(pair)
+
+
+def _get_or_open_tls_pair(
+    path_a: Path,
+    path_b: Path,
+    *,
+    handles: dict[int, tuple[Any, Any]],
+    lock: threading.Lock,
+    tls: threading.local,
+    is_closed_fn: Callable[[], bool],
+    closed_err: str,
+) -> tuple[Any, Any]:
+    if is_closed_fn():
+        raise RuntimeError(closed_err)
+    pair = getattr(tls, "pair", None)
+    if pair is not None:
+        if not pair[0].closed and not pair[1].closed:
+            return pair
+        _close_current_thread_pair(handles, lock, tls)
+
+    fa = path_a.open("rb")
+    try:
+        fb = path_b.open("rb")
+    except BaseException:
+        try:
+            fa.close()
+        except Exception:
+            pass
+        raise
+    new_pair = (fa, fb)
+    with lock:
+        if is_closed_fn():
+            _close_handle_pair(new_pair)
+            raise RuntimeError(closed_err)
+        handles[id(new_pair)] = new_pair
+        tls.pair = new_pair
+    return new_pair
 
 
 class DiskLengthBucketBatchSampler:
@@ -571,8 +767,31 @@ class DiskLengthBucketBatchSampler:
             raise ValueError(f"Invalid distributed sampler coordinates rank={rank}, world_size={world_size}.")
 
         self.index_path = Path(index_path)
-        self.num_items = int(num_items)
+        self.num_items = _validate_bc_round_capacity(
+            num_items, context="DiskLengthBucketBatchSampler.num_items"
+        )
         self.batch_size = int(batch_size)
+        if self.batch_size > MAX_BC_ROUNDS:
+            raise ValueError(
+                f"batch_size={self.batch_size} exceeds MAX_BC_ROUNDS={MAX_BC_ROUNDS}."
+            )
+        if not self.index_path.is_file():
+            raise FileNotFoundError(f"BC index file does not exist: {self.index_path}")
+        idx_size = int(self.index_path.stat().st_size)
+        if idx_size % _INDEX_STRUCT.size != 0:
+            raise ValueError(
+                f"Corrupt BC index file {self.index_path}: byte size {idx_size} "
+                f"is not divisible by {_INDEX_STRUCT.size}."
+            )
+        idx_records = _validate_bc_round_capacity(
+            idx_size // _INDEX_STRUCT.size,
+            context="DiskLengthBucketBatchSampler index record count",
+        )
+        if idx_records != self.num_items:
+            raise ValueError(
+                f"BC index record count ({idx_records}) != num_items ({self.num_items}) "
+                f"for {self.index_path}."
+            )
         self.seed = int(seed)
         self.bucket_mult = int(bucket_mult)
         self.rank = int(rank)
@@ -613,8 +832,11 @@ class DiskLengthBucketBatchSampler:
 
         self._tls = threading.local()
         self._handles_lock = threading.Lock()
-        self._all_handles: list[tuple[Any, Any]] = []
-        self._finalizer = weakref.finalize(self, self._cleanup_resources, self._all_handles, self._temp_dir)
+        self._all_handles: dict[int, tuple[Any, Any]] = {}
+        self._closed: bool = False
+        self._finalizer = weakref.finalize(
+            self, _cleanup_tracked_handles, self._all_handles, self._temp_dir
+        )
 
         self.epoch: int = 0
         self.cursor: int = 0
@@ -628,31 +850,24 @@ class DiskLengthBucketBatchSampler:
 
     @staticmethod
     def _cleanup_resources(
-        handles: list[tuple[Any, Any]],
+        handles: dict[int, tuple[Any, Any]],
         temp_dir: tempfile.TemporaryDirectory[str] | None,
     ) -> None:
-        for sfp, ifp in handles:
-            for fp in (sfp, ifp):
-                try:
-                    fp.close()
-                except Exception:
-                    pass
-        handles.clear()
-        if temp_dir is not None:
-            temp_dir.cleanup()
+        _cleanup_tracked_handles(handles, temp_dir)
+
+    def close_thread_readers(self) -> None:
+        """Close and unregister only the calling thread's schedule/id file handles."""
+        _close_current_thread_pair(self._all_handles, self._handles_lock, self._tls)
 
     def close_readers(self) -> None:
         with self._handles_lock:
-            for sfp, ifp in self._all_handles:
-                for fp in (sfp, ifp):
-                    try:
-                        fp.close()
-                    except Exception:
-                        pass
+            for pair in list(self._all_handles.values()):
+                _close_handle_pair(pair)
             self._all_handles.clear()
         self._tls = threading.local()
 
     def close(self) -> None:
+        self._closed = True
         self.close_readers()
         self._finalizer()
 
@@ -797,7 +1012,7 @@ class DiskLengthBucketBatchSampler:
                             )
                             rec_arr = np.empty((cnt,), dtype=_PART_REC_DTYPE)
                             rec_arr["key"] = keys
-                            rec_arr["round_id"] = rids.astype(np.uint32, copy=False)
+                            rec_arr["round_id"] = _checked_u32_round_ids(rids)
                             rec_arr["ev_len"] = ev_lens
                             rec_arr["pad"] = np.uint16(0)
 
@@ -910,7 +1125,7 @@ class DiskLengthBucketBatchSampler:
             def _emit_batch_slice(sl: np.ndarray, ids_fp: Any, ub_fp: Any) -> None:
                 nonlocal id_offset, total_batches, ids_buf_bytes
                 cnt_b = int(sl.shape[0])
-                id_bytes = sl["round_id"].astype("<u4", copy=False).tobytes()
+                id_bytes = _checked_u32_round_ids(sl["round_id"]).tobytes()
                 ids_buf.append(id_bytes)
                 ids_buf_bytes += len(id_bytes)
                 if ids_buf_bytes >= 262144:
@@ -1043,16 +1258,16 @@ class DiskLengthBucketBatchSampler:
         self._build_epoch_schedule_disk(self.epoch)
 
     def _get_thread_handles(self) -> tuple[Any, Any]:
-        pair = getattr(self._tls, "pair", None)
-        if pair is None:
-            assert self._sched_path is not None and self._ids_path is not None
-            sfp = self._sched_path.open("rb")
-            ifp = self._ids_path.open("rb")
-            pair = (sfp, ifp)
-            self._tls.pair = pair
-            with self._handles_lock:
-                self._all_handles.append(pair)
-        return pair
+        assert self._sched_path is not None and self._ids_path is not None
+        return _get_or_open_tls_pair(
+            self._sched_path,
+            self._ids_path,
+            handles=self._all_handles,
+            lock=self._handles_lock,
+            tls=self._tls,
+            is_closed_fn=lambda: self._closed,
+            closed_err="DiskLengthBucketBatchSampler is closed.",
+        )
 
     def get_rank_batch(self, pos: int) -> tuple[list[int], float]:
         """Seek a single batch by local rank cursor position in O(1) RAM."""
@@ -1177,6 +1392,8 @@ class SpoolingRoundBCDataSource:
             raise ValueError("num_hash_buckets must be >= 1.")
         if max_bucket_bytes < 512:
             raise ValueError("max_bucket_bytes must be >= 512.")
+        if max_rounds is not None:
+            max_rounds = _validate_bc_round_capacity(max_rounds, context="max_rounds")
 
         self.source_files = _resolve_bc_source_files(source)
         self.num_hash_buckets = int(num_hash_buckets)
@@ -1242,8 +1459,11 @@ class SpoolingRoundBCDataSource:
 
         self._tls = threading.local()
         self._handles_lock = threading.Lock()
-        self._all_handles: list[tuple[Any, Any]] = []
-        self._finalizer = weakref.finalize(self, self._cleanup_resources, self._all_handles, self._temp_dir)
+        self._all_handles: dict[int, tuple[Any, Any]] = {}
+        self._closed: bool = False
+        self._finalizer = weakref.finalize(
+            self, _cleanup_tracked_handles, self._all_handles, self._temp_dir
+        )
 
         if is_ddp and dist.get_world_size() > 1:
             rank = dist.get_rank()
@@ -1317,18 +1537,10 @@ class SpoolingRoundBCDataSource:
 
     @staticmethod
     def _cleanup_resources(
-        handles: list[tuple[Any, Any]],
+        handles: dict[int, tuple[Any, Any]],
         temp_dir: tempfile.TemporaryDirectory[str] | None,
     ) -> None:
-        for idx_fp, rds_fp in handles:
-            for fp in (idx_fp, rds_fp):
-                try:
-                    fp.close()
-                except Exception:
-                    pass
-        handles.clear()
-        if temp_dir is not None:
-            temp_dir.cleanup()
+        _cleanup_tracked_handles(handles, temp_dir)
 
     def _try_load_cached_meta(self) -> bool:
         if not (self.meta_path.is_file() and self.index_path.is_file() and self.rounds_path.is_file()):
@@ -1339,6 +1551,11 @@ class SpoolingRoundBCDataSource:
             return False
         if meta.get("format") != "kanachan_bc_round_spool_v3":
             return False
+        if "num_rounds" not in meta:
+            return False
+        n_rounds = _validate_bc_round_capacity(
+            int(meta["num_rounds"]), context="cached meta num_rounds"
+        )
         if not meta.get("ordered_sample_sha256"):
             return False
         if meta.get("source_data_sha256") != self.source_data_sha256:
@@ -1357,7 +1574,6 @@ class SpoolingRoundBCDataSource:
             if meta.get(key) != cur_val:
                 return False
 
-        n_rounds = int(meta["num_rounds"])
         exp_idx_bytes = int(meta["index_bytes"])
         exp_rds_bytes = int(meta["rounds_bytes"])
         if exp_idx_bytes != n_rounds * _INDEX_STRUCT.size:
@@ -1493,6 +1709,10 @@ class SpoolingRoundBCDataSource:
                         for rec in arr:
                             if limit is not None and num_rounds_total >= limit:
                                 break
+                            if num_rounds_total >= MAX_BC_ROUNDS:
+                                raise ValueError(
+                                    f"BC source exceeds MAX_BC_ROUNDS={MAX_BC_ROUNDS} (uint32 round ID limit)."
+                                )
                             idx_b = rec["idx_bytes"].tobytes()
                             rec_sha_b = rec["rec_sha256"].tobytes()
                             idx_fp.write(idx_b)
@@ -1599,28 +1819,29 @@ class SpoolingRoundBCDataSource:
                 yield from arr["ev_len"].tolist()
 
     def _get_thread_readers(self) -> tuple[Any, Any]:
-        pair = getattr(self._tls, "pair", None)
-        if pair is None:
-            idx_fp = self.index_path.open("rb")
-            rds_fp = self.rounds_path.open("rb")
-            pair = (idx_fp, rds_fp)
-            self._tls.pair = pair
-            with self._handles_lock:
-                self._all_handles.append(pair)
-        return pair
+        return _get_or_open_tls_pair(
+            self.index_path,
+            self.rounds_path,
+            handles=self._all_handles,
+            lock=self._handles_lock,
+            tls=self._tls,
+            is_closed_fn=lambda: self._closed,
+            closed_err="SpoolingRoundBCDataSource is closed.",
+        )
+
+    def close_thread_readers(self) -> None:
+        """Close and unregister only the calling thread's index/rounds file handles."""
+        _close_current_thread_pair(self._all_handles, self._handles_lock, self._tls)
 
     def close_readers(self) -> None:
         with self._handles_lock:
-            for idx_fp, rds_fp in self._all_handles:
-                for fp in (idx_fp, rds_fp):
-                    try:
-                        fp.close()
-                    except Exception:
-                        pass
+            for pair in list(self._all_handles.values()):
+                _close_handle_pair(pair)
             self._all_handles.clear()
         self._tls = threading.local()
 
     def close(self) -> None:
+        self._closed = True
         self.close_readers()
         self._finalizer()
 
@@ -1730,6 +1951,7 @@ class BoundedRoundPrefetcher:
         suit_perm_seed: int | None = None,
         epoch: int = 0,
         num_workers: int = 1,
+        sampler: Any | None = None,
     ) -> None:
         from kanachan.training.bc.trajectory_v2 import collate_round_batch
 
@@ -1737,7 +1959,14 @@ class BoundedRoundPrefetcher:
             raise ValueError("max_prefetch must be >= 1.")
         if num_workers < 1:
             raise ValueError("num_workers must be >= 1.")
+        if sampler is None:
+            gi_frame = getattr(indexed_batches, "gi_frame", None)
+            if gi_frame is not None:
+                cand = gi_frame.f_locals.get("self")
+                if cand is not None and hasattr(cand, "close_thread_readers"):
+                    sampler = cand
         self._source = source
+        self._sampler = sampler
         self._indexed_batches = indexed_batches
         self._collate = collate_round_batch
         self._suit_perm_seed = suit_perm_seed
@@ -1746,8 +1975,20 @@ class BoundedRoundPrefetcher:
         self._max_prefetch = int(max_prefetch)
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=self._max_prefetch)
         self._stop = threading.Event()
+        self._error_lock = threading.Lock()
+        self._worker_error: BaseException | None = None
+        self._error_raised: bool = False
+        self._closed: bool = False
         self._thread = threading.Thread(target=self._run, name="bc-v2-prefetch", daemon=True)
         self._thread.start()
+
+    def _release_current_thread_readers(self) -> None:
+        for obj in (self._source, self._sampler):
+            if obj is not None and hasattr(obj, "close_thread_readers"):
+                try:
+                    obj.close_thread_readers()
+                except Exception:
+                    pass
 
     def _put_respecting_stop(self, item: Any) -> bool:
         while not self._stop.is_set():
@@ -1781,71 +2022,152 @@ class BoundedRoundPrefetcher:
         return int(cursor_pos), batch_cpu
 
     def _run(self) -> None:
+        it: Any = None
         try:
+            it = iter(self._indexed_batches)
             if self._num_workers == 1:
-                for cursor_pos, idxs, weight in self._indexed_batches:
+                for cursor_pos, idxs, weight in it:
                     if self._stop.is_set():
                         break
                     pos, batch_cpu = self._fetch_and_collate(cursor_pos, idxs, weight)
                     if not self._put_respecting_stop(("ok", pos, batch_cpu)):
                         break
             else:
+                from collections import deque
                 from concurrent.futures import ThreadPoolExecutor
 
                 max_in_flight = max(self._num_workers, min(self._max_prefetch, self._num_workers * 2))
-                it = iter(self._indexed_batches)
-                in_flight: deque_t[Any]
-                from collections import deque
-
-                in_flight = deque()
+                in_flight: deque[Any] = deque()
                 with ThreadPoolExecutor(max_workers=self._num_workers, thread_name_prefix="bc-v2-w") as pool:
-                    exhausted = False
-                    while not self._stop.is_set():
-                        while not exhausted and len(in_flight) < max_in_flight:
-                            item = next(it, None)
-                            if item is None:
-                                exhausted = True
+                    try:
+                        exhausted = False
+                        while not self._stop.is_set():
+                            while not exhausted and not self._stop.is_set() and len(in_flight) < max_in_flight:
+                                item = next(it, None)
+                                if item is None:
+                                    exhausted = True
+                                    break
+                                in_flight.append(pool.submit(self._fetch_and_collate, *item))
+                            if not in_flight or self._stop.is_set():
                                 break
-                            in_flight.append(pool.submit(self._fetch_and_collate, *item))
-                        if not in_flight:
-                            break
-                        fut = in_flight.popleft()
-                        pos, batch_cpu = fut.result()
-                        if not self._put_respecting_stop(("ok", pos, batch_cpu)):
-                            break
-            self._put_respecting_stop(_SENTINEL)
+                            fut = in_flight.popleft()
+                            pos, batch_cpu = fut.result()
+                            if not self._put_respecting_stop(("ok", pos, batch_cpu)):
+                                break
+                    finally:
+                        pending_futs = list(in_flight)
+                        in_flight.clear()
+                        for fut in pending_futs:
+                            fut.cancel()
+                        for fut in pending_futs:
+                            try:
+                                fut.result()
+                            except BaseException:
+                                pass
+                        cleanup_barrier = threading.Barrier(self._num_workers)
+
+                        def _cleanup_worker_tls() -> None:
+                            try:
+                                cleanup_barrier.wait(timeout=5.0)
+                            except threading.BrokenBarrierError:
+                                pass
+                            finally:
+                                self._release_current_thread_readers()
+
+                        cleanup_futs = [pool.submit(_cleanup_worker_tls) for _ in range(self._num_workers)]
+                        for cf in cleanup_futs:
+                            try:
+                                cf.result()
+                            except BaseException:
+                                pass
+            if not self._stop.is_set():
+                self._put_respecting_stop(_SENTINEL)
         except BaseException as exc:  # noqa: BLE001
-            self._put_respecting_stop(("err", exc))
+            if not self._stop.is_set():
+                with self._error_lock:
+                    if self._worker_error is None:
+                        self._worker_error = exc
+                self._put_respecting_stop(("err", exc))
+        finally:
+            if it is not None and hasattr(it, "close"):
+                try:
+                    it.close()
+                except Exception:
+                    pass
+            self._release_current_thread_readers()
+
+    def _join_worker(self) -> None:
+        while self._thread.is_alive():
+            while True:
+                try:
+                    item = self._queue.get_nowait()
+                    if isinstance(item, tuple) and item[0] == "err":
+                        with self._error_lock:
+                            if self._worker_error is None:
+                                self._worker_error = item[1]
+                except queue.Empty:
+                    break
+            if threading.current_thread() is self._thread:
+                break
+            self._thread.join(timeout=0.02)
+        if threading.current_thread() is not self._thread:
+            self._thread.join()
 
     def __iter__(self) -> Iterator[tuple[int, dict[str, Tensor]]]:
         while True:
             item = self._queue.get()
             if item is _SENTINEL:
+                self._join_worker()
+                with self._error_lock:
+                    err = self._worker_error
+                if err is not None:
+                    self._error_raised = True
+                    raise err
                 return
             tag = item[0]
             if tag == "err":
-                raise item[1]
+                err = item[1]
+                with self._error_lock:
+                    if self._worker_error is None:
+                        self._worker_error = err
+                self._stop.set()
+                self._join_worker()
+                self._error_raised = True
+                raise err
             yield int(item[1]), item[2]
 
-    def close(self) -> None:
+    def close(self, *, raise_worker_error: bool = True) -> None:
         self._stop.set()
+        self._join_worker()
         while True:
             try:
-                self._queue.get_nowait()
+                item = self._queue.get_nowait()
+                if isinstance(item, tuple) and item[0] == "err":
+                    with self._error_lock:
+                        if self._worker_error is None:
+                            self._worker_error = item[1]
             except queue.Empty:
                 break
-        if self._thread.is_alive():
-            self._thread.join(timeout=2.0)
+        self._closed = True
+        if raise_worker_error and not self._error_raised:
+            with self._error_lock:
+                err = self._worker_error
+            if err is not None:
+                self._error_raised = True
+                raise err
 
     def __enter__(self) -> BoundedRoundPrefetcher:
         return self
 
-    def __exit__(self, *_exc: object) -> None:
-        self.close()
+    def __exit__(self, exc_type: Any, *_exc: object) -> None:
+        self.close(raise_worker_error=(exc_type is None and not self._error_raised))
 
 
 __all__ = [
     "BoundedRoundPrefetcher",
     "DiskLengthBucketBatchSampler",
+    "MAX_BC_ROUNDS",
+    "MAX_BC_ROUND_ID",
     "SpoolingRoundBCDataSource",
+    "UINT32_MAX",
 ]

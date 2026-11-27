@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import ast
 import builtins
+import ctypes
 from dataclasses import is_dataclass
 import errno
+import gc
 import gzip
 import hashlib
 import io
+import json
 import os
 import random
 import re
@@ -22,7 +25,9 @@ import tracemalloc
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest import mock
 
+import numpy as np
 import torch
 import torch.distributed as dist
 from tensordict import TensorDict
@@ -45,8 +50,16 @@ from kanachan.nn.structured_iql import JointStructuredIQLModule
 from kanachan.structured_v2 import OFFSETS_136, PAD_ACTION_ID
 import kanachan.training.bc.streaming_v2 as bc_streaming_mod
 from kanachan.training.bc.streaming_v2 import (
+    BoundedRoundPrefetcher,
     DiskLengthBucketBatchSampler,
+    MAX_BC_ROUND_ID,
+    MAX_BC_ROUNDS,
     SpoolingRoundBCDataSource,
+    UINT32_MAX,
+    _checked_u32_round_ids,
+    _external_merge_sorted_runs,
+    _splitmix64_u64_vec,
+    _validate_bc_round_capacity,
 )
 from kanachan.training.bc.trajectory_v2 import (
     LengthBucketBatchSampler,
@@ -77,6 +90,27 @@ def _free_port() -> int:
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         return int(sock.getsockname()[1])
+
+
+def _process_open_handle_count() -> int:
+    """Measure actual OS process open handles / file descriptors."""
+    if os.name == "nt":
+        import ctypes.wintypes as wt
+
+        k32 = ctypes.windll.kernel32
+        k32.GetCurrentProcess.restype = wt.HANDLE
+        k32.GetProcessHandleCount.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
+        k32.GetProcessHandleCount.restype = wt.BOOL
+        cnt = wt.DWORD()
+        if not k32.GetProcessHandleCount(k32.GetCurrentProcess(), ctypes.byref(cnt)):
+            raise OSError("GetProcessHandleCount failed")
+        return int(cnt.value)
+    for fd_dir in ("/proc/self/fd", "/dev/fd"):
+        p = Path(fd_dir)
+        if p.is_dir():
+            with os.scandir(p) as it:
+                return sum(1 for _ in it)
+    raise RuntimeError("No OS file descriptor inspection mechanism available.")
 
 
 def _resolve_windows_gloo_ifname() -> str | None:
@@ -1698,6 +1732,573 @@ class TestStructuredV2FinalFixes(unittest.TestCase):
             self.assertEqual(float(iq_ov_sc.get_scale()), pre_scale * 0.5)
             self.assertEqual(iq_ov_sh.state_dict()["_step_count"], pre_sched_count)
             _assert_state_close(iq_ov_mod.state_dict(), pre_ckpt3["model"], atol=0.0, rtol=0.0)
+
+    def test_09_bc_prefetcher_1000_cycles_multithread_fd_plateau_and_shutdown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bc_file = _make_bc_file(root / "pf_stress.tsv.gz", num_games=4, steps_per_round=2)
+            with SpoolingRoundBCDataSource(bc_file, cache_dir=root / "spool") as src:
+                with src.create_sampler(batch_size=2, seed=42, bucket_mult=2) as samp:
+                    fd_pre = _process_open_handle_count()
+                    fd_samples: dict[str, int] = {"pre": fd_pre}
+
+                    # 1. 1,000 sequential create/close cycles (mixed num_workers=1 & 3, EOF & early break)
+                    for cyc in range(1000):
+                        nw = 1 if (cyc % 2 == 0) else 3
+                        early = (cyc % 3) != 0
+                        samp.reset_epoch(0)
+                        pf = BoundedRoundPrefetcher(
+                            src,
+                            samp.iter_pending_indexed_batches(),
+                            max_prefetch=4,
+                            suit_perm_seed=777,
+                            epoch=0,
+                            num_workers=nw,
+                            sampler=samp,
+                        )
+                        try:
+                            for pos_idx, _batch in enumerate(pf):
+                                if early and pos_idx >= 0:
+                                    break
+                        finally:
+                            pf.close()
+                        if cyc == 19:
+                            fd_samples["warmup_20"] = _process_open_handle_count()
+                        elif cyc in (249, 499, 749, 999):
+                            fd_samples[f"cycle_{cyc + 1}"] = _process_open_handle_count()
+                        self.assertEqual(len(src._all_handles), 0, f"Leaked src handles at cycle {cyc}")
+                        self.assertEqual(len(samp._all_handles), 0, f"Leaked samp handles at cycle {cyc}")
+
+                    self.assertFalse(
+                        any(t.name.startswith("bc-v2") and t.is_alive() for t in threading.enumerate()),
+                        "Background prefetcher/worker thread survived shutdown",
+                    )
+                    self.assertLessEqual(
+                        fd_samples["cycle_1000"] - fd_samples["warmup_20"],
+                        16,
+                        f"OS handles drifted upward across 1000 cycles: {fd_samples}",
+                    )
+                    self.assertLessEqual(
+                        fd_samples["cycle_1000"] - fd_samples["cycle_250"],
+                        8,
+                        f"OS handles did not plateau after cycle 250: {fd_samples}",
+                    )
+
+                    # 2. Multi-worker ordered delivery parity (num_workers=4 vs 1)
+                    samp.reset_epoch(0)
+                    with BoundedRoundPrefetcher(
+                        src, samp.iter_pending_indexed_batches(), max_prefetch=4, suit_perm_seed=91, num_workers=1
+                    ) as pf_seq:
+                        seq_out = list(pf_seq)
+                    samp.reset_epoch(0)
+                    with BoundedRoundPrefetcher(
+                        src, samp.iter_pending_indexed_batches(), max_prefetch=4, suit_perm_seed=91, num_workers=4
+                    ) as pf_par:
+                        par_out = list(pf_par)
+                    self.assertEqual([p for p, _ in seq_out], [p for p, _ in par_out])
+                    for (_p0, b0), (_p1, b1) in zip(seq_out, par_out, strict=True):
+                        _assert_state_close(b0, b1, atol=0.0, rtol=0.0)
+                    self.assertEqual(len(src._all_handles), 0)
+                    self.assertEqual(len(samp._all_handles), 0)
+
+                    # 3. Exception during feature derivation propagates in iteration AND direct close()
+                    orig_get_rounds = src.get_rounds
+
+                    def _err_on_second(idxs: Any) -> Any:
+                        if _err_on_second.calls >= 1:  # type: ignore[attr-defined]
+                            raise RuntimeError("injected derivation failure")
+                        _err_on_second.calls += 1  # type: ignore[attr-defined]
+                        return orig_get_rounds(idxs)
+
+                    _err_on_second.calls = 0  # type: ignore[attr-defined]
+                    with mock.patch.object(src, "get_rounds", side_effect=_err_on_second):
+                        samp.reset_epoch(0)
+                        with self.assertRaisesRegex(RuntimeError, "injected derivation failure"):
+                            with BoundedRoundPrefetcher(
+                                src, samp.iter_pending_indexed_batches(), max_prefetch=3, num_workers=2
+                            ) as pf_err:
+                                list(pf_err)
+                        self.assertEqual(len(src._all_handles), 0)
+                        self.assertEqual(len(samp._all_handles), 0)
+
+                        # Direct close() propagation when worker fails before consumer drains queue
+                        _err_on_second.calls = 0  # type: ignore[attr-defined]
+                        samp.reset_epoch(0)
+                        pf_err2 = BoundedRoundPrefetcher(
+                            src, samp.iter_pending_indexed_batches(), max_prefetch=4, num_workers=2, sampler=samp
+                        )
+                        deadline = time.monotonic() + 10.0
+                        while pf_err2._worker_error is None and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                        self.assertIsNotNone(pf_err2._worker_error)
+                        with self.assertRaisesRegex(RuntimeError, "injected derivation failure"):
+                            pf_err2.close()
+                        self.assertEqual(len(src._all_handles), 0)
+                        self.assertEqual(len(samp._all_handles), 0)
+
+                    # 4. Concurrent independent readers must NOT have their handles closed by prefetcher churn
+                    stop_readers = threading.Event()
+                    reader_errors: list[BaseException] = []
+
+                    def _independent_reader(tid: int) -> None:
+                        try:
+                            idx = 0
+                            while not stop_readers.is_set():
+                                rs = src.get_rounds([idx % len(src), (idx + 5) % len(src)])
+                                assert len(rs) == 2
+                                idx += 1
+                        except BaseException as exc:  # noqa: BLE001
+                            reader_errors.append(exc)
+
+                    readers = [
+                        threading.Thread(target=_independent_reader, args=(i,))
+                        for i in range(2)
+                    ]
+                    for rt in readers:
+                        rt.start()
+                    try:
+                        for cyc in range(50):
+                            samp.reset_epoch(0)
+                            with BoundedRoundPrefetcher(
+                                src, samp.iter_pending_indexed_batches(), max_prefetch=3, num_workers=2, sampler=samp
+                            ) as pf_c:
+                                for step_i, _ in enumerate(pf_c):
+                                    if step_i >= 1:
+                                        break
+                        self.assertEqual(reader_errors, [])
+                    finally:
+                        stop_readers.set()
+                        for rt in readers:
+                            rt.join(timeout=10.0)
+                    # Clean up the 2 independent reader threads' handles using close_readers / close()
+                    src.close_readers()
+                    self.assertEqual(len(src._all_handles), 0)
+
+                    # 5. Early termination while slow futures are in flight + immediate src.close()
+                    active_futs = 0
+                    active_lock = threading.Lock()
+
+                    def _slow_get_rounds(idxs: Any) -> Any:
+                        nonlocal active_futs
+                        with active_lock:
+                            active_futs += 1
+                        try:
+                            time.sleep(0.05)
+                            return orig_get_rounds(idxs)
+                        finally:
+                            with active_lock:
+                                active_futs -= 1
+
+                    with mock.patch.object(src, "get_rounds", side_effect=_slow_get_rounds):
+                        samp.reset_epoch(0)
+                        with BoundedRoundPrefetcher(
+                            src, samp.iter_pending_indexed_batches(), max_prefetch=6, num_workers=3, sampler=samp
+                        ) as pf_slow:
+                            next(iter(pf_slow))
+                        del pf_slow
+                        self.assertEqual(active_futs, 0)
+                        self.assertEqual(len(src._all_handles), 0)
+                        self.assertEqual(len(samp._all_handles), 0)
+                        self.assertFalse(
+                            any(t.name.startswith("bc-v2") and t.is_alive() for t in threading.enumerate())
+                        )
+
+                    del pf, pf_seq, pf_par, pf_err, pf_err2, pf_c, readers
+
+                src.close()
+                gc.collect()
+                fd_samples["post_source_close"] = _process_open_handle_count()
+                self.assertLessEqual(
+                    fd_samples["post_source_close"] - fd_samples["warmup_20"],
+                    12,
+                    f"Handle leak after source close: {fd_samples}",
+                )
+                self.assertLessEqual(
+                    fd_samples["post_source_close"] - fd_pre,
+                    16,
+                    f"Net OS handle delta above ceiling after source close: {fd_samples}",
+                )
+                print(json.dumps({"test_09_handles": fd_samples}, sort_keys=True), flush=True)
+
+    def test_10_external_merge_disk_manifest_millions_entries_o1_ram_and_recovery(self):
+        rec_dt = np.dtype([("key", "<u8"), ("seq", "<u4")])
+        self.assertEqual(rec_dt.itemsize, 12)
+
+        def _write_unsorted(path: Path, n_rec: int, mod_keys: int) -> int:
+            idx_u64 = np.arange(n_rec, dtype=np.uint64)
+            keys = (_splitmix64_u64_vec(idx_u64 + np.uint64(17)) % np.uint64(mod_keys)).astype("<u8")
+            arr = np.empty((n_rec,), dtype=rec_dt)
+            arr["key"] = keys
+            arr["seq"] = idx_u64.astype("<u4")
+            arr.tofile(path)
+            return int(keys.astype(np.uint64).sum())
+
+        def _measure_merge(
+            unsorted_p: Path,
+            work_dir: Path,
+            *,
+            run_records: int,
+            max_fan_in: int,
+            run_prefix: str,
+            fd_cap: int | None = None,
+            emit_mode: str = "verify",
+            n_expected: int = 0,
+            key_sum_expected: int = 0,
+            measure_tracemalloc: bool = True,
+        ) -> dict[str, Any]:
+            wroot = work_dir.resolve()
+            active_fps: dict[int, Path] = {}
+            live_sizes: dict[Path, int] = {}
+            peak_open = {"n": 0}
+            peak_disk = {"bytes": 0}
+            orig_open = builtins.open
+            orig_io_open = io.open
+            orig_unlink = Path.unlink
+
+            def _update_disk_peak() -> None:
+                tot = sum(live_sizes.values())
+                if tot > peak_disk["bytes"]:
+                    peak_disk["bytes"] = tot
+
+            class _TrackedMergeFile:
+                def __init__(self, inner: Any, fid: int, fpath: Path) -> None:
+                    self._inner = inner
+                    self._fid = fid
+                    self._fpath = fpath
+
+                def close(self) -> None:
+                    try:
+                        if self._fpath.exists():
+                            live_sizes[self._fpath] = int(self._fpath.stat().st_size)
+                            _update_disk_peak()
+                    except OSError:
+                        pass
+                    active_fps.pop(self._fid, None)
+                    self._inner.close()
+
+                def __enter__(self) -> Any:
+                    self._inner.__enter__()
+                    return self
+
+                def __exit__(self, *exc: Any) -> Any:
+                    try:
+                        if self._fpath.exists():
+                            live_sizes[self._fpath] = int(self._fpath.stat().st_size)
+                            _update_disk_peak()
+                    except OSError:
+                        pass
+                    active_fps.pop(self._fid, None)
+                    return self._inner.__exit__(*exc)
+
+                def __getattr__(self, name: str) -> Any:
+                    return getattr(self._inner, name)
+
+            def _wrapped_open(file: Any, mode: str = "r", *a: Any, **kw: Any) -> Any:
+                fobj = orig_open(file, mode, *a, **kw)
+                try:
+                    p = Path(file).resolve()
+                    if wroot in p.parents or p == wroot:
+                        if fd_cap is not None and len(active_fps) >= fd_cap:
+                            fobj.close()
+                            raise OSError(errno.EMFILE, f"FD cap {fd_cap} exceeded", str(file))
+                        fid = id(fobj)
+                        active_fps[fid] = p
+                        peak_open["n"] = max(peak_open["n"], len(active_fps))
+                        return _TrackedMergeFile(fobj, fid, p)
+                except TypeError:
+                    pass
+                return fobj
+
+            def _wrapped_unlink(self_p: Path, missing_ok: bool = False) -> None:
+                try:
+                    rp = self_p.resolve()
+                    live_sizes.pop(rp, None)
+                except OSError:
+                    pass
+                return orig_unlink(self_p, missing_ok=missing_ok)
+
+            if wroot.is_dir():
+                for item in os.scandir(wroot):
+                    live_sizes[Path(item.path).resolve()] = int(item.stat().st_size)
+                _update_disk_peak()
+
+            state = {"count": 0, "prev_key": -1, "prev_seq": -1, "key_sum": 0, "hash": hashlib.sha256()}
+
+            def _emit(chunks: Any) -> None:
+                for idx_c, ch in enumerate(chunks):
+                    if not ch:
+                        continue
+                    if emit_mode == "early_stop" and idx_c >= 1:
+                        break
+                    if emit_mode == "raise_mid" and idx_c >= 1:
+                        raise RuntimeError("injected consumer abort mid-merge")
+                    if emit_mode == "hash":
+                        state["hash"].update(ch)
+                    arr = np.frombuffer(ch, dtype=rec_dt)
+                    ks = arr["key"]
+                    ss = arr["seq"]
+                    if state["count"] > 0:
+                        assert int(ks[0]) >= state["prev_key"]
+                        if int(ks[0]) == state["prev_key"]:
+                            assert int(ss[0]) > state["prev_seq"]
+                    if ks.shape[0] > 1:
+                        assert bool(np.all(ks[1:] >= ks[:-1]))
+                        eq = ks[1:] == ks[:-1]
+                        if bool(np.any(eq)):
+                            assert bool(np.all(ss[1:][eq] > ss[:-1][eq]))
+                    state["prev_key"] = int(ks[-1])
+                    state["prev_seq"] = int(ss[-1])
+                    state["count"] += int(ks.shape[0])
+                    state["key_sum"] += int(ks.astype(np.uint64).sum())
+
+            os_pre = _process_open_handle_count()
+            t0 = time.perf_counter()
+            if measure_tracemalloc:
+                tracemalloc.start()
+            builtins.open = _wrapped_open  # type: ignore[assignment]
+            io.open = _wrapped_open  # type: ignore[assignment]
+            Path.unlink = _wrapped_unlink  # type: ignore[method-assign]
+            try:
+                _external_merge_sorted_runs(
+                    unsorted_p,
+                    work_dir,
+                    dtype=rec_dt,
+                    sort_fields=("key",),
+                    run_records=run_records,
+                    max_fan_in=max_fan_in,
+                    run_prefix=run_prefix,
+                    emit_fn=_emit,
+                )
+            finally:
+                builtins.open = orig_open  # type: ignore[assignment]
+                io.open = orig_io_open  # type: ignore[assignment]
+                Path.unlink = orig_unlink  # type: ignore[method-assign]
+                if measure_tracemalloc:
+                    _, peak_heap = tracemalloc.get_traced_memory()
+                    tracemalloc.stop()
+                else:
+                    peak_heap = -1
+            dur = time.perf_counter() - t0
+            gc.collect()
+            os_post = _process_open_handle_count()
+
+            self.assertEqual(len(active_fps), 0, f"Unclosed FDs after merge: {active_fps}")
+            leftover = [e.name for e in os.scandir(wroot) if e.name.startswith(f"{run_prefix}_")] if wroot.is_dir() else []
+            self.assertEqual(leftover, [], f"Leftover temp files: {leftover}")
+            if emit_mode in ("verify", "hash"):
+                self.assertEqual(state["count"], n_expected)
+                self.assertEqual(state["key_sum"], key_sum_expected)
+            return {
+                "peak_heap_bytes": int(peak_heap),
+                "peak_work_fds": int(peak_open["n"]),
+                "peak_disk_bytes": int(peak_disk["bytes"]),
+                "duration_s": round(dur, 4),
+                "os_handles_before": os_pre,
+                "os_handles_after": os_post,
+                "sha256": state["hash"].hexdigest(),
+            }
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # A1. 2,000,000 logical records (2,000 runs of 1,000, fan_in=8 -> 4 passes) with duplicate stability
+            w_2m = root / "work_2m"
+            w_2m.mkdir()
+            u_2m = root / "u2m.bin"
+            ksum_2m = _write_unsorted(u_2m, 2_000_000, 500_000)
+            m_2m = _measure_merge(
+                u_2m,
+                w_2m,
+                run_records=1000,
+                max_fan_in=8,
+                run_prefix="stress2m",
+                fd_cap=10,
+                n_expected=2_000_000,
+                key_sum_expected=ksum_2m,
+                measure_tracemalloc=False,
+            )
+            self.assertLessEqual(m_2m["peak_work_fds"], 9)
+
+            # A2. 200,000 logical records (1,000 runs of 200, fan_in=8 -> 4 passes) under tracemalloc
+            w_200k = root / "work_200k"
+            w_200k.mkdir()
+            u_200k = root / "u200k.bin"
+            ksum_200k = _write_unsorted(u_200k, 200_000, 50_000)
+            m_200k = _measure_merge(
+                u_200k,
+                w_200k,
+                run_records=200,
+                max_fan_in=8,
+                run_prefix="tm200k",
+                fd_cap=10,
+                n_expected=200_000,
+                key_sum_expected=ksum_200k,
+                measure_tracemalloc=True,
+            )
+            self.assertLessEqual(m_200k["peak_work_fds"], 9)
+            self.assertLess(m_200k["peak_heap_bytes"], 4 * 1024 * 1024)
+
+            # B. Identical sorted byte output & O(1) heap invariance across 10,000 runs vs 500 vs 2,000 runs
+            hashes: list[str] = []
+            m_10k: dict[str, Any] = {}
+            for tag, rr, fi in (("r10k", 10, 8), ("r500", 200, 8), ("r2k_f3", 50, 3)):
+                wd = root / f"w_{tag}"
+                wd.mkdir()
+                up = root / f"u_{tag}.bin"
+                ks = _write_unsorted(up, 100_000, 10_000)
+                res = _measure_merge(
+                    up, wd, run_records=rr, max_fan_in=fi, run_prefix=tag,
+                    fd_cap=fi + 2, emit_mode="hash", n_expected=100_000, key_sum_expected=ks,
+                    measure_tracemalloc=True,
+                )
+                self.assertLessEqual(res["peak_work_fds"], fi + 1)
+                self.assertLess(res["peak_heap_bytes"], 4 * 1024 * 1024)
+                hashes.append(res["sha256"])
+                if tag == "r10k":
+                    m_10k = res
+            self.assertEqual(len(set(hashes)), 1, f"Sorted outputs differ across fan-in/run sizes: {hashes}")
+
+            # C. Early consumer stop & mid-merge exception + clean recovery
+            w_rec = root / "w_rec"
+            w_rec.mkdir()
+            u_early = root / "u_early.bin"
+            _write_unsorted(u_early, 200_000, 10_000)
+            _measure_merge(
+                u_early, w_rec, run_records=50, max_fan_in=4, run_prefix="early",
+                fd_cap=6, emit_mode="early_stop",
+            )
+            u_err = root / "u_err.bin"
+            _write_unsorted(u_err, 50_000, 5_000)
+            with self.assertRaisesRegex(RuntimeError, "injected consumer abort"):
+                _measure_merge(
+                    u_err, w_rec, run_records=50, max_fan_in=4, run_prefix="abort",
+                    fd_cap=6, emit_mode="raise_mid",
+                )
+            u_ok = root / "u_ok.bin"
+            ks_ok = _write_unsorted(u_ok, 10_000, 1_000)
+            _measure_merge(
+                u_ok, w_rec, run_records=25, max_fan_in=4, run_prefix="abort",
+                fd_cap=6, n_expected=10_000, key_sum_expected=ks_ok,
+            )
+
+            # D. Simulated mid-merge write failure inside Pass 1 leaves 0 open FDs & cleans work_dir
+            u_fail = root / "u_fail.bin"
+            _write_unsorted(u_fail, 5_000, 500)
+            orig_append_merge = bc_streaming_mod._iter_run_slice
+            fail_cnt = {"n": 0}
+
+            def _fail_slice(*a: Any, **kw: Any) -> Any:
+                fail_cnt["n"] += 1
+                if fail_cnt["n"] >= 3:
+                    raise IOError("injected disk read failure mid-pass")
+                return orig_append_merge(*a, **kw)
+
+            with mock.patch.object(bc_streaming_mod, "_iter_run_slice", side_effect=_fail_slice):
+                with self.assertRaisesRegex(IOError, "injected disk read failure"):
+                    _measure_merge(
+                        u_fail, w_rec, run_records=50, max_fan_in=4, run_prefix="midfail", fd_cap=6
+                    )
+            self.assertEqual([e.name for e in os.scandir(w_rec)], [])
+
+            print(
+                json.dumps(
+                    {
+                        "test_10_merge_2m": {k: v for k, v in m_2m.items() if k != "sha256"},
+                        "test_10_merge_200k_tm": {k: v for k, v in m_200k.items() if k != "sha256"},
+                        "test_10_runs_10k": {k: v for k, v in m_10k.items() if k != "sha256"},
+                    },
+                    sort_keys=True,
+                ),
+                flush=True,
+            )
+
+    def test_11_bc_round_id_uint32_capacity_boundaries(self):
+        # 1. Helper boundaries at 0, UINT32_MAX, and UINT32_MAX + 1
+        self.assertEqual(_validate_bc_round_capacity(0), 0)
+        self.assertEqual(_validate_bc_round_capacity(UINT32_MAX), UINT32_MAX)
+        self.assertEqual(MAX_BC_ROUND_ID, 0xFFFF_FFFF)
+        self.assertEqual(MAX_BC_ROUNDS, 0xFFFF_FFFF)
+        for bad in (-1, UINT32_MAX + 1, True):
+            with self.assertRaises(ValueError):
+                _validate_bc_round_capacity(bad, context="boundary")
+
+        good_ids = _checked_u32_round_ids(np.array([0, 42, UINT32_MAX], dtype=np.uint64))
+        self.assertEqual(good_ids.dtype, np.dtype("<u4"))
+        self.assertEqual(good_ids.tolist(), [0, 42, UINT32_MAX])
+        with self.assertRaisesRegex(ValueError, "exceeds MAX_BC_ROUND_ID"):
+            _checked_u32_round_ids(np.array([UINT32_MAX, UINT32_MAX + 1], dtype=np.uint64))
+        with self.assertRaisesRegex(ValueError, "negative"):
+            _checked_u32_round_ids(np.array([0, -1], dtype=np.int64))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            idx_dummy = root / "index.bin"
+            idx_dummy.write_bytes(b"\x00" * 32)
+            bad_sched_dir = root / "must_not_be_created"
+
+            # 2. DiskLengthBucketBatchSampler rejects UINT32_MAX + 1 before creating schedule_dir
+            with self.assertRaisesRegex(ValueError, "exceeds supported uint32"):
+                DiskLengthBucketBatchSampler(
+                    idx_dummy,
+                    UINT32_MAX + 1,
+                    batch_size=2,
+                    schedule_dir=bad_sched_dir,
+                    index_sha256="dummy",
+                )
+            self.assertFalse(bad_sched_dir.exists())
+
+            # Mismatched index byte size rejected cleanly
+            with self.assertRaisesRegex(ValueError, "index record count"):
+                DiskLengthBucketBatchSampler(
+                    idx_dummy, 2, batch_size=1, schedule_dir=bad_sched_dir, index_sha256="dummy"
+                )
+
+            # Synthetic Path.stat boundary tests on idx_dummy: UINT32_MAX vs UINT32_MAX + 1
+            orig_stat = Path.stat
+
+            def _fake_stat_for_size(fake_n: int):
+                def _stat(self_p: Path, *a: Any, **kw: Any) -> Any:
+                    if self_p == idx_dummy:
+                        return os.stat_result((0o100644, 0, 0, 1, 0, 0, fake_n * 32, 0, 0, 0))
+                    return orig_stat(self_p, *a, **kw)
+                return _stat
+
+            # Case (UINT32_MAX + 1) * 32 byte file with matching num_items fails capacity check
+            with mock.patch.object(Path, "stat", _fake_stat_for_size(UINT32_MAX + 1)):
+                with self.assertRaisesRegex(ValueError, "exceeds supported uint32"):
+                    DiskLengthBucketBatchSampler(
+                        idx_dummy, UINT32_MAX, batch_size=2, schedule_dir=bad_sched_dir, index_sha256="dummy"
+                    )
+
+            # Case UINT32_MAX * 32 passes capacity and index count validation (skip full schedule build)
+            seen_items: list[int] = []
+
+            def _capture_ensure(self_s: DiskLengthBucketBatchSampler, epoch: int) -> None:
+                seen_items.append(self_s.num_items)
+
+            with (
+                mock.patch.object(Path, "stat", _fake_stat_for_size(UINT32_MAX)),
+                mock.patch.object(DiskLengthBucketBatchSampler, "_ensure_epoch_schedule", _capture_ensure),
+            ):
+                s_max = DiskLengthBucketBatchSampler(
+                    idx_dummy, UINT32_MAX, batch_size=2, schedule_dir=root / "ok_max", index_sha256="dummy"
+                )
+                self.assertEqual(s_max.num_items, UINT32_MAX)
+                self.assertEqual(seen_items, [UINT32_MAX])
+                s_max.close()
+
+            # 3. SpoolingRoundBCDataSource capacity boundaries
+            bc_file = _make_bc_file(root / "cap_bc.tsv.gz", num_games=1, steps_per_round=2)
+            with self.assertRaisesRegex(ValueError, "max_rounds=4294967296 exceeds"):
+                SpoolingRoundBCDataSource(bc_file, cache_dir=root / "spool_over", max_rounds=UINT32_MAX + 1)
+
+            with SpoolingRoundBCDataSource(bc_file, cache_dir=root / "spool_meta") as ds:
+                meta_p = Path(ds.cache_dir) / "meta.json"
+                meta = json.loads(meta_p.read_text(encoding="utf-8"))
+                ds.close()
+                meta["num_rounds"] = UINT32_MAX + 1
+                meta_p.write_text(json.dumps(meta), encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, "cached meta num_rounds"):
+                    SpoolingRoundBCDataSource(bc_file, cache_dir=root / "spool_meta", reuse_cache=True)
 
 
 if __name__ == "__main__":

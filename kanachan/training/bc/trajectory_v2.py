@@ -2200,6 +2200,7 @@ def train_trajectory_bc_steps(
                     suit_perm_seed=(rank_aug_seed if suit_augmentation else None),
                     epoch=sampler.epoch,
                     num_workers=max(1, int(prefetch_workers)),
+                    sampler=sampler,
                 )
                 batch_iter: Iterator[tuple[int, dict[str, Tensor]]] = iter(prefetcher)
             else:
