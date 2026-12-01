@@ -34,6 +34,7 @@ from kanachan.training.core.optimizers import (
     OptimizerCoverageError,
     consolidate_optimizer_state,
     dummy_ddp_zero_loss,
+    finalize_ddp_phase_errors,
     move_optimizer_state,
     sync_ddp_step_status,
     validate_optimizer_parameter_coverage,
@@ -553,16 +554,9 @@ def _batch_row_weights_cpu(bcpu: TensorDict | Mapping[str, Any], bsz: int) -> Te
     return torch.ones((bsz,), device="cpu", dtype=torch.float64)
 
 
-def _compute_iql_microgroup_denoms(
+def _local_iql_microgroup_denoms(
     micro_batches: Sequence[TensorDict | Mapping[str, Any]],
-    *,
-    is_dist: bool,
-    world_size: int,
-    device: torch.device,
-) -> dict[str, float] | None:
-    """Compute exact global Joint-IQL transition and K>=2 choice denominators across microbatches & DDP ranks."""
-    if len(micro_batches) <= 1 and not (is_dist and world_size > 1):
-        return None
+) -> tuple[float, float]:
     trans_den = 0.0
     choice_den = 0.0
     for bcpu in micro_batches:
@@ -574,6 +568,20 @@ def _compute_iql_microgroup_denoms(
         )
         trans_den += float(row_w.sum().item())
         choice_den += float((row_w * has_choice).sum().item())
+    return trans_den, choice_den
+
+
+def _compute_iql_microgroup_denoms(
+    micro_batches: Sequence[TensorDict | Mapping[str, Any]],
+    *,
+    is_dist: bool,
+    world_size: int,
+    device: torch.device,
+) -> dict[str, float] | None:
+    """Compute exact global Joint-IQL transition and K>=2 choice denominators across microbatches & DDP ranks."""
+    if len(micro_batches) <= 1 and not (is_dist and world_size > 1):
+        return None
+    trans_den, choice_den = _local_iql_microgroup_denoms(micro_batches)
     if is_dist and world_size > 1:
         sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
         vec = torch.tensor([trans_den, choice_den], device=sync_dev, dtype=torch.float64)
@@ -583,6 +591,97 @@ def _compute_iql_microgroup_denoms(
         "trans_den": float(trans_den),
         "choice_den": float(choice_den),
     }
+
+
+def _sync_iql_microgroup_pull_and_denoms(
+    micro_batches: Sequence[TensorDict | Mapping[str, Any]],
+    *,
+    local_pull_fatal: bool,
+    is_dist: bool,
+    world_size: int,
+    device: torch.device,
+) -> tuple[dict[str, float] | None, bool, int]:
+    """Synchronize non-stream pull errors and global microgroup denominators in one collective."""
+    trans_den, choice_den = _local_iql_microgroup_denoms(micro_batches)
+    has_data = 1 if micro_batches else 0
+    if not (is_dist and world_size > 1):
+        den = (
+            {"trans_den": float(trans_den), "choice_den": float(choice_den)}
+            if len(micro_batches) > 1
+            else None
+        )
+        return den, bool(local_pull_fatal), has_data
+    sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
+    vec = torch.tensor(
+        [trans_den, choice_den, 1.0 if local_pull_fatal else 0.0, float(has_data)],
+        device=sync_dev,
+        dtype=torch.float64,
+    )
+    dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+    g_trans, g_choice, fatal_cnt, active_cnt = vec.cpu().tolist()
+    return (
+        {"trans_den": float(g_trans), "choice_den": float(g_choice)},
+        (int(round(fatal_cnt)) > 0),
+        int(round(active_cnt)),
+    )
+
+
+def _metrics_from_iql_step_stats(
+    stats_vals: Sequence[float],
+    *,
+    has_qr: bool,
+    qr_cql_alpha: float,
+) -> dict[str, float]:
+    """Compute exact global optimizer-step Joint-IQL metrics without DDP world-size inflation."""
+    (
+        trans_den,
+        choice_den,
+        v_num,
+        q_num,
+        pi_num,
+        v_sum,
+        q_hat_sum,
+        w_sum,
+        w_sq_sum,
+        clip_hits,
+        qr_num,
+        cql_num,
+        q_sa_sum,
+    ) = (float(x) for x in stats_vals)
+    loss_v = (v_num / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
+    loss_q = (q_num / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
+    loss_pi = (pi_num / max(1e-8, choice_den)) if choice_den > 0.0 else 0.0
+    v_mean = (v_sum / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
+    q_hat_mean = (q_hat_sum / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
+    awr_ess_ratio = (
+        ((w_sum * w_sum) / max(1e-12, choice_den * w_sq_sum))
+        if choice_den > 0.0
+        else 1.0
+    )
+    awr_clip_frac = (clip_hits / max(1e-8, choice_den)) if choice_den > 0.0 else 0.0
+    loss_total = loss_v + loss_q + loss_pi
+    metrics: dict[str, float] = {
+        "loss": loss_total,
+        "loss_v": loss_v,
+        "loss_q": loss_q,
+        "loss_pi": loss_pi,
+        "v_mean": v_mean,
+        "q_hat_mean": q_hat_mean,
+        "awr_ess_ratio": awr_ess_ratio,
+        "awr_clip_frac": awr_clip_frac,
+        "num_choice_steps": float(choice_den),
+    }
+    if has_qr:
+        qr_loss = (qr_num / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
+        cql_loss = (cql_num / max(1e-8, choice_den)) if choice_den > 0.0 else 0.0
+        loss_qr_cql = qr_loss + float(qr_cql_alpha) * cql_loss
+        q_mean_chosen = (q_sa_sum / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
+        metrics["loss"] = loss_total + loss_qr_cql
+        metrics["qr_loss"] = qr_loss
+        metrics["cql_loss"] = cql_loss
+        metrics["q_mean_chosen"] = q_mean_chosen
+        metrics["loss_qr_cql"] = loss_qr_cql
+    return metrics
 
 
 def train_joint_iql_batches(
@@ -688,6 +787,7 @@ def train_joint_iql_batches(
         )
 
     is_dist = dist.is_available() and dist.is_initialized()
+    rank = dist.get_rank() if is_dist else 0
     world_size = dist.get_world_size() if is_dist else 1
     can_gpu_fused_guard = (
         device.type == "cuda"
@@ -717,6 +817,8 @@ def train_joint_iql_batches(
     )
     fatal_steps_t = torch.zeros((), device=device, dtype=torch.int64)
 
+    zero_stats_f64 = torch.zeros((13,), device=device, dtype=torch.float64)
+
     step = start_step
     last_metrics: dict[str, float] = {}
     last_stats: dict[str, int] = {
@@ -725,12 +827,12 @@ def train_joint_iql_batches(
         "nonfinite_loss_steps": int(stats_restored.get("nonfinite_loss_steps", 0)),
         "nonfinite_grad_steps": int(stats_restored.get("nonfinite_grad_steps", 0)),
     }
-    last_out: dict[str, Tensor] | None = None
+    last_step_stats: Tensor | None = None
+    last_flushed_step: int = start_step
     last_fatal_msg = ""
 
-    def _flush_metrics(out_map: dict[str, Tensor]) -> tuple[dict[str, float], dict[str, int]]:
-        keys = list(out_map.keys())
-        packed = torch.stack(
+    def _flush_metrics(stats_t: Tensor) -> tuple[dict[str, float], dict[str, int]]:
+        header_t = torch.stack(
             [
                 optimizer_steps_t.double(),
                 skipped_steps_t.double(),
@@ -738,93 +840,197 @@ def train_joint_iql_batches(
                 nonfinite_grad_steps_t.double(),
                 fatal_steps_t.double(),
             ]
-            + [out_map[k].detach().double() for k in keys]
-        ).cpu().tolist()
-        if int(round(packed[4])) > 0:
+        )
+        stats_dev = stats_t.detach().to(device=device, dtype=torch.float64)
+        if is_dist and world_size > 1:
+            if dist.get_backend() == "gloo":
+                agg_cpu = stats_dev.to(device="cpu").clone()
+                dist.all_reduce(agg_cpu, op=dist.ReduceOp.SUM)
+                header_vals = header_t.cpu().tolist()
+                agg_vals = agg_cpu.tolist()
+            else:
+                agg_dev = stats_dev.clone()
+                dist.all_reduce(agg_dev, op=dist.ReduceOp.SUM)
+                packed = torch.cat([header_t, agg_dev]).cpu().tolist()
+                header_vals = packed[:5]
+                agg_vals = packed[5:]
+        else:
+            packed = torch.cat([header_t, stats_dev]).cpu().tolist()
+            header_vals = packed[:5]
+            agg_vals = packed[5:]
+        if int(round(header_vals[4])) > 0:
             raise RuntimeError(
                 last_fatal_msg
                 or "Fatal autograd/disconnected-graph error synchronized across DDP ranks."
             )
         stats = {
-            "optimizer_steps": int(round(packed[0])),
-            "skipped_steps": int(round(packed[1])),
-            "nonfinite_loss_steps": int(round(packed[2])),
-            "nonfinite_grad_steps": int(round(packed[3])),
+            "optimizer_steps": int(round(header_vals[0])),
+            "skipped_steps": int(round(header_vals[1])),
+            "nonfinite_loss_steps": int(round(header_vals[2])),
+            "nonfinite_grad_steps": int(round(header_vals[3])),
         }
-        metrics_f = {k: float(v) for k, v in zip(keys, packed[5:], strict=True)}
         if max_nonfinite_steps is not None and stats["skipped_steps"] > int(max_nonfinite_steps):
             raise RuntimeError(
                 f"Exceeded max_nonfinite_steps={max_nonfinite_steps}: skipped={stats['skipped_steps']} "
                 f"(nonfinite_loss={stats['nonfinite_loss_steps']}, "
                 f"nonfinite_grad={stats['nonfinite_grad_steps']})."
             )
+        metrics_f = _metrics_from_iql_step_stats(
+            agg_vals,
+            has_qr=(raw.quantile_q_head is not None),
+            qr_cql_alpha=raw.quantile_cql_alpha,
+        )
         return metrics_f, stats
 
     seq_len = len(batches) if (not is_stream and isinstance(batches, Sequence)) else None
     seq_cursor = cursor
 
-    def _pull_microbatch() -> tuple[TensorDict | None, bool, bool]:
-        """Pull next microbatch and signal ``(batch, is_definite_end, any_rank_ghost)``."""
+    def _pull_microbatch() -> tuple[TensorDict | None, bool, bool, BaseException | None, bool]:
+        """Pull next microbatch and signal ``(batch, is_definite_end, any_rank_ghost, local_exc, any_fatal)``."""
         nonlocal seq_cursor
         if is_stream:
-            b = batches.next_batch()
-            if b is None and max_steps is not None:
-                batches.reset_pass()
+            local_pull_exc: BaseException | None = None
+            b: TensorDict | None = None
+            try:
                 b = batches.next_batch()
+                if b is None and max_steps is not None:
+                    batches.reset_pass()
+                    b = batches.next_batch()
+            except BaseException as exc:  # noqa: BLE001
+                local_pull_exc = exc
+                b = None
             if is_dist and world_size > 1:
                 sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
                 flags_t = torch.tensor(
-                    [1 if b is not None else 0, 1 if b is None else 0],
+                    [
+                        1 if b is not None else 0,
+                        1 if (b is None and local_pull_exc is None) else 0,
+                        1 if local_pull_exc is not None else 0,
+                    ],
                     device=sync_dev,
                     dtype=torch.int32,
                 )
                 dist.all_reduce(flags_t, op=dist.ReduceOp.MAX)
+                if int(flags_t[2].item()) > 0:
+                    return None, True, False, local_pull_exc, True
                 if int(flags_t[0].item()) == 0:
-                    return None, True, False
+                    return None, True, False, None, False
                 any_ghost_mb = int(flags_t[1].item()) > 0
                 if b is None:
-                    b = batches.ghost_batch()
+                    try:
+                        b = batches.ghost_batch()
+                    except BaseException as exc:  # noqa: BLE001
+                        return None, False, any_ghost_mb, exc, False
                 seq_cursor += 1
-                return b, False, any_ghost_mb
+                return b, False, any_ghost_mb, None, False
+            if local_pull_exc is not None:
+                return None, True, False, local_pull_exc, True
             if b is None:
-                return None, True, False
+                return None, True, False, None, False
             seq_cursor += 1
-            return b, False, False
+            return b, False, False, None, False
 
         assert seq_len is not None
         if seq_cursor >= seq_len:
             if max_steps is None:
-                return None, True, False
+                return None, True, False, None, False
             seq_cursor = 0
             if seq_len == 0:
-                return None, True, False
-        b = batches[seq_cursor]
+                return None, True, False, None, False
+        try:
+            b = batches[seq_cursor]
+        except BaseException as exc:  # noqa: BLE001
+            return None, True, False, exc, True
         seq_cursor += 1
         at_seq_end = max_steps is None and seq_cursor >= seq_len
-        return b, at_seq_end, False
+        return b, at_seq_end, False, None, False
 
+    body_exc: BaseException | None = None
+    remote_fatal_msg: str | None = None
+    close_exc: BaseException | None = None
     try:
         while max_steps is None or step < max_steps:
             micro_group: list[TensorDict] = []
             reached_end = False
+            step_pull_exc: BaseException | None = None
+            step_pull_fatal = False
             for _ in range(int(grad_accum_steps)):
-                b, mb_end, _mb_ghost = _pull_microbatch()
-                if b is None:
+                b, mb_end, _mb_ghost, mb_exc, mb_fatal = _pull_microbatch()
+                if mb_exc is not None and step_pull_exc is None:
+                    step_pull_exc = mb_exc
+                if mb_fatal:
+                    step_pull_fatal = True
                     reached_end = True
                     break
+                if b is None:
+                    if mb_end:
+                        reached_end = True
+                    if mb_exc is None:
+                        break
+                    continue
                 micro_group.append(b)
                 if mb_end:
                     reached_end = True
                     break
-            if not micro_group:
-                break
-
-            denom_overrides = _compute_iql_microgroup_denoms(
-                micro_group,
-                is_dist=is_dist,
-                world_size=world_size,
-                device=device,
-            )
+            if is_stream:
+                if step_pull_fatal:
+                    if step_pull_exc is not None:
+                        body_exc = step_pull_exc
+                    else:
+                        remote_fatal_msg = "Peer rank failed while reading IQL batch."
+                    break
+                if not micro_group and step_pull_exc is None:
+                    break
+                denom_overrides, any_ghost_fatal, _ = _sync_iql_microgroup_pull_and_denoms(
+                    micro_group,
+                    local_pull_fatal=(step_pull_exc is not None),
+                    is_dist=is_dist,
+                    world_size=world_size,
+                    device=device,
+                )
+                if any_ghost_fatal:
+                    if step_pull_exc is not None:
+                        body_exc = step_pull_exc
+                    else:
+                        remote_fatal_msg = "Peer rank failed while building ghost IQL batch."
+                    break
+            else:
+                if is_dist and world_size > 1:
+                    denom_overrides, any_pull_fatal, active_ranks = (
+                        _sync_iql_microgroup_pull_and_denoms(
+                            micro_group,
+                            local_pull_fatal=(step_pull_exc is not None),
+                            is_dist=True,
+                            world_size=world_size,
+                            device=device,
+                        )
+                    )
+                    if any_pull_fatal:
+                        if step_pull_exc is not None:
+                            body_exc = step_pull_exc
+                        else:
+                            remote_fatal_msg = "Peer rank failed while reading IQL batch."
+                        break
+                    if active_ranks == 0:
+                        break
+                    if active_ranks != world_size:
+                        body_exc = RuntimeError(
+                            f"IQL DDP rank batch exhaustion mismatch: active_ranks={active_ranks} != world_size={world_size}."
+                        )
+                        break
+                else:
+                    if step_pull_fatal:
+                        assert step_pull_exc is not None
+                        body_exc = step_pull_exc
+                        break
+                    if not micro_group:
+                        break
+                    denom_overrides = _compute_iql_microgroup_denoms(
+                        micro_group,
+                        is_dist=False,
+                        world_size=1,
+                        device=device,
+                    )
 
             optimizer.zero_grad(set_to_none=True)
 
@@ -833,7 +1039,7 @@ def train_joint_iql_batches(
             last_forward_armed_reducer = False
             local_fatal_msg = last_fatal_msg
             loss_bad = zero_b
-            out: dict[str, Tensor] = last_out if last_out is not None else {}
+            step_stats = zero_stats_f64
 
             if skipped_forward:
                 local_fatal = True
@@ -858,9 +1064,15 @@ def train_joint_iql_batches(
                                 amp_dtype=amp_dtype,
                                 denom_overrides=denom_overrides,
                                 ddp_world_size=world_size,
+                                return_metric_stats=True,
                             )
                         if ddp_runner and is_last_micro:
                             last_forward_armed_reducer = True
+                        mb_stats = out["_metric_stats"]
+                        if m_idx == 0:
+                            step_stats = mb_stats.clone()
+                        else:
+                            step_stats.add_(mb_stats)
                         loss = out["loss"]
                         if loss_transform is not None:
                             loss = loss_transform(loss, step)
@@ -1028,7 +1240,7 @@ def train_joint_iql_batches(
 
             step += 1
             cursor = seq_cursor
-            last_out = out
+            last_step_stats = step_stats
             step_bad_i = count_bad.to(dtype=torch.int64)
             skipped_steps_t.add_(step_bad_i)
             optimizer_steps_t.add_(1 - step_bad_i)
@@ -1045,10 +1257,36 @@ def train_joint_iql_batches(
                 or (log_interval > 0 and step % log_interval == 0)
             )
             if need_sync:
-                last_metrics, last_stats = _flush_metrics(out)
+                last_metrics, last_stats = _flush_metrics(step_stats)
+                last_flushed_step = step
             if need_ckpt:
                 assert ckpt_dir is not None
-                cur_stream_state = batches.state_dict() if is_stream else None
+                cur_stream_state = None
+                stream_state_exc: BaseException | None = None
+                if is_stream:
+                    try:
+                        cur_stream_state = batches.state_dict()
+                    except BaseException as exc:  # noqa: BLE001
+                        stream_state_exc = exc
+                if is_dist and world_size > 1 and is_stream:
+                    sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
+                    st_flag = torch.tensor(
+                        [1 if stream_state_exc is not None else 0],
+                        device=sync_dev,
+                        dtype=torch.int32,
+                    )
+                    dist.all_reduce(st_flag, op=dist.ReduceOp.MAX)
+                    if int(st_flag.item()) > 0:
+                        if stream_state_exc is not None:
+                            body_exc = stream_state_exc
+                        else:
+                            remote_fatal_msg = (
+                                "Peer rank failed while snapshotting streaming dataset state "
+                                "before checkpoint."
+                            )
+                        break
+                elif stream_state_exc is not None:
+                    raise stream_state_exc
                 save_joint_iql_checkpoint(
                     ckpt_dir,
                     raw,
@@ -1063,12 +1301,33 @@ def train_joint_iql_batches(
                 )
             if reached_end and max_steps is None:
                 break
+        if (
+            body_exc is None
+            and remote_fatal_msg is None
+            and last_step_stats is not None
+            and last_flushed_step != step
+        ):
+            last_metrics, last_stats = _flush_metrics(last_step_stats)
+            last_flushed_step = step
+    except BaseException as exc:  # noqa: BLE001
+        body_exc = exc
     finally:
         if is_stream and hasattr(batches, "_stop_prefetcher"):
-            batches._stop_prefetcher(rollback_queued=True)
+            try:
+                batches._stop_prefetcher(rollback_queued=True, raise_worker_error=True)
+            except BaseException as exc:  # noqa: BLE001
+                close_exc = exc
 
-    if last_out is not None and not last_metrics:
-        last_metrics, last_stats = _flush_metrics(last_out)
+    finalize_ddp_phase_errors(
+        local_primary_exc=body_exc,
+        local_close_exc=close_exc,
+        remote_fatal_msg=remote_fatal_msg,
+        is_dist=is_dist,
+        rank=rank,
+        world_size=world_size,
+        device=device,
+        phase="iql_train",
+    )
 
     return {
         "step": step,

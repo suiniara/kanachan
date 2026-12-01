@@ -60,6 +60,7 @@ from kanachan.training.core.optimizers import (
     adamw_parameter_groups,
     consolidate_optimizer_state,
     dummy_ddp_zero_loss,
+    finalize_ddp_phase_errors,
     move_optimizer_state,
     sync_ddp_step_status,
     validate_optimizer_parameter_coverage,
@@ -1895,16 +1896,9 @@ def _expected_inactive_bc_param_ids(model: TrajectoryBCModel) -> set[int]:
     return model.static_inactive_param_ids()
 
 
-def _compute_microgroup_denoms(
+def _local_bc_microgroup_denoms(
     micro_batches: Sequence[dict[str, Tensor]],
-    *,
-    is_dist: bool,
-    world_size: int,
-    device: torch.device,
-) -> dict[str, float] | None:
-    """Compute exact global BC/NextEvent/FinalRank denominators across microbatches & DDP ranks."""
-    if len(micro_batches) <= 1 and not (is_dist and world_size > 1):
-        return None
+) -> tuple[float, float, float, float]:
     pol_den = 0.0
     fr_den = 0.0
     ev_den = 0.0
@@ -1926,6 +1920,20 @@ def _compute_microgroup_denoms(
             valid = pos_next < bcpu["round_event_len"].long().unsqueeze(1)
             ev_den += float(valid.sum().item()) * bw
             td_den += float((valid & (events[:, 1:, 0] == 3)).sum().item()) * bw
+    return pol_den, fr_den, ev_den, td_den
+
+
+def _compute_microgroup_denoms(
+    micro_batches: Sequence[dict[str, Tensor]],
+    *,
+    is_dist: bool,
+    world_size: int,
+    device: torch.device,
+) -> dict[str, float] | None:
+    """Compute exact global BC/NextEvent/FinalRank denominators across microbatches & DDP ranks."""
+    if len(micro_batches) <= 1 and not (is_dist and world_size > 1):
+        return None
+    pol_den, fr_den, ev_den, td_den = _local_bc_microgroup_denoms(micro_batches)
     if is_dist and world_size > 1:
         sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
         vec = torch.tensor([pol_den, fr_den, ev_den, td_den], device=sync_dev, dtype=torch.float64)
@@ -1937,6 +1945,39 @@ def _compute_microgroup_denoms(
         "ev_den": ev_den,
         "td_den": td_den,
     }
+
+
+def _sync_bc_microgroup_pull_and_denoms(
+    micro_batches: Sequence[dict[str, Tensor]],
+    *,
+    local_pull_fatal: bool,
+    is_dist: bool,
+    world_size: int,
+    device: torch.device,
+) -> tuple[dict[str, float] | None, bool, int]:
+    """Synchronize BC batch-pull exceptions and microgroup denominators in one DDP collective."""
+    pol_den, fr_den, ev_den, td_den = _local_bc_microgroup_denoms(micro_batches)
+    has_data = 1 if micro_batches else 0
+    if not (is_dist and world_size > 1):
+        den = (
+            {"policy_den": pol_den, "fr_den": fr_den, "ev_den": ev_den, "td_den": td_den}
+            if len(micro_batches) > 1
+            else None
+        )
+        return den, bool(local_pull_fatal), has_data
+    sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
+    vec = torch.tensor(
+        [pol_den, fr_den, ev_den, td_den, 1.0 if local_pull_fatal else 0.0, float(has_data)],
+        device=sync_dev,
+        dtype=torch.float64,
+    )
+    dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+    g_pol, g_fr, g_ev, g_td, fatal_cnt, active_cnt = vec.cpu().tolist()
+    return (
+        {"policy_den": g_pol, "fr_den": g_fr, "ev_den": g_ev, "td_den": g_td},
+        (int(round(fatal_cnt)) > 0),
+        int(round(active_cnt)),
+    )
 
 
 def train_trajectory_bc_steps(
@@ -2204,57 +2245,94 @@ def train_trajectory_bc_steps(
                     break
                 continue
 
-            pending_iter = sampler.iter_pending_indexed_batches()
-            if prefetch_batches > 0:
-                prefetcher: BoundedRoundPrefetcher | None = BoundedRoundPrefetcher(
-                    rounds,
-                    pending_iter,
-                    max_prefetch=int(prefetch_batches),
-                    suit_perm_seed=(rank_aug_seed if suit_augmentation else None),
-                    epoch=sampler.epoch,
-                    num_workers=max(1, int(prefetch_workers)),
-                    sampler=sampler,
-                )
-                batch_iter: Iterator[tuple[int, dict[str, Tensor]]] = iter(prefetcher)
-            else:
-                prefetcher = None
-
-                def _direct_iter() -> Iterator[tuple[int, dict[str, Tensor]]]:
-                    for cursor_pos, idxs, bw in pending_iter:
-                        batch_rounds = (
-                            rounds.get_rounds(idxs) if use_batched_fetch else [rounds[i] for i in idxs]
-                        )
-                        if aug_gen is not None:
-                            seed_i = (
-                                rank_aug_seed
-                                + int(sampler.epoch) * 1_000_003
-                                + int(cursor_pos) * 10_007
-                            ) & 0x7FFF_FFFF_FFFF_FFFF
-                            aug_gen.manual_seed(seed_i)
-                        yield cursor_pos, collate_round_batch(
-                            batch_rounds,
-                            suit_perm_generator=aug_gen,
-                            batch_weight=bw,
-                        )
-
-                batch_iter = _direct_iter()
+            prefetcher: BoundedRoundPrefetcher | None = None
+            epoch_body_exc: BaseException | None = None
+            epoch_remote_fatal_msg: str | None = None
+            epoch_close_exc: BaseException | None = None
 
             try:
+                pending_iter = sampler.iter_pending_indexed_batches()
+                if prefetch_batches > 0:
+                    prefetcher = BoundedRoundPrefetcher(
+                        rounds,
+                        pending_iter,
+                        max_prefetch=int(prefetch_batches),
+                        suit_perm_seed=(rank_aug_seed if suit_augmentation else None),
+                        epoch=sampler.epoch,
+                        num_workers=max(1, int(prefetch_workers)),
+                        sampler=sampler,
+                    )
+                    batch_iter: Iterator[tuple[int, dict[str, Tensor]]] = iter(prefetcher)
+                else:
+
+                    def _direct_iter() -> Iterator[tuple[int, dict[str, Tensor]]]:
+                        for cursor_pos, idxs, bw in pending_iter:
+                            batch_rounds = (
+                                rounds.get_rounds(idxs)
+                                if use_batched_fetch
+                                else [rounds[i] for i in idxs]
+                            )
+                            if aug_gen is not None:
+                                seed_i = (
+                                    rank_aug_seed
+                                    + int(sampler.epoch) * 1_000_003
+                                    + int(cursor_pos) * 10_007
+                                ) & 0x7FFF_FFFF_FFFF_FFFF
+                                aug_gen.manual_seed(seed_i)
+                            yield cursor_pos, collate_round_batch(
+                                batch_rounds,
+                                suit_perm_generator=aug_gen,
+                                batch_weight=bw,
+                            )
+
+                    batch_iter = _direct_iter()
+
                 while max_steps is None or step < max_steps:
                     micro_group: list[dict[str, Tensor]] = []
+                    step_pull_exc: BaseException | None = None
                     for _ in range(int(grad_accum_steps)):
-                        nxt = next(batch_iter, None)
+                        try:
+                            nxt = next(batch_iter, None)
+                        except BaseException as exc:  # noqa: BLE001
+                            step_pull_exc = exc
+                            break
                         if nxt is None:
                             break
                         sampler.cursor = nxt[0] + 1
                         micro_group.append(nxt[1])
-                    if not micro_group:
-                        break
+                    if not (is_dist and world_size > 1):
+                        if step_pull_exc is not None:
+                            raise step_pull_exc
+                        if not micro_group:
+                            break
+                        denom_overrides = _compute_microgroup_denoms(
+                            micro_group, is_dist=False, world_size=1, device=device
+                        )
+                    else:
+                        denom_overrides, any_pull_fatal, active_ranks = (
+                            _sync_bc_microgroup_pull_and_denoms(
+                                micro_group,
+                                local_pull_fatal=(step_pull_exc is not None),
+                                is_dist=True,
+                                world_size=world_size,
+                                device=device,
+                            )
+                        )
+                        if any_pull_fatal:
+                            if step_pull_exc is not None:
+                                epoch_body_exc = step_pull_exc
+                            else:
+                                epoch_remote_fatal_msg = "Peer rank failed while reading BC batch."
+                            break
+                        if active_ranks == 0:
+                            break
+                        if active_ranks != world_size:
+                            epoch_body_exc = RuntimeError(
+                                f"BC DDP rank batch exhaustion mismatch: active_ranks={active_ranks} != world_size={world_size}."
+                            )
+                            break
 
                     optimizer.zero_grad(set_to_none=True)
-                    denom_overrides = _compute_microgroup_denoms(
-                        micro_group, is_dist=is_dist, world_size=world_size, device=device
-                    )
 
                     local_fatal = False
                     skipped_forward = bool(last_fatal_msg)
@@ -2499,9 +2577,25 @@ def train_trajectory_bc_steps(
                             aug_generator=aug_gen,
                             numerical_stats=last_stats,
                         )
+            except BaseException as exc:  # noqa: BLE001
+                epoch_body_exc = exc
             finally:
                 if prefetcher is not None:
-                    prefetcher.close()
+                    try:
+                        prefetcher.close(raise_worker_error=True)
+                    except BaseException as exc:  # noqa: BLE001
+                        epoch_close_exc = exc
+
+            finalize_ddp_phase_errors(
+                local_primary_exc=epoch_body_exc,
+                local_close_exc=epoch_close_exc,
+                remote_fatal_msg=epoch_remote_fatal_msg,
+                is_dist=is_dist,
+                rank=rank,
+                world_size=world_size,
+                device=device,
+                phase="bc_epoch",
+            )
 
             if max_steps is None:
                 break

@@ -309,6 +309,7 @@ def quantile_cql_loss(
     trans_denom: float | Tensor | None = None,
     choice_denom: float | Tensor | None = None,
     scale: float | Tensor = 1.0,
+    stats_out: dict[str, Tensor] | None = None,
 ) -> tuple[Tensor, dict[str, Tensor]]:
     """Pairwise Quantile Huber loss + mean-Q CQL regularizer strictly over K >= 2.
 
@@ -399,6 +400,10 @@ def quantile_cql_loss(
             (q_sa.detach() * row_w).sum() / local_trans_den.clamp_min(1e-8),
             torch.zeros_like(local_trans_den),
         )
+        if stats_out is not None:
+            stats_out["qr_num"] = qr_num.detach()
+            stats_out["cql_num"] = cql_num.detach()
+            stats_out["q_sa_sum"] = (q_sa.detach() * row_w).sum()
         return total, {
             "qr_loss": qr_loss.detach(),
             "cql_loss": cql_loss.detach(),
@@ -850,6 +855,7 @@ class JointStructuredIQLModule(nn.Module):
         loss_scale: float | Tensor | None = None,
         denom_overrides: dict[str, float | Tensor] | None = None,
         ddp_world_size: int = 1,
+        return_metric_stats: bool = False,
     ) -> dict[str, Tensor]:
         device = next(self.parameters()).device
         is_amp = (
@@ -981,6 +987,7 @@ class JointStructuredIQLModule(nn.Module):
             u = q_hat - v_f
             v_num = (torch.abs(self.expectile - (u < 0).float()) * u.square() * row_w).sum()
             loss_v = _normalize_weighted_loss(v_num, t_den, world_mul)
+            v_metric_num = v_num.detach().to(dtype=torch.float64)
             if self.final_rank_weight > 0.0 and rank_logits is not None:
                 if "results" in nxt and "sparse" in batch:
                     terminal = nxt["end_of_game"].bool()
@@ -1007,6 +1014,9 @@ class JointStructuredIQLModule(nn.Module):
                 # FinalRank preserves normalization over all real decisions (NOT terminal-only count).
                 loss_rank = _normalize_weighted_loss(rk_num, t_den, world_mul)
                 loss_v = loss_v + self.final_rank_weight * loss_rank
+                v_metric_num = v_metric_num + float(self.final_rank_weight) * rk_num.detach().to(
+                    dtype=torch.float64
+                )
 
             # 2. TD Action Value loss (normalized over real transitions)
             q1_sa = q1_all.float()[b_idx, action]
@@ -1037,6 +1047,7 @@ class JointStructuredIQLModule(nn.Module):
 
             loss_total = loss_v + loss_q + loss_pi
             qr_metrics: dict[str, Tensor] = {}
+            qr_stats: dict[str, Tensor] = {}
             if self.quantile_q_head is not None:
                 qq = self.quantile_q_head(cands, encode)
                 tgt_dist = qr_target_quantiles if qr_target_quantiles is not None else td_target
@@ -1052,6 +1063,7 @@ class JointStructuredIQLModule(nn.Module):
                     trans_denom=t_den,
                     choice_denom=c_den,
                     scale=world_mul,
+                    stats_out=(qr_stats if return_metric_stats else None),
                 )
                 loss_total = loss_total + loss_qr
                 qr_metrics["loss_qr_cql"] = loss_qr.detach()
@@ -1065,23 +1077,27 @@ class JointStructuredIQLModule(nn.Module):
                     loss_total = loss_total * float(loss_scale)
 
             # AWR diagnostics (pure tensorized, zero CUDA sync)
-            w_masked = torch.where(has_choice, weights * row_w, torch.zeros_like(weights))
+            awr_w_sum = torch.where(has_choice, weights * row_w, torch.zeros_like(weights)).sum()
+            awr_w_sq_sum = (weights.square() * choice_w).sum()
+            awr_clip_hits = ((weights >= self.awr_max_weight - 1e-6).float() * choice_w).sum()
+            v_sum = (v_f.detach() * row_w).sum()
+            q_hat_sum = (q_hat * row_w).sum()
+
             n_choice = local_choice_den
-            ess_num = w_masked.sum().square()
-            ess_den = (n_choice * (weights.square() * choice_w).sum()).clamp_min(1e-12)
+            ess_num = awr_w_sum.square()
+            ess_den = (n_choice * awr_w_sq_sum).clamp_min(1e-12)
             ess_ratio = torch.where(n_choice > 0.0, ess_num / ess_den, torch.ones_like(ess_num))
-            clip_hits = ((weights >= self.awr_max_weight - 1e-6).float() * choice_w).sum()
             clip_frac = torch.where(
-                n_choice > 0.0, clip_hits / n_choice.clamp_min(1e-8), torch.zeros_like(clip_hits)
+                n_choice > 0.0, awr_clip_hits / n_choice.clamp_min(1e-8), torch.zeros_like(awr_clip_hits)
             )
             v_mean = torch.where(
                 local_trans_den > 0.0,
-                (v_f.detach() * row_w).sum() / local_trans_den.clamp_min(1e-8),
+                v_sum / local_trans_den.clamp_min(1e-8),
                 torch.zeros_like(local_trans_den),
             )
             q_hat_mean = torch.where(
                 local_trans_den > 0.0,
-                (q_hat * row_w).sum() / local_trans_den.clamp_min(1e-8),
+                q_hat_sum / local_trans_den.clamp_min(1e-8),
                 torch.zeros_like(local_trans_den),
             )
 
@@ -1097,6 +1113,28 @@ class JointStructuredIQLModule(nn.Module):
             "num_choice_steps": local_choice_den.detach(),
         }
         out.update(qr_metrics)
+        if return_metric_stats:
+            zero_stat = torch.zeros_like(local_trans_den)
+            qr_num_loc = qr_stats.get("qr_num", zero_stat)
+            cql_num_loc = qr_stats.get("cql_num", zero_stat)
+            q_sa_sum_loc = qr_stats.get("q_sa_sum", zero_stat)
+            out["_metric_stats"] = torch.stack(
+                [
+                    local_trans_den.detach().to(dtype=torch.float64),
+                    local_choice_den.detach().to(dtype=torch.float64),
+                    v_metric_num,
+                    q_num.detach().to(dtype=torch.float64),
+                    pi_num.detach().to(dtype=torch.float64),
+                    v_sum.detach().to(dtype=torch.float64),
+                    q_hat_sum.detach().to(dtype=torch.float64),
+                    awr_w_sum.detach().to(dtype=torch.float64),
+                    awr_w_sq_sum.detach().to(dtype=torch.float64),
+                    awr_clip_hits.detach().to(dtype=torch.float64),
+                    qr_num_loc.detach().to(dtype=torch.float64),
+                    cql_num_loc.detach().to(dtype=torch.float64),
+                    q_sa_sum_loc.detach().to(dtype=torch.float64),
+                ]
+            )
         return out
 
     def export_actor_module(self) -> TensorDictSequential:

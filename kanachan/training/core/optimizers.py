@@ -1,3 +1,4 @@
+import logging
 import math
 from collections.abc import Iterable
 from typing import Any
@@ -175,6 +176,95 @@ def sync_ddp_step_status(
     dist.all_reduce(status_vec, op=dist.ReduceOp.MAX)
     flags_dev = (status_vec > 0).to(device=device)
     return flags_dev[0], flags_dev[1], flags_dev[2]
+
+
+def attach_cleanup_error_diagnostic(
+    primary_exc: BaseException,
+    cleanup_exc: BaseException,
+    *,
+    context: str = "cleanup",
+) -> None:
+    """Attach a suppressed cleanup/close failure as diagnostic info without overwriting primary_exc."""
+    if cleanup_exc is primary_exc:
+        return
+    msg = f"Suppressed {context} error: {type(cleanup_exc).__name__}: {cleanup_exc}"
+    add_note = getattr(primary_exc, "add_note", None)
+    if callable(add_note):
+        add_note(msg)
+    prev = getattr(primary_exc, "__suppressed_cleanup_errors__", ())
+    setattr(primary_exc, "__suppressed_cleanup_errors__", (*tuple(prev), cleanup_exc))
+    logging.warning(
+        "%s (preserving primary %s: %s)",
+        msg,
+        type(primary_exc).__name__,
+        primary_exc,
+    )
+
+
+def finalize_ddp_phase_errors(
+    *,
+    local_primary_exc: BaseException | None,
+    local_close_exc: BaseException | None,
+    remote_fatal_msg: str | None,
+    is_dist: bool,
+    rank: int,
+    world_size: int,
+    device: torch.device,
+    phase: str = "training",
+) -> None:
+    """Resolve primary vs cleanup exception priority and synchronize fatal state across DDP ranks.
+
+    Must only be invoked after local resource cleanup (prefetcher threads, readers) has
+    already completed on every rank, and strictly before subsequent phase collectives.
+    """
+    local_err = local_primary_exc
+    if local_err is not None and local_close_exc is not None and local_close_exc is not local_err:
+        attach_cleanup_error_diagnostic(local_err, local_close_exc, context=f"{phase} cleanup")
+    elif local_err is None and remote_fatal_msg is None and local_close_exc is not None:
+        local_err = local_close_exc
+
+    if not (is_dist and world_size > 1):
+        if local_err is not None:
+            raise local_err
+        if remote_fatal_msg is not None:
+            err = RuntimeError(remote_fatal_msg)
+            if local_close_exc is not None:
+                attach_cleanup_error_diagnostic(err, local_close_exc, context=f"{phase} cleanup")
+            raise err
+        return
+
+    sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
+    local_flag = (
+        1
+        if (local_err is not None or remote_fatal_msg is not None or local_close_exc is not None)
+        else 0
+    )
+    flag_t = torch.tensor([local_flag], device=sync_dev, dtype=torch.int32)
+    dist.all_reduce(flag_t, op=dist.ReduceOp.MAX)
+    if int(flag_t.item()) == 0:
+        return
+
+    local_summary: str | None = (
+        f"rank {rank}: {type(local_err).__name__}: {local_err}"
+        if local_err is not None
+        else None
+    )
+    summaries: list[str | None] = [None] * world_size
+    dist.all_gather_object(summaries, local_summary)
+
+    if local_err is not None:
+        raise local_err
+
+    peer_detail = "; ".join(s for s in summaries if s is not None)
+    if not peer_detail:
+        peer_detail = remote_fatal_msg or f"peer rank fatal error during {phase}"
+    peer_err = RuntimeError(
+        f"Aborting DDP rank {rank} due to peer rank failure during {phase} "
+        f"[propagated across DDP]: {peer_detail}"
+    )
+    if local_close_exc is not None:
+        attach_cleanup_error_diagnostic(peer_err, local_close_exc, context=f"{phase} cleanup")
+    raise peer_err
 
 
 def online_adamw(module, *, lr, weight_decay, device_type, resume_state=None):
