@@ -1408,10 +1408,23 @@ class TrajectoryBCModel(nn.Module):
         if bb.n_d1_layers == 0:
             inactive.add(id(bb.decoder1.no_event_seat_emb.weight))
             if self.next_event_head is None or self.next_event_weight <= 0.0:
+                shared_d2_tile_ids = {
+                    id(p)
+                    for p in (
+                        *bb.tile_emb.suit_emb.parameters(),
+                        *bb.tile_emb.rank_emb.parameters(),
+                    )
+                }
+                active_d1_ids = (
+                    {id(p) for p in bb.decoder1.disabled_d1_mem.parameters()}
+                    if bb.decoder1.disabled_d1_mem is not None
+                    else set()
+                )
                 inactive.add(id(bb.tile_emb.red5_emb.weight))
-                for name, param in bb.decoder1.named_parameters():
-                    if not name.startswith("disabled_d1_mem"):
-                        inactive.add(id(param))
+                for param in bb.decoder1.parameters():
+                    pid = id(param)
+                    if pid not in active_d1_ids and pid not in shared_d2_tile_ids:
+                        inactive.add(pid)
         return inactive
 
     def forward(

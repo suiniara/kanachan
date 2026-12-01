@@ -13,7 +13,7 @@ from tensordict.nn import TensorDictModule, TensorDictSequential
 from torch import Tensor, nn
 from torch.nn import functional as F
 
-from kanachan.constants import MAX_NUM_ACTION_CANDIDATES, NUM_TYPES_OF_ACTIONS
+from kanachan.constants import MAX_NUM_ACTION_CANDIDATES, NUM_TYPES_OF_ACTIONS, SEAT_INDEX, SEAT_OFFSET
 from kanachan.model_loader import dump_model, dump_object
 from kanachan.nn.decode_converter import DecodeConverter
 from kanachan.nn.decision_decoder import require_tensor
@@ -25,7 +25,7 @@ from kanachan.nn.structured_dual_decoder import (
     _init_linear,
 )
 from kanachan.structured_v2 import PAD_ACTION_ID
-from kanachan.training.core.final_rank import final_rank_loss
+from kanachan.training.core.ranking import scores_to_ranks
 from kanachan.training.online.state import atomic_save
 
 
@@ -57,28 +57,33 @@ def _fp32_linear(lin: nn.Linear, x: Tensor, out_dtype: torch.dtype) -> Tensor:
 
 
 class DuelingQHead(nn.Module):
-    """Mean-subtracted dueling Q head over (h_val, h_cand) in FP32 (§4.4 Track B)."""
+    """Mean-subtracted dueling Q head over (h_val, h_cand) or flat546 global actions in FP32 (§4.4 Track B)."""
 
     def __init__(
         self,
         *,
         input_dimension: int,
         hidden_dimension: int | None = None,
+        head_type: str = "factorized",
         device: torch.device,
         dtype: torch.dtype,
     ) -> None:
         super().__init__()
+        if head_type not in ("factorized", "flat546"):
+            raise ValueError(f"Unsupported head_type: {head_type}")
         hdim = int(hidden_dimension or input_dimension)
         self.input_dimension = input_dimension
         self.hidden_dimension = hdim
+        self.head_type = head_type
 
         self.v_norm = RMSNorm(input_dimension, device=device, dtype=dtype, epsilon=1e-6)
         self.v_fc1 = nn.Linear(input_dimension, hdim, device=device, dtype=dtype)
         self.v_fc2 = nn.Linear(hdim, 1, device=device, dtype=dtype)
 
+        adv_out_dim = 1 if head_type == "factorized" else NUM_TYPES_OF_ACTIONS
         self.a_norm = RMSNorm(input_dimension, device=device, dtype=dtype, epsilon=1e-6)
         self.a_fc1 = nn.Linear(input_dimension, hdim, device=device, dtype=dtype)
-        self.a_fc2 = nn.Linear(hdim, 1, device=device, dtype=dtype)
+        self.a_fc2 = nn.Linear(hdim, adv_out_dim, device=device, dtype=dtype)
 
         for lin in (self.v_fc1, self.v_fc2, self.a_fc1, self.a_fc2):
             _init_linear(lin)
@@ -91,19 +96,30 @@ class DuelingQHead(nn.Module):
                 lin.bias.zero_()
 
     def forward(self, candidates: Tensor, encode: Tensor) -> Tensor:
-        cand_mask = candidates < NUM_TYPES_OF_ACTIONS
+        cand_mask = (candidates >= 0) & (candidates < NUM_TYPES_OF_ACTIONS)
         out_dtype = torch.float64 if encode.dtype == torch.float64 else torch.float32
         with torch.autocast(device_type=encode.device.type, enabled=False):
             h_val = encode[:, 0].to(out_dtype)
-            h_cand = encode[:, 1:].to(out_dtype)
 
             hv = _fp32_rms_norm(self.v_norm, h_val, out_dtype)
             hv = F.silu(_fp32_linear(self.v_fc1, hv, out_dtype))
             v = _fp32_linear(self.v_fc2, hv, out_dtype)  # [B, 1]
 
-            ha = _fp32_rms_norm(self.a_norm, h_cand, out_dtype)
-            ha = F.silu(_fp32_linear(self.a_fc1, ha, out_dtype))
-            adv = _fp32_linear(self.a_fc2, ha, out_dtype).squeeze(-1)  # [B, 32]
+            if self.head_type == "factorized":
+                h_cand = encode[:, 1:].to(out_dtype)
+                ha = _fp32_rms_norm(self.a_norm, h_cand, out_dtype)
+                ha = F.silu(_fp32_linear(self.a_fc1, ha, out_dtype))
+                adv = _fp32_linear(self.a_fc2, ha, out_dtype).squeeze(-1)  # [B, K]
+            else:
+                ha = _fp32_rms_norm(self.a_norm, h_val, out_dtype)
+                ha = F.silu(_fp32_linear(self.a_fc1, ha, out_dtype))
+                all_adv = _fp32_linear(self.a_fc2, ha, out_dtype)  # [B, 546]
+                safe_ids = torch.where(
+                    cand_mask,
+                    candidates.long().clamp(0, NUM_TYPES_OF_ACTIONS - 1),
+                    torch.zeros_like(candidates, dtype=torch.long),
+                )
+                adv = torch.gather(all_adv, 1, safe_ids)  # [B, K]
 
             mask_f = cand_mask.to(out_dtype)
             adv_masked = adv * mask_f
@@ -123,18 +139,29 @@ class QuantileQHead(nn.Module):
         input_dimension: int,
         hidden_dimension: int | None = None,
         num_quantiles: int = 32,
+        head_type: str = "factorized",
         device: torch.device,
         dtype: torch.dtype,
     ) -> None:
         super().__init__()
+        if head_type not in ("factorized", "flat546"):
+            raise ValueError(f"Unsupported head_type: {head_type}")
         hdim = int(hidden_dimension or input_dimension)
         self.input_dimension = input_dimension
         self.hidden_dimension = hdim
         self.num_quantiles = int(num_quantiles)
+        self.head_type = head_type
 
-        self.norm = RMSNorm(2 * input_dimension, device=device, dtype=dtype, epsilon=1e-6)
-        self.fc1 = nn.Linear(2 * input_dimension, hdim, device=device, dtype=dtype)
-        self.fc2 = nn.Linear(hdim, self.num_quantiles, device=device, dtype=dtype)
+        if head_type == "factorized":
+            self.norm = RMSNorm(2 * input_dimension, device=device, dtype=dtype, epsilon=1e-6)
+            self.fc1 = nn.Linear(2 * input_dimension, hdim, device=device, dtype=dtype)
+            self.fc2 = nn.Linear(hdim, self.num_quantiles, device=device, dtype=dtype)
+        else:
+            self.norm = RMSNorm(input_dimension, device=device, dtype=dtype, epsilon=1e-6)
+            self.fc1 = nn.Linear(input_dimension, hdim, device=device, dtype=dtype)
+            self.fc2 = nn.Linear(
+                hdim, NUM_TYPES_OF_ACTIONS * self.num_quantiles, device=device, dtype=dtype
+            )
         _init_linear(self.fc1)
         _init_linear(self.fc2)
 
@@ -145,15 +172,32 @@ class QuantileQHead(nn.Module):
             self.fc2.bias.zero_()
 
     def forward(self, candidates: Tensor, encode: Tensor) -> Tensor:
-        cand_mask = candidates < NUM_TYPES_OF_ACTIONS
+        cand_mask = (candidates >= 0) & (candidates < NUM_TYPES_OF_ACTIONS)
         out_dtype = torch.float64 if encode.dtype == torch.float64 else torch.float32
         with torch.autocast(device_type=encode.device.type, enabled=False):
-            h_val = encode[:, 0:1].to(out_dtype).expand(-1, MAX_NUM_ACTION_CANDIDATES, -1)
-            h_cand = encode[:, 1:].to(out_dtype)
-            cat = torch.cat([h_val, h_cand], dim=-1)
-            h = _fp32_rms_norm(self.norm, cat, out_dtype)
-            h = F.silu(_fp32_linear(self.fc1, h, out_dtype))
-            quantiles = _fp32_linear(self.fc2, h, out_dtype)  # [B, 32, M]
+            if self.head_type == "factorized":
+                h_cand = encode[:, 1:].to(out_dtype)
+                kmax = int(h_cand.shape[1])
+                h_val = encode[:, 0:1].to(out_dtype).expand(-1, kmax, -1)
+                cat = torch.cat([h_val, h_cand], dim=-1)
+                h = _fp32_rms_norm(self.norm, cat, out_dtype)
+                h = F.silu(_fp32_linear(self.fc1, h, out_dtype))
+                quantiles = _fp32_linear(self.fc2, h, out_dtype)  # [B, K, M]
+            else:
+                h_val = encode[:, 0].to(out_dtype)
+                h = _fp32_rms_norm(self.norm, h_val, out_dtype)
+                h = F.silu(_fp32_linear(self.fc1, h, out_dtype))
+                all_q = _fp32_linear(self.fc2, h, out_dtype).view(
+                    h_val.shape[0], NUM_TYPES_OF_ACTIONS, self.num_quantiles
+                )  # [B, 546, M]
+                safe_ids = torch.where(
+                    cand_mask,
+                    candidates.long().clamp(0, NUM_TYPES_OF_ACTIONS - 1),
+                    torch.zeros_like(candidates, dtype=torch.long),
+                )
+                quantiles = torch.gather(
+                    all_q, 1, safe_ids.unsqueeze(-1).expand(-1, -1, self.num_quantiles)
+                )  # [B, K, M]
             return torch.where(cand_mask.unsqueeze(-1), quantiles, torch.zeros_like(quantiles))
 
 
@@ -222,6 +266,36 @@ def compute_qr_dqn_target_quantiles(
         return (r_f.unsqueeze(1) + boot).detach()
 
 
+def _normalize_weighted_loss(
+    num: Tensor,
+    denom: Tensor | float | int,
+    scale: Tensor | float | int = 1.0,
+) -> Tensor:
+    """Normalize a loss numerator by scalar/tensor denominator without CUDA host sync."""
+    if isinstance(denom, Tensor):
+        den_t = denom.to(device=num.device, dtype=torch.float32).reshape(())
+        sc = (
+            scale.to(device=num.device, dtype=torch.float32).reshape(())
+            if isinstance(scale, Tensor)
+            else float(scale)
+        )
+        return torch.where(
+            den_t > 0.0,
+            num * sc / den_t.clamp_min(1e-8),
+            num * 0.0,
+        )
+    den_f = float(denom)
+    if den_f <= 0.0:
+        return num * 0.0
+    if isinstance(scale, Tensor):
+        return (
+            num
+            * scale.to(device=num.device, dtype=torch.float32).reshape(())
+            / max(1e-8, den_f)
+        )
+    return num * (float(scale) / max(1e-8, den_f))
+
+
 def quantile_cql_loss(
     q_quantiles: Tensor,
     candidates: Tensor,
@@ -231,6 +305,10 @@ def quantile_cql_loss(
     alpha: float = 0.1,
     temperature: float = 1.0,
     kappa: float = 1.0,
+    row_weights: Tensor | None = None,
+    trans_denom: float | Tensor | None = None,
+    choice_denom: float | Tensor | None = None,
+    scale: float | Tensor = 1.0,
 ) -> tuple[Tensor, dict[str, Tensor]]:
     """Pairwise Quantile Huber loss + mean-Q CQL regularizer strictly over K >= 2.
 
@@ -286,8 +364,22 @@ def quantile_cql_loss(
             / float(num_q)
         ).view(1, num_q, 1)
         weight = torch.abs(taus - (delta.detach() < 0.0).float())
-        # Average over target quantiles (dim=2), sum over predicted quantiles (dim=1), mean over batch.
-        qr_loss = (weight * huber_norm).mean(dim=2).sum(dim=1).mean()
+        if row_weights is None:
+            row_w = torch.ones_like(q_f[:, 0, 0])
+        elif isinstance(row_weights, Tensor):
+            row_w = row_weights.to(device=q_f.device, dtype=torch.float32)
+            row_w = row_w.expand(bsz) if row_w.ndim == 0 else row_w.reshape(bsz)
+        elif isinstance(row_weights, (int, float)):
+            row_w = torch.full_like(q_f[:, 0, 0], float(row_weights))
+        else:
+            row_w = torch.as_tensor(row_weights, device=q_f.device, dtype=torch.float32).reshape(bsz)
+
+        # Average over target quantiles (dim=2), sum over predicted quantiles (dim=1), weighted mean over real transitions.
+        qr_per_row = (weight * huber_norm).mean(dim=2).sum(dim=1)
+        qr_num = (qr_per_row * row_w).sum()
+        local_trans_den = row_w.sum()
+        t_den: Tensor | float | int = local_trans_den if trans_denom is None else trans_denom
+        qr_loss = _normalize_weighted_loss(qr_num, t_den, scale)
 
         q_mean = q_f.mean(dim=-1)  # [B, 32]
         masked_q = q_mean.masked_fill(~cand_mask, -torch.inf)
@@ -296,13 +388,21 @@ def quantile_cql_loss(
             temp_f * torch.logsumexp(masked_q / temp_f, dim=-1) - q_sa
         )
         has_choice = cand_mask.sum(dim=-1) >= 2
-        has_f = has_choice.float()
-        cql_loss = (cql_gap * has_f).sum() / has_f.sum().clamp_min(1.0)
+        choice_w = has_choice.float() * row_w
+        cql_num = (cql_gap * choice_w).sum()
+        local_choice_den = choice_w.sum()
+        c_den: Tensor | float | int = local_choice_den if choice_denom is None else choice_denom
+        cql_loss = _normalize_weighted_loss(cql_num, c_den, scale)
         total = qr_loss + alpha_f * cql_loss
+        q_mean_chosen = torch.where(
+            local_trans_den > 0.0,
+            (q_sa.detach() * row_w).sum() / local_trans_den.clamp_min(1e-8),
+            torch.zeros_like(local_trans_den),
+        )
         return total, {
             "qr_loss": qr_loss.detach(),
             "cql_loss": cql_loss.detach(),
-            "q_mean_chosen": q_sa.detach().mean(),
+            "q_mean_chosen": q_mean_chosen,
         }
 
 
@@ -452,8 +552,12 @@ class JointStructuredIQLModule(nn.Module):
         )
         self.value_head.zero_output()
 
-        self.q1_head = DuelingQHead(input_dimension=d, device=device, dtype=dtype)
-        self.q2_head = DuelingQHead(input_dimension=d, device=device, dtype=dtype)
+        self.q1_head = DuelingQHead(
+            input_dimension=d, head_type=ht, device=device, dtype=dtype
+        )
+        self.q2_head = DuelingQHead(
+            input_dimension=d, head_type=ht, device=device, dtype=dtype
+        )
 
         self.q1_target_head = copy.deepcopy(self.q1_head)
         self.q2_target_head = copy.deepcopy(self.q2_head)
@@ -466,6 +570,7 @@ class JointStructuredIQLModule(nn.Module):
             self.quantile_q_head = QuantileQHead(
                 input_dimension=d,
                 num_quantiles=num_quantiles,
+                head_type=ht,
                 device=device,
                 dtype=dtype,
             )
@@ -626,10 +731,23 @@ class JointStructuredIQLModule(nn.Module):
                 }
             )
         if bb.n_d1_layers == 0:
+            shared_d2_tile_ids = {
+                id(p)
+                for p in (
+                    *bb.tile_emb.suit_emb.parameters(),
+                    *bb.tile_emb.rank_emb.parameters(),
+                )
+            }
+            active_d1_ids = (
+                {id(p) for p in bb.decoder1.disabled_d1_mem.parameters()}
+                if bb.decoder1.disabled_d1_mem is not None
+                else set()
+            )
             inactive.add(id(bb.tile_emb.red5_emb.weight))
-            for name, param in bb.decoder1.named_parameters():
-                if not name.startswith("disabled_d1_mem"):
-                    inactive.add(id(param))
+            for param in bb.decoder1.parameters():
+                pid = id(param)
+                if pid not in active_d1_ids and pid not in shared_d2_tile_ids:
+                    inactive.add(pid)
         return inactive
 
     def parameter_groups(
@@ -730,6 +848,8 @@ class JointStructuredIQLModule(nn.Module):
         *,
         amp_dtype: torch.dtype | None = None,
         loss_scale: float | Tensor | None = None,
+        denom_overrides: dict[str, float | Tensor] | None = None,
+        ddp_world_size: int = 1,
     ) -> dict[str, Tensor]:
         device = next(self.parameters()).device
         is_amp = (
@@ -837,13 +957,42 @@ class JointStructuredIQLModule(nn.Module):
                 bc_log_pi = torch.where(cm_bc, bc_lp, torch.zeros_like(bc_lp)).detach()
 
         with torch.autocast(device_type=encode.device.type, enabled=False):
-            # 1. Expectile Value loss
+            if "batch_weight" in batch:
+                bw_raw = batch["batch_weight"].to(device=encode.device, dtype=torch.float32)
+                row_w = bw_raw.expand(bsz) if bw_raw.ndim == 0 else bw_raw.reshape(bsz)
+            else:
+                row_w = torch.ones_like(reward)
+
+            world_mul = float(ddp_world_size) if denom_overrides is not None else 1.0
+            cand_mask = cands < NUM_TYPES_OF_ACTIONS
+            has_choice = cand_mask.sum(dim=-1) >= 2
+            choice_w = has_choice.float() * row_w
+            local_trans_den = row_w.sum()
+            local_choice_den = choice_w.sum()
+            if denom_overrides is not None:
+                t_den: Tensor | float | int = denom_overrides["trans_den"]
+                c_den: Tensor | float | int = denom_overrides["choice_den"]
+            else:
+                t_den = local_trans_den
+                c_den = local_choice_den
+
+            # 1. Expectile Value loss (normalized over real transitions)
             v_f = v_pred.float()
             u = q_hat - v_f
-            loss_v = (torch.abs(self.expectile - (u < 0).float()) * u.square()).mean()
+            v_num = (torch.abs(self.expectile - (u < 0).float()) * u.square() * row_w).sum()
+            loss_v = _normalize_weighted_loss(v_num, t_den, world_mul)
             if self.final_rank_weight > 0.0 and rank_logits is not None:
                 if "results" in nxt and "sparse" in batch:
-                    loss_rank = final_rank_loss(rank_logits.float(), batch)
+                    terminal = nxt["end_of_game"].bool()
+                    scores = nxt["results"][:, 10:14]
+                    seats = batch["sparse"][:, SEAT_INDEX].long() - SEAT_OFFSET
+                    require_tensor(
+                        ((seats >= 0) & (seats < 4)).all(), "Invalid starting seat."
+                    )
+                    ranks = scores_to_ranks(scores)
+                    target = ranks.gather(1, seats[:, None]).squeeze(1)
+                    rk_ce = F.cross_entropy(rank_logits.float(), target, reduction="none")
+                    rk_num = (rk_ce.masked_fill(~terminal, 0.0) * row_w).sum()
                 elif "final_rank" in nxt:
                     eog = nxt["end_of_game"].bool() if "end_of_game" in nxt else done
                     rk_tgt = nxt["final_rank"].long()
@@ -852,18 +1001,21 @@ class JointStructuredIQLModule(nn.Module):
                         "Invalid next.final_rank; expected [0, 3] on end_of_game rows.",
                     )
                     rk_ce = F.cross_entropy(rank_logits.float(), rk_tgt.clamp(0, 3), reduction="none")
-                    loss_rank = rk_ce.masked_fill(~eog, 0.0).mean()
+                    rk_num = (rk_ce.masked_fill(~eog, 0.0) * row_w).sum()
                 else:
-                    loss_rank = rank_logits.float().sum() * 0.0
+                    rk_num = rank_logits.float().sum() * 0.0
+                # FinalRank preserves normalization over all real decisions (NOT terminal-only count).
+                loss_rank = _normalize_weighted_loss(rk_num, t_den, world_mul)
                 loss_v = loss_v + self.final_rank_weight * loss_rank
 
-            # 2. TD Action Value loss
+            # 2. TD Action Value loss (normalized over real transitions)
             q1_sa = q1_all.float()[b_idx, action]
             q2_sa = q2_all.float()[b_idx, action]
-            loss_q = 0.5 * (F.mse_loss(q1_sa, td_target) + F.mse_loss(q2_sa, td_target))
+            q_per_row = 0.5 * ((q1_sa - td_target).square() + (q2_sa - td_target).square())
+            q_num = (q_per_row * row_w).sum()
+            loss_q = _normalize_weighted_loss(q_num, t_den, world_mul)
 
-            # 3. AWR Policy extraction (+ optional BC KL) strictly masked on K >= 2
-            cand_mask = cands < NUM_TYPES_OF_ACTIONS
+            # 3. AWR Policy extraction (+ optional BC KL) strictly masked & normalized on K >= 2
             masked_logits = logits.float().masked_fill(~cand_mask, -torch.inf)
             log_pi = F.log_softmax(masked_logits, dim=-1)
             log_pi_safe = torch.where(cand_mask, log_pi, torch.zeros_like(log_pi))
@@ -880,9 +1032,8 @@ class JointStructuredIQLModule(nn.Module):
                 kl_step = (probs_safe * (log_pi_safe - bc_log_pi)).sum(dim=-1)
                 per_step_pi = per_step_pi + self.kl_coef * kl_step
 
-            has_choice = cand_mask.sum(dim=-1) >= 2
-            has_f = has_choice.float()
-            loss_pi = (per_step_pi * has_f).sum() / has_f.sum().clamp_min(1.0)
+            pi_num = (per_step_pi * choice_w).sum()
+            loss_pi = _normalize_weighted_loss(pi_num, c_den, world_mul)
 
             loss_total = loss_v + loss_q + loss_pi
             qr_metrics: dict[str, Tensor] = {}
@@ -897,28 +1048,41 @@ class JointStructuredIQLModule(nn.Module):
                     alpha=self.quantile_cql_alpha,
                     temperature=self.cql_temperature,
                     kappa=1.0,
+                    row_weights=row_w,
+                    trans_denom=t_den,
+                    choice_denom=c_den,
+                    scale=world_mul,
                 )
                 loss_total = loss_total + loss_qr
                 qr_metrics["loss_qr_cql"] = loss_qr.detach()
 
-            scale_t = torch.ones((), device=loss_total.device, dtype=torch.float32)
-            if "batch_weight" in batch:
-                scale_t = scale_t * batch["batch_weight"].float().mean().reshape(()).to(device=loss_total.device)
             if loss_scale is not None:
-                scale_t = scale_t * torch.as_tensor(
-                    loss_scale, device=loss_total.device, dtype=torch.float32
-                ).reshape(())
-            loss_total = loss_total * scale_t
+                if isinstance(loss_scale, Tensor):
+                    loss_total = loss_total * loss_scale.to(
+                        device=loss_total.device, dtype=torch.float32
+                    ).reshape(())
+                else:
+                    loss_total = loss_total * float(loss_scale)
 
             # AWR diagnostics (pure tensorized, zero CUDA sync)
-            w_masked = torch.where(has_choice, weights, torch.zeros_like(weights))
-            n_choice = has_f.sum()
+            w_masked = torch.where(has_choice, weights * row_w, torch.zeros_like(weights))
+            n_choice = local_choice_den
             ess_num = w_masked.sum().square()
-            ess_den = (n_choice * w_masked.square().sum()).clamp_min(1e-12)
+            ess_den = (n_choice * (weights.square() * choice_w).sum()).clamp_min(1e-12)
             ess_ratio = torch.where(n_choice > 0.0, ess_num / ess_den, torch.ones_like(ess_num))
-            clip_hits = ((weights >= self.awr_max_weight - 1e-6).float() * has_f).sum()
+            clip_hits = ((weights >= self.awr_max_weight - 1e-6).float() * choice_w).sum()
             clip_frac = torch.where(
-                n_choice > 0.0, clip_hits / n_choice.clamp_min(1.0), torch.zeros_like(clip_hits)
+                n_choice > 0.0, clip_hits / n_choice.clamp_min(1e-8), torch.zeros_like(clip_hits)
+            )
+            v_mean = torch.where(
+                local_trans_den > 0.0,
+                (v_f.detach() * row_w).sum() / local_trans_den.clamp_min(1e-8),
+                torch.zeros_like(local_trans_den),
+            )
+            q_hat_mean = torch.where(
+                local_trans_den > 0.0,
+                (q_hat * row_w).sum() / local_trans_den.clamp_min(1e-8),
+                torch.zeros_like(local_trans_den),
             )
 
         out: dict[str, Tensor] = {
@@ -926,11 +1090,11 @@ class JointStructuredIQLModule(nn.Module):
             "loss_v": loss_v.detach(),
             "loss_q": loss_q.detach(),
             "loss_pi": loss_pi.detach(),
-            "v_mean": v_f.detach().mean(),
-            "q_hat_mean": q_hat.mean(),
+            "v_mean": v_mean,
+            "q_hat_mean": q_hat_mean,
             "awr_ess_ratio": ess_ratio.detach(),
             "awr_clip_frac": clip_frac.detach(),
-            "num_choice_steps": has_f.sum().detach(),
+            "num_choice_steps": local_choice_den.detach(),
         }
         out.update(qr_metrics)
         return out

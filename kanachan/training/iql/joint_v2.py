@@ -149,6 +149,8 @@ def build_joint_iql_recipe(
         iql_cfg["qr_double_q"] = bool(module.qr_double_q)
         iql_cfg["quantile_cql_alpha"] = float(module.quantile_cql_alpha)
         iql_cfg["cql_temperature"] = float(module.cql_temperature)
+    if module.backbone.head_type == "flat546":
+        iql_cfg["q_head_mode"] = "flat546_global"
     recipe_obj: dict[str, Any] = {
         "format_version": 2,
         "architecture": ARCHITECTURE_ID,
@@ -305,6 +307,17 @@ def load_joint_iql_checkpoint(
         raise ValueError("Joint IQL resume source_data_sha256 differs (Fail-Closed).")
     if saved_recipe.get("preprocess_recipe_sha256") != expected_recipe.get("preprocess_recipe_sha256"):
         raise ValueError("Joint IQL resume preprocess_recipe_sha256 differs (Fail-Closed).")
+    if (
+        expected_recipe.get("backbone", {}).get("head_type") == "flat546"
+        and saved_recipe.get("iql", {}).get("q_head_mode")
+        != expected_recipe.get("iql", {}).get("q_head_mode")
+    ):
+        raise ValueError(
+            "Joint IQL checkpoint uses an incompatible legacy flat546 Q-head layout "
+            f"(saved q_head_mode={saved_recipe.get('iql', {}).get('q_head_mode')!r} != "
+            f"{expected_recipe.get('iql', {}).get('q_head_mode')!r}); "
+            "refusing to load mismatched Q-head parameters (Fail-Closed)."
+        )
     if saved_recipe != expected_recipe:
         raise ValueError("Joint IQL resume recipe/manifest/GRP differs (Fail-Closed).")
     raw = module.module if isinstance(module, DistributedDataParallel) else module
@@ -533,6 +546,45 @@ def _optimizer_step_with_grad_scaler(
             del optimizer.found_inf  # type: ignore[attr-defined]
 
 
+def _batch_row_weights_cpu(bcpu: TensorDict | Mapping[str, Any], bsz: int) -> Tensor:
+    if "batch_weight" in bcpu:
+        bw = bcpu["batch_weight"].detach().to(device="cpu", dtype=torch.float64)
+        return bw.expand(bsz) if bw.ndim == 0 else bw.reshape(bsz)
+    return torch.ones((bsz,), device="cpu", dtype=torch.float64)
+
+
+def _compute_iql_microgroup_denoms(
+    micro_batches: Sequence[TensorDict | Mapping[str, Any]],
+    *,
+    is_dist: bool,
+    world_size: int,
+    device: torch.device,
+) -> dict[str, float] | None:
+    """Compute exact global Joint-IQL transition and K>=2 choice denominators across microbatches & DDP ranks."""
+    if len(micro_batches) <= 1 and not (is_dist and world_size > 1):
+        return None
+    trans_den = 0.0
+    choice_den = 0.0
+    for bcpu in micro_batches:
+        cands = bcpu["candidates"]
+        bsz = int(cands.shape[0])
+        row_w = _batch_row_weights_cpu(bcpu, bsz)
+        has_choice = ((cands < NUM_TYPES_OF_ACTIONS).sum(dim=-1) >= 2).to(
+            device="cpu", dtype=torch.float64
+        )
+        trans_den += float(row_w.sum().item())
+        choice_den += float((row_w * has_choice).sum().item())
+    if is_dist and world_size > 1:
+        sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
+        vec = torch.tensor([trans_den, choice_den], device=sync_dev, dtype=torch.float64)
+        dist.all_reduce(vec, op=dist.ReduceOp.SUM)
+        trans_den, choice_den = vec.cpu().tolist()
+    return {
+        "trans_den": float(trans_den),
+        "choice_den": float(choice_den),
+    }
+
+
 def train_joint_iql_batches(
     module: JointStructuredIQLModule,
     batches: Sequence[TensorDict] | Any,
@@ -755,40 +807,24 @@ def train_joint_iql_batches(
         while max_steps is None or step < max_steps:
             micro_group: list[TensorDict] = []
             reached_end = False
-            any_ghost_group = False
             for _ in range(int(grad_accum_steps)):
-                b, mb_end, mb_ghost = _pull_microbatch()
+                b, mb_end, _mb_ghost = _pull_microbatch()
                 if b is None:
                     reached_end = True
                     break
                 micro_group.append(b)
-                any_ghost_group = any_ghost_group or mb_ghost
                 if mb_end:
                     reached_end = True
                     break
             if not micro_group:
                 break
 
-            local_w_sum = 0.0
-            any_bw_key = False
-            for bcpu in micro_group:
-                has_bw = "batch_weight" in bcpu.keys()
-                any_bw_key = any_bw_key or has_bw
-                bw = float(bcpu["batch_weight"].mean().item()) if has_bw else 1.0
-                local_w_sum += bw
-
-            if is_dist and world_size > 1 and (
-                int(grad_accum_steps) > 1 or any_ghost_group or ((not is_stream) and any_bw_key)
-            ):
-                sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
-                w_vec = torch.tensor([local_w_sum], device=sync_dev, dtype=torch.float64)
-                dist.all_reduce(w_vec, op=dist.ReduceOp.SUM)
-                global_w_sum = max(1e-8, float(w_vec.item()))
-                loss_scale: float | None = float(world_size) / global_w_sum
-            elif len(micro_group) > 1 or local_w_sum <= 0.0:
-                loss_scale = 1.0 / max(1e-8, local_w_sum) if local_w_sum > 0.0 else 0.0
-            else:
-                loss_scale = None
+            denom_overrides = _compute_iql_microgroup_denoms(
+                micro_group,
+                is_dist=is_dist,
+                world_size=world_size,
+                device=device,
+            )
 
             optimizer.zero_grad(set_to_none=True)
 
@@ -817,7 +853,12 @@ def train_joint_iql_batches(
                             enabled=bool(is_amp),
                             cache_enabled=False,
                         ):
-                            out = runner(batch, amp_dtype=amp_dtype, loss_scale=loss_scale)
+                            out = runner(
+                                batch,
+                                amp_dtype=amp_dtype,
+                                denom_overrides=denom_overrides,
+                                ddp_world_size=world_size,
+                            )
                         if ddp_runner and is_last_micro:
                             last_forward_armed_reducer = True
                         loss = out["loss"]

@@ -105,11 +105,18 @@ MAX_BC_ROUNDS: int = UINT32_MAX
 _SENTINEL = object()
 
 
-def _validate_bc_round_capacity(count: int, *, context: str = "num_rounds") -> int:
-    """Enforce uint32 Round ID limit (0 .. MAX_BC_ROUNDS inclusive) fail-closed."""
-    if isinstance(count, bool):
-        raise ValueError(f"{context} must be an integer, got bool.")
-    val = int(count)
+def _validate_bc_round_capacity(count: Any, *, context: str = "num_rounds") -> int:
+    """Enforce strict integer uint32 Round ID limit (0 .. MAX_BC_ROUNDS inclusive) fail-closed."""
+    if isinstance(count, (bool, np.bool_)):
+        raise ValueError(f"{context} must be an integer, got bool ({count!r}).")
+    if isinstance(count, np.ndarray):
+        raise ValueError(f"{context} must be an integer scalar, got ndarray ({count!r}).")
+    try:
+        val = int(operator.index(count))
+    except TypeError as exc:
+        raise ValueError(
+            f"{context} must be an integer, got {type(count).__name__} ({count!r})."
+        ) from exc
     if val < 0 or val > MAX_BC_ROUNDS:
         raise ValueError(
             f"{context}={val} exceeds supported uint32 BC dataset capacity [0, {MAX_BC_ROUNDS}]."
@@ -477,6 +484,7 @@ def _external_merge_sorted_runs(
     rec_size = dtype.itemsize
     run_chunk_bytes = max(1, int(run_records)) * rec_size
     flush_bytes = 64 * 1024
+    emit_records = max(1, flush_bytes // rec_size)
     read_recs = max(16, min(512, (256 * 1024) // max(1, max_fan_in * rec_size)))
     work_dir.mkdir(parents=True, exist_ok=True)
     key_get = operator.itemgetter(0)
@@ -539,15 +547,16 @@ def _external_merge_sorted_runs(
         unsorted_path.unlink(missing_ok=True)
 
         if single_chunk_arr is not None:
-            raw_bytes = single_chunk_arr.tobytes()
-            del single_chunk_arr
+            arr_ref = single_chunk_arr
+            single_chunk_arr = None
 
-            def _single_chunk_iter() -> Iterator[bytes]:
-                mv = memoryview(raw_bytes)
-                for off in range(0, len(raw_bytes), flush_bytes):
-                    yield bytes(mv[off : off + flush_bytes])
+            def _single_chunk_iter(arr: np.ndarray) -> Iterator[bytes]:
+                n_recs = int(arr.shape[0])
+                for start in range(0, n_recs, emit_records):
+                    yield arr[start : start + emit_records].tobytes()
 
-            gen = _single_chunk_iter()
+            gen = _single_chunk_iter(arr_ref)
+            del arr_ref
             try:
                 emit_fn(gen)
             finally:
@@ -625,14 +634,11 @@ def _external_merge_sorted_runs(
 
             def _chunked_merged() -> Iterator[bytes]:
                 buf: list[bytes] = []
-                buf_bytes = 0
                 for _k, rec_bytes in heapq.merge(*iters, key=key_get):
                     buf.append(rec_bytes)
-                    buf_bytes += rec_size
-                    if buf_bytes >= flush_bytes:
+                    if len(buf) >= emit_records:
                         yield b"".join(buf)
                         buf.clear()
-                        buf_bytes = 0
                 if buf:
                     yield b"".join(buf)
 
@@ -906,9 +912,11 @@ class DiskLengthBucketBatchSampler:
             meta = json.loads(meta_p.read_text(encoding="utf-8"))
         except Exception:
             return False
+        if not isinstance(meta, dict):
+            return False
         exp = self._expected_schedule_meta(epoch)
         for k, v in exp.items():
-            if meta.get(k) != v:
+            if type(meta.get(k)) is not type(v) or meta.get(k) != v:
                 return False
         tot_batches = int(meta["total_batches"])
         if sched_p.stat().st_size != tot_batches * _SCHED_STRUCT.size:
@@ -1549,13 +1557,19 @@ class SpoolingRoundBCDataSource:
             meta = json.loads(self.meta_path.read_text(encoding="utf-8"))
         except Exception:
             return False
+        if not isinstance(meta, dict):
+            return False
         if meta.get("format") != "kanachan_bc_round_spool_v3":
             return False
         if "num_rounds" not in meta:
             return False
         n_rounds = _validate_bc_round_capacity(
-            int(meta["num_rounds"]), context="cached meta num_rounds"
+            meta["num_rounds"], context="cached meta num_rounds"
         )
+        if meta.get("max_rounds") is not None:
+            _validate_bc_round_capacity(
+                meta["max_rounds"], context="cached meta max_rounds"
+            )
         if not meta.get("ordered_sample_sha256"):
             return False
         if meta.get("source_data_sha256") != self.source_data_sha256:
@@ -1571,7 +1585,7 @@ class SpoolingRoundBCDataSource:
             ("max_rounds", self.max_rounds),
             ("schema_version", self.schema_version),
         ):
-            if meta.get(key) != cur_val:
+            if type(meta.get(key)) is not type(cur_val) or meta.get(key) != cur_val:
                 return False
 
         exp_idx_bytes = int(meta["index_bytes"])
@@ -1982,6 +1996,11 @@ class BoundedRoundPrefetcher:
         self._thread = threading.Thread(target=self._run, name="bc-v2-prefetch", daemon=True)
         self._thread.start()
 
+    def _record_worker_error(self, exc: BaseException) -> None:
+        with self._error_lock:
+            if self._worker_error is None:
+                self._worker_error = exc
+
     def _release_current_thread_readers(self) -> None:
         for obj in (self._source, self._sampler):
             if obj is not None and hasattr(obj, "close_thread_readers"):
@@ -2034,7 +2053,7 @@ class BoundedRoundPrefetcher:
                         break
             else:
                 from collections import deque
-                from concurrent.futures import ThreadPoolExecutor
+                from concurrent.futures import CancelledError, ThreadPoolExecutor
 
                 max_in_flight = max(self._num_workers, min(self._max_prefetch, self._num_workers * 2))
                 in_flight: deque[Any] = deque()
@@ -2054,16 +2073,24 @@ class BoundedRoundPrefetcher:
                             pos, batch_cpu = fut.result()
                             if not self._put_respecting_stop(("ok", pos, batch_cpu)):
                                 break
+                    except BaseException as exc:  # noqa: BLE001
+                        self._record_worker_error(exc)
+                        raise
                     finally:
                         pending_futs = list(in_flight)
                         in_flight.clear()
                         for fut in pending_futs:
                             fut.cancel()
                         for fut in pending_futs:
+                            if fut.cancelled():
+                                continue
                             try:
                                 fut.result()
-                            except BaseException:
-                                pass
+                            except CancelledError as exc:
+                                if not fut.cancelled():
+                                    self._record_worker_error(exc)
+                            except BaseException as exc:  # noqa: BLE001
+                                self._record_worker_error(exc)
                         cleanup_barrier = threading.Barrier(self._num_workers)
 
                         def _cleanup_worker_tls() -> None:
@@ -2081,12 +2108,15 @@ class BoundedRoundPrefetcher:
                             except BaseException:
                                 pass
             if not self._stop.is_set():
-                self._put_respecting_stop(_SENTINEL)
-        except BaseException as exc:  # noqa: BLE001
-            if not self._stop.is_set():
                 with self._error_lock:
-                    if self._worker_error is None:
-                        self._worker_error = exc
+                    err = self._worker_error
+                if err is not None:
+                    self._put_respecting_stop(("err", err))
+                else:
+                    self._put_respecting_stop(_SENTINEL)
+        except BaseException as exc:  # noqa: BLE001
+            self._record_worker_error(exc)
+            if not self._stop.is_set():
                 self._put_respecting_stop(("err", exc))
         finally:
             if it is not None and hasattr(it, "close"):
