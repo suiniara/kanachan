@@ -1412,7 +1412,8 @@ class DiskLengthBucketBatchSampler:
             "drop_last": self.drop_last,
         }
 
-    def load_state_dict(self, state: dict[str, Any]) -> None:
+    def validate_resume_state(self, state: dict[str, Any]) -> tuple[int, int]:
+        """Validate without changing state or entering schedule collectives."""
         if state.get("format") != "kanachan_disk_sampler_v2":
             raise ValueError(
                 f"Incompatible DiskLengthBucketBatchSampler state format: {state.get('format')!r}."
@@ -1435,17 +1436,24 @@ class DiskLengthBucketBatchSampler:
             or bool(state.get("drop_last", False)) != self.drop_last
         ):
             raise ValueError("DiskLengthBucketBatchSampler config mismatch on resume.")
-        target_epoch = int(state["epoch"])
-        if target_epoch < 0:
-            raise ValueError(f"DiskLengthBucketBatchSampler invalid negative epoch={target_epoch} on resume.")
-        if target_epoch != self.epoch:
-            self._ensure_epoch_schedule(target_epoch)
-        target_cursor = int(state["cursor"])
+        epoch, cursor = state["epoch"], state["cursor"]
+        if type(epoch) is not int or epoch < 0 or not -(1 << 63) <= self.seed + epoch * 1009 < (1 << 64):
+            raise ValueError(f"DiskLengthBucketBatchSampler invalid epoch={epoch!r} on resume.")
+        if type(cursor) is not int or not 0 <= cursor <= len(self):
+            raise ValueError(f"DiskLengthBucketBatchSampler cursor={cursor!r} out of bounds [0, {len(self)}] on resume.")
+        return epoch, cursor
+
+    def apply_resume_cursor(self, target_cursor: int) -> None:
         if not 0 <= target_cursor <= len(self):
             raise ValueError(
                 f"DiskLengthBucketBatchSampler cursor={target_cursor} out of bounds [0, {len(self)}] on resume."
             )
         self.cursor = target_cursor
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        epoch, cursor = self.validate_resume_state(state)
+        self.reset_epoch(epoch)
+        self.apply_resume_cursor(cursor)
 
 
 class SpoolingRoundBCDataSource:
@@ -1497,8 +1505,9 @@ class SpoolingRoundBCDataSource:
         self.allow_unlabeled = bool(allow_unlabeled)
         self.allow_incomplete = bool(allow_incomplete)
         self.enable_early_shape_hint = bool(enable_early_shape_hint)
-        self.reward_weights: tuple[float, float, float, float] = validate_reward_weights(
-            reward_weights
+        self.reward_weights = ddp_sync_local_call(
+            lambda: validate_reward_weights(reward_weights),
+            is_ddp=is_ddp, phase="bc_validate_reward_weights",
         )
         self.schema_version = str(schema_version or SOURCE_V3_BC_FORMAT_VERSION)
 
@@ -1522,20 +1531,18 @@ class SpoolingRoundBCDataSource:
         if cache_dir is None:
             self._temp_dir = tempfile.TemporaryDirectory(prefix="kanachan_bc_spool_")
             self.cache_root = Path(self._temp_dir.name)
-            self.cache_dir = self.cache_root
             self._persistent_cache = False
+            self._set_cache_dir(self.cache_root)
         else:
             self.cache_root = Path(cache_dir)
-            spool_key = hashlib.sha256(
-                f"{self.source_data_sha256}:{self.spool_recipe_sha256}".encode("utf-8")
+            # Physical layout affects file offsets but not the ordered training identity.
+            key = hashlib.sha256(
+                f"layout-v1:{self.source_data_sha256}:{self.spool_recipe_sha256}:"
+                f"{self.num_hash_buckets}:{self.max_bucket_bytes}".encode("ascii")
             ).hexdigest()[:24]
-            self.cache_dir = self.cache_root / f"v2_{spool_key}"
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self._cache_prefix = f"v2_{key}_"
+            self._current_path = self.cache_root / f"v2_{key}.current"
             self._persistent_cache = True
-
-        self.rounds_path = self.cache_dir / "rounds.bin"
-        self.index_path = self.cache_dir / "index.bin"
-        self.meta_path = self.cache_dir / "meta.json"
         self.preprocess_recipe_sha256 = compute_bc_preprocess_fingerprint(
             allow_unlabeled=self.allow_unlabeled,
             allow_incomplete=self.allow_incomplete,
@@ -1575,10 +1582,11 @@ class SpoolingRoundBCDataSource:
             sync_box: list[Any] = [None]
             if rank == 0:
                 try:
-                    if not (reuse_cache and self._try_load_cached_meta()):
+                    if not (reuse_cache and self._try_load_current()):
                         self._build_disk_cache()
                     sync_box[0] = {
                         "ok": True,
+                        "generation": self.cache_dir.name,
                         "num_rounds": self.num_rounds,
                         "index_sha256": self.index_sha256,
                         "rounds_sha256": self.rounds_sha256,
@@ -1594,6 +1602,9 @@ class SpoolingRoundBCDataSource:
             def _verify_peer_spool() -> None:
                 if rank == 0:
                     return
+                # Pin rank zero's generation even if a different job just published.
+                if self._persistent_cache:
+                    self._pin_cache_generation(msg["generation"])
                 if not self._try_load_cached_meta():
                     raise RuntimeError(
                         f"Shared BC spool cache unavailable on rank {rank}: {self.cache_dir}"
@@ -1609,10 +1620,32 @@ class SpoolingRoundBCDataSource:
                     )
 
             ddp_sync_local_call(_verify_peer_spool, is_ddp=True, phase="bc_verify_peer_spool")
-        elif reuse_cache and self._try_load_cached_meta():
-            pass
-        else:
+        elif not (reuse_cache and self._try_load_current()):
             self._build_disk_cache()
+
+    def _set_cache_dir(self, path: Path) -> None:
+        self.cache_dir = path
+        self.rounds_path = path / "rounds.bin"
+        self.index_path = path / "index.bin"
+        self.meta_path = path / "meta.json"
+
+    def _pin_cache_generation(self, name: str) -> None:
+        suffix = name.removeprefix(self._cache_prefix)
+        if not name.startswith(self._cache_prefix) or len(suffix) != 32 or any(
+            c not in "0123456789abcdef" for c in suffix
+        ):
+            raise ValueError(f"Invalid BC cache generation for this layout: {name!r}.")
+        self._set_cache_dir(self.cache_root / name)
+
+    def _try_load_current(self) -> bool:
+        if not self._persistent_cache:
+            return False
+        try:
+            name = self._current_path.read_text(encoding="ascii").strip()
+            self._pin_cache_generation(name)
+        except (OSError, UnicodeDecodeError, ValueError):
+            return False
+        return self._try_load_cached_meta()
 
     def bind_preprocess_config(
         self,
@@ -1681,6 +1714,8 @@ class SpoolingRoundBCDataSource:
         if meta.get("source_files") != self.source_file_fingerprints:
             return False
         for key, cur_val in (
+            ("num_hash_buckets", self.num_hash_buckets),
+            ("max_bucket_bytes", self.max_bucket_bytes),
             ("allow_unlabeled", self.allow_unlabeled),
             ("allow_incomplete", self.allow_incomplete),
             ("enable_early_shape_hint", self.enable_early_shape_hint),
@@ -1713,6 +1748,28 @@ class SpoolingRoundBCDataSource:
         return True
 
     def _build_disk_cache(self) -> None:
+        if not self._persistent_cache:
+            self._build_disk_cache_files()
+            return
+        import uuid
+
+        self.cache_root.mkdir(parents=True, exist_ok=True)
+        name = self._cache_prefix + uuid.uuid4().hex
+        published = self.cache_root / name
+        with tempfile.TemporaryDirectory(dir=self.cache_root, prefix=".bc-build-") as tmp:
+            staging = Path(tmp) / "spool"
+            staging.mkdir()
+            self._set_cache_dir(staging)
+            self._build_disk_cache_files()
+            pointer = Path(tmp) / "current"
+            pointer.write_text(name, encoding="ascii")
+            staging.rename(published)
+            # Only this small pointer is replaced. Readers may still be opening
+            # files lazily from an earlier generation, so leave those intact.
+            pointer.replace(self._current_path)
+            self._set_cache_dir(published)
+
+    def _build_disk_cache_files(self) -> None:
         from kanachan.training.bc.trajectory_v2 import _validate_and_stage_bc_lines
 
         import uuid as _uuid
@@ -1785,7 +1842,8 @@ class SpoolingRoundBCDataSource:
                 from concurrent.futures import ThreadPoolExecutor
 
                 max_in_flight = int(self.spool_workers)
-                max_in_flight_bytes = max(int(self.max_bucket_bytes) * 2, 128 * 1024 * 1024)
+                # Permit one oversized leaf only when the queue is empty.
+                max_in_flight_bytes = self.max_bucket_bytes
                 in_flight: deque[tuple[Any, int]] = deque()
                 in_flight_bytes = 0
                 exhausted = False
@@ -1811,6 +1869,7 @@ class SpoolingRoundBCDataSource:
                             fut, fsz = in_flight.popleft()
                             in_flight_bytes -= fsz
                             yield fut.result()
+                            del fut
                     finally:
                         for fut, _ in in_flight:
                             fut.cancel()

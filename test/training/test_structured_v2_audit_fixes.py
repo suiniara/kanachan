@@ -19,6 +19,7 @@ import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 from unittest import mock
 
 import numpy as np
@@ -2855,10 +2856,12 @@ class AuditFixesRegressionTests(unittest.TestCase):
     #     isolation, FP16 reward_weights safety, Ryuuiisou perm, manifest
     # ------------------------------------------------------------------
     def test_20_adversarial_audit_fixes(self):
+        from kanachan.simulation.run import _parse_arguments
         from kanachan.nn.structured_dual_decoder import _decoder_weight_signature
-        from kanachan.structured_v2 import permute_structured_batch
+        from kanachan.structured_v2 import permute_raw_four_fields
         from kanachan.training.bc.trajectory_v2 import (
             InMemoryRoundBCDataSource,
+            _compute_in_memory_rounds_sha256,
             build_round_trajectories_from_raw,
         )
         from kanachan.training.core.dataset_fingerprint import (
@@ -2868,6 +2871,15 @@ class AuditFixesRegressionTests(unittest.TestCase):
 
         cpu = torch.device("cpu")
         f32 = torch.float32
+
+        for alias in ("bfloat16", "bf16"):
+            argv = [
+                "run", "--baseline-model", "a", "--proposed-model", "b",
+                "--baseline-grade", "0", "--proposed-grade", "0", "--room", "gold",
+                "--dtype", alias,
+            ]
+            with mock.patch.object(sys, "argv", argv):
+                self.assertEqual(_parse_arguments().dtype, alias)
 
         # 1. python -m kanachan.training.grp actually executes CLI entrypoint
         grp_help = subprocess.run(
@@ -2898,6 +2910,43 @@ class AuditFixesRegressionTests(unittest.TestCase):
                 self.assertTrue(ds_def._eof)
                 self.assertEqual(ds_def.pass_transitions_seen, 6)
 
+            with self.assertRaisesRegex(ValueError, "reservoir_size >= batch_size"):
+                StreamingIQLDataset(
+                    rl_2g, batch_size=4, reservoir_size=3, prefill_full_pass=True, drop_last=True
+                )
+
+            # N=6, M=3. A short final batch caps first-pass draws at M.
+            with StreamingIQLDataset(
+                rl_2g, batch_size=2, reservoir_size=3, max_prefetch=0, prefill_full_pass=True
+            ) as small:
+                raw_first, undo = small._produce_next_raw_with_rollback()
+                self.assertEqual(small._reservoir.total_seen, 6)
+                self.assertEqual(small.pass_target_batches, 2)
+                self.assertEqual(undo["undos"], [])
+                small._rollback_snapshot(undo)
+                self.assertEqual((small._reservoir.length, small._reservoir.total_seen), (0, 0))
+                retry, _ = small._produce_next_raw_with_rollback()
+                for key, value in raw_first.items():
+                    torch.testing.assert_close(retry[key], value)
+                self.assertEqual(small.next_batch().batch_size[0], 1)
+                self.assertIsNone(small.next_batch())
+                small.reset_pass()
+                self.assertEqual(len(list(small)), 3)
+                self.assertEqual(small._reservoir.total_seen, 12)
+
+                # Force a replacement, then fail after writing the first fields.
+                res = small._reservoir
+                before = res.state_dict()
+                broken = {k: v[:1].clone() for k, v in before["buffers"].items()}
+                broken["sp"].fill_(123)
+                del broken["discount"]
+                with mock.patch.object(torch, "randint", return_value=torch.tensor([0])):
+                    with self.assertRaises(KeyError):
+                        res.ingest_game(broken, small._ingest_rng)
+                self.assertEqual(res.total_seen, before["total_seen"])
+                for key, value in before["buffers"].items():
+                    torch.testing.assert_close(res._bufs[key][:res.length], value)
+
             # Sync max_prefetch=0 rollback when _build_tensordict_batch raises
             with StreamingIQLDataset(
                 rl_2g, batch_size=2, reservoir_size=16, warmup_transitions=2, max_prefetch=0
@@ -2915,15 +2964,18 @@ class AuditFixesRegressionTests(unittest.TestCase):
             class _StatefulReward:
                 def __init__(self) -> None:
                     self.calls = 0
+                    self.nested = [torch.zeros(1)]
 
-                def state_dict(self) -> dict[str, int]:
-                    return {"calls": self.calls}
+                def state_dict(self) -> dict[str, Any]:
+                    return {"calls": self.calls, "nested": self.nested}
 
-                def load_state_dict(self, st: dict[str, int]) -> None:
+                def load_state_dict(self, st: dict[str, Any]) -> None:
                     self.calls = int(st["calls"])
+                    self.nested = st["nested"]
 
                 def __call__(self, episode: TensorDict, contiguous: bool) -> None:
                     self.calls += 1
+                    self.nested[0].add_(1)
                     n = int(episode.size(0))
                     episode["next", "done"] = episode["next", "end_of_game"].bool().clone()
                     episode["next", "reward"] = torch.full((n,), float(self.calls), dtype=torch.float32)
@@ -2936,15 +2988,37 @@ class AuditFixesRegressionTests(unittest.TestCase):
             ) as ds_s1:
                 _ = ds_s1.next_batch()
                 snap_st = ds_s1.state_dict()
+                saved_tensor = snap_st["reward_fn_state"]["nested"][0]
+                frozen_value = saved_tensor.clone()
                 rem1 = [ds_s1.next_batch() for _ in range(2)]
             with StreamingIQLDataset(
                 rl_2g, batch_size=2, reservoir_size=16, warmup_transitions=2,
                 reward_fn=rf2, max_prefetch=2,
             ) as ds_s2:
+                torch.testing.assert_close(saved_tensor, frozen_value)
+                with self.assertRaisesRegex(ValueError, "reward_fn_state"):
+                    ds_s2.load_state_dict({k: v for k, v in snap_st.items() if k != "reward_fn_state"})
                 ds_s2.load_state_dict(snap_st)
                 rem2 = [ds_s2.next_batch() for _ in range(2)]
+                torch.testing.assert_close(saved_tensor, frozen_value)
             for b1, b2 in zip(rem1, rem2, strict=True):
                 torch.testing.assert_close(b1["next", "reward"], b2["next", "reward"])
+
+            for field in ("reward", "discount"):
+                for invalid in ("matrix", "infinite"):
+                    def _invalid_reward(episode, contiguous):
+                        n = episode.size(0)
+                        episode["next", "reward"] = torch.zeros(n)
+                        episode["next", field] = (
+                            torch.zeros(n, 1) if invalid == "matrix" else torch.full((n,), float("inf"))
+                        )
+
+                    with StreamingIQLDataset(
+                        rl_2g, batch_size=2, reservoir_size=3, reward_fn=_invalid_reward, max_prefetch=0
+                    ) as invalid_ds:
+                        with self.assertRaisesRegex(RuntimeError, f"next.{field}"):
+                            invalid_ds.next_batch()
+                        self.assertEqual(invalid_ds._reservoir.total_seen, 0)
 
             # 3. BC completeness rejects SKIP masquerading as missing dahai AND wrong Ron deal-in source
             good_bc = _make_bc_tonpuusen_lines("cmp-0")
@@ -2968,6 +3042,23 @@ class AuditFixesRegressionTests(unittest.TestCase):
             p_ron.write_text("".join(bad_ron_lines), encoding="utf-8")
             with self.assertRaises(ValueError):
                 parse_bc_rounds(p_ron, allow_incomplete=False)
+
+            for kind in ("riichi", "duplicate", "wrong_actor"):
+                corrupted = [line.rstrip("\n").split("\t") for line in good_bc]
+                if kind == "riichi":
+                    corrupted[0][4] = "4,44,84,131"
+                elif kind == "duplicate":
+                    for row in corrupted[:2]:
+                        row[6] = "7,7"
+                else:
+                    # Winner 1 claims seat 2 (code 8, action 543), but seat 0 discarded.
+                    for row in corrupted[:2]:
+                        row[6] = "8"
+                    corrupted[1][4] = "543"
+                p_invalid = root / f"bad_{kind}.bc.tsv"
+                p_invalid.write_text("".join("\t".join(row) + "\n" for row in corrupted), encoding="utf-8")
+                with self.assertRaises(ValueError):
+                    parse_bc_rounds(p_invalid, allow_incomplete=False)
 
             # 4. build_round_trajectories_from_raw rejects mixed observer seats & sets uuid/observer_seat
             closed = {1: 1, 2: 1, 3: 1, 11: 1, 12: 1, 13: 1, 21: 1, 22: 1, 23: 1, 31: 3, 32: 1}
@@ -2998,6 +3089,16 @@ class AuditFixesRegressionTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 train_trajectory_bc_steps(default_m, list(custom_rds), default_opt, batch_size=2, max_steps=1, device=cpu)
 
+            live_rounds = parse_bc_rounds(ok_bc_p)
+            old_digest = live_rounds.ordered_sample_sha256
+            live_rounds[0].v2_cand_dyn[0, 0, 0] += 1
+            self.assertNotEqual(_compute_in_memory_rounds_sha256(live_rounds), old_digest)
+            with self.assertRaisesRegex(ValueError, "ordered_sample_sha256"):
+                train_trajectory_bc_steps(
+                    default_m, live_rounds, default_opt, batch_size=2, max_steps=1, device=cpu,
+                    recipe={"ordered_sample_sha256": old_digest},
+                )
+
             # 6. Versioned BC spool cache dirs isolate concurrent/distinct datasets sharing cache root
             bc_a = root / "a.bc.tsv"
             bc_b = root / "b.bc.tsv"
@@ -3011,6 +3112,38 @@ class AuditFixesRegressionTests(unittest.TestCase):
                 self.assertNotEqual(sa.cache_dir, sb.cache_dir)
                 self.assertEqual(sa.cache_dir.parent, shared_root)
                 self.assertEqual(sb.cache_dir.parent, shared_root)
+                with (
+                    SpoolingRoundBCDataSource(bc_a, cache_dir=shared_root, num_hash_buckets=4) as sc,
+                    SpoolingRoundBCDataSource(
+                        bc_a, cache_dir=shared_root, num_hash_buckets=2, max_bucket_bytes=1 << 20
+                    ) as sd,
+                    SpoolingRoundBCDataSource(bc_a, cache_dir=shared_root, num_hash_buckets=2) as reused,
+                ):
+                    self.assertEqual(len({sa.cache_dir, sc.cache_dir, sd.cache_dir}), 3)
+                    self.assertEqual(reused.cache_dir, sa.cache_dir)
+                    self.assertEqual(sa.ordered_sample_sha256, sc.ordered_sample_sha256)
+                with SpoolingRoundBCDataSource(
+                    bc_a, cache_dir=shared_root, num_hash_buckets=2, reuse_cache=False
+                ) as rebuilt:
+                    self.assertNotEqual(sa.cache_dir, rebuilt.cache_dir)
+                    self.assertTrue(sa.meta_path.is_file())
+                    self.assertEqual(sa.get_rounds([0])[0].uuid, rebuilt.get_rounds([0])[0].uuid)
+                    with rebuilt.create_sampler(batch_size=2) as disk_sampler:
+                        good = disk_sampler.state_dict()
+                        with mock.patch.object(disk_sampler, "_ensure_epoch_schedule") as schedule:
+                            for change in ({"epoch": -1}, {"epoch": 1.5}, {"cursor": len(disk_sampler) + 1}):
+                                with self.assertRaises(ValueError):
+                                    disk_sampler.load_state_dict({**good, **change})
+                            schedule.assert_not_called()
+                        self.assertEqual(disk_sampler.state_dict(), good)
+                    with mock.patch.object(
+                        SpoolingRoundBCDataSource, "_build_disk_cache_files", side_effect=OSError("failed build")
+                    ), self.assertRaisesRegex(OSError, "failed build"):
+                        SpoolingRoundBCDataSource(
+                            bc_a, cache_dir=shared_root, num_hash_buckets=2, reuse_cache=False
+                        )
+                    with SpoolingRoundBCDataSource(bc_a, cache_dir=shared_root, num_hash_buckets=2) as after:
+                        self.assertEqual(after.cache_dir, rebuilt.cache_dir)
 
             # 7. FP16 global_proj safe with large reward_weights & weight generation invalidates KVCache sig
             m_fp16 = StructuredDualDecoder(
@@ -3019,9 +3152,30 @@ class AuditFixesRegressionTests(unittest.TestCase):
                 device=cpu, dtype=f32,
             )
             sig_before = _decoder_weight_signature(m_fp16.decoder1, m_fp16.decoder1.rope_base)
-            m_fp16.bump_weight_generation()
+            parent = torch.nn.Sequential(m_fp16)
+            old_generation = m_fp16.decoder1._weight_generation
+            parent.load_state_dict(parent.state_dict())
+            self.assertEqual(m_fp16.decoder1._weight_generation, old_generation + 1)
             sig_after = _decoder_weight_signature(m_fp16.decoder1, m_fp16.decoder1.rope_base)
             self.assertNotEqual(sig_before, sig_after)
+
+            m_fp16.eval()
+            proj = m_fp16.decoder2.global_proj
+            with torch.no_grad():
+                # Large inputs, small finite outputs. Premature narrowing gives inf/NaN.
+                proj.weight.zero_()
+                proj.bias.zero_()
+                proj.weight[:, 44] = 2.0 ** -16
+                with torch.autocast(device_type="cpu", dtype=torch.float16):
+                    amp_out = m_fp16(sp_mix, nu_mix, pr_mix, ca_mix, return_dict=True)
+                m_fp16.half()
+                half_out = m_fp16(sp_mix, nu_mix, pr_mix, ca_mix, return_dict=True)
+                for key in ("h_global", "h_val", "h_cand"):
+                    self.assertTrue(torch.isfinite(amp_out[key]).all())
+                    self.assertTrue(torch.isfinite(half_out[key]).all())
+                proj.weight[:, 44] = 2.0
+                with self.assertRaisesRegex(FloatingPointError, "global projection"):
+                    m_fp16(sp_mix, nu_mix, pr_mix, ca_mix)
 
             # 8. Unconditional left_tiles check across growing progression in repair_rl_ordering
             sp_l50 = _make_sparse(seat=0, chang=0, ju=0, left=50, doras=(1,), closed37=closed, zimo=32, tonpuusen=True, pad=False)
@@ -3074,6 +3228,67 @@ class AuditFixesRegressionTests(unittest.TestCase):
             # Souzu tiles 19,20,21,23,25 must remain in souzu (not moved to man/pin!)
             for b_idx in (19, 20, 21, 23, 25, 32):
                 self.assertEqual(float(perm_out["v2_tile_feats"][0, b_idx, 0].item()), 1.0)
+
+            # Only the second decision is risky. The first decision, public events,
+            # candidate ordering and action must all use the same safe swap (2).
+            sp_pair = sp_mix.clone()
+            sp_pair[1, 6] = sp_pair[0, 6]
+            pr_pair = torch.tensor([
+                _pad_prog([_dahai(1, 14)]),
+                _pad_prog([_dahai(1, 14), _dahai(2, 22)]),
+            ], dtype=torch.int32)
+            trajectory = build_round_trajectories_from_raw(
+                sp_pair, nu_mix, pr_pair, ca_mix, act_mix, ["green", "green"]
+            )[0]
+            trajectory.v2_tile_feats[1] = tf_ryuu[0]
+            # A non-ownership channel distinguishes the safe swap from identity.
+            trajectory.v2_tile_feats[1, 0, 14] = 1.0
+            trajectory.v2_cand_ids[1, 3] = 219
+            trajectory.candidates[1, 3] = 219
+            with mock.patch.object(torch, "randint", return_value=torch.tensor([3])):
+                augmented = collate_round_batch([trajectory], suit_perm_generator=torch.Generator())
+            expected = permute_structured_batch({
+                "v2_tile_feats": trajectory.v2_tile_feats,
+                "v2_cand_ids": trajectory.v2_cand_ids,
+                "action": trajectory.action_idx,
+                "v2_events": trajectory.round_events.unsqueeze(0).expand(2, -1, -1),
+            }, 2)
+            self.assertEqual(float(expected["v2_tile_feats"][1, 9, 14]), 1.0)
+            self.assertFalse(torch.equal(expected["v2_events"][0], trajectory.round_events))
+            torch.testing.assert_close(augmented["round_events"][0], expected["v2_events"][0])
+            for key in ("v2_tile_feats", "v2_cand_ids", "action"):
+                torch.testing.assert_close(augmented[key][0], expected[key])
+
+            # Force independent raw and structured witnesses in both halves of an IQL pair.
+            pair_feats = derive_structured_v2_batch(sp_pair, nu_mix, pr_pair, ca_mix)
+            pair_feats["v2_tile_feats"] = trajectory.v2_tile_feats
+            pair_feats["v2_cand_ids"] = trajectory.v2_cand_ids
+            rows = {
+                "sparse": sp_pair, "numeric": nu_mix, "progression": pr_pair,
+                "candidates": trajectory.candidates, **pair_feats,
+            }
+            transition = TensorDict({
+                **{k: v[:1].clone() for k, v in rows.items()},
+                "action": act_mix[:1].clone(),
+                "next": {
+                    **{k: v[1:].clone() for k, v in rows.items()},
+                    "done": torch.tensor([False]),
+                },
+            }, batch_size=[1])
+            sp_ref, _, pr_ref, ca_ref, act_ref = permute_raw_four_fields(
+                sp_pair, nu_mix, pr_pair, trajectory.candidates, 2, act_mix
+            )
+            ev_ref = permute_structured_batch({"v2_events": pair_feats["v2_events"]}, 2)["v2_events"]
+            for requested in (2, 3):
+                transformed = _apply_suit_perm_transition(transition, requested)
+                for idx, state in enumerate((transformed, transformed["next"])):
+                    torch.testing.assert_close(state["sparse"][0], sp_ref[idx])
+                    torch.testing.assert_close(state["progression"][0], pr_ref[idx])
+                    torch.testing.assert_close(state["candidates"][0], ca_ref[idx])
+                    torch.testing.assert_close(state["v2_cand_ids"][0], ca_ref[idx])
+                    torch.testing.assert_close(state["v2_tile_feats"][0], expected["v2_tile_feats"][idx])
+                    torch.testing.assert_close(state["v2_events"][0], ev_ref[idx])
+                torch.testing.assert_close(transformed["action"], act_ref[:1])
 
 
 def _run_ddp_worker(mode: str, rank: int, world_size: int, out_dir: Path) -> int:

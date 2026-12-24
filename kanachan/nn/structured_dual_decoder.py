@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Hashable
 
@@ -458,6 +458,8 @@ class TrajectoryCausalDecoder(nn.Module):
         cos_t, sin_t = _compute_rope_tables(MAX_ROPE_LEN, self.head_dim, self.rope_base, device)
         self._rope_cos: Tensor = cos_t
         self._rope_sin: Tensor = sin_t
+        self._weight_generation = 0
+        self.register_load_state_dict_post_hook(self._weights_loaded)
 
     def _apply(self, fn):
         old_dev = self._rope_cos.device
@@ -812,10 +814,10 @@ class TrajectoryCausalDecoder(nn.Module):
         self._weight_generation = int(getattr(self, "_weight_generation", 0)) + 1
         return self._weight_generation
 
-    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False):
-        res = super().load_state_dict(state_dict, strict=strict, assign=assign)
-        self.bump_weight_generation()
-        return res
+    @staticmethod
+    def _weights_loaded(module: TrajectoryCausalDecoder, incompatible_keys: Any) -> None:
+        # Also runs for recursive loads through a parent BC/IQL module.
+        module.bump_weight_generation()
 
 
 class ModeRoutedCandDyn(nn.Module):
@@ -1074,15 +1076,22 @@ class DecisionStitchDecoder(nn.Module):
         wt_dtype = self.global_proj.weight.dtype
 
         e_d1 = d1_mem.to(wt_dtype) + self.d1_slot_emb(self.d1_slot_range) + self.token_type_emb.weight[0]
-        if wt_dtype == torch.float16:
-            # Compute global projection in FP32 so large finite reward_weights never overflow FP16 input cast.
-            g_proj = F.linear(
-                global_feats.float(),
-                self.global_proj.weight.float(),
-                self.global_proj.bias.float() if self.global_proj.bias is not None else None,
-            ).to(wt_dtype)
-        else:
-            g_proj = self.global_proj(global_feats.to(wt_dtype))
+        # A float32 master weight can still be autocast to float16 by Linear.
+        # Keep the projection in the residual stream's dtype after safe accumulation.
+        with torch.autocast(device_type=global_feats.device.type, enabled=False):
+            if wt_dtype in (torch.float32, torch.float64):
+                g_proj = self.global_proj(global_feats.to(wt_dtype))
+            else:
+                g_proj = F.linear(
+                    global_feats.float(),
+                    self.global_proj.weight.float(),
+                    self.global_proj.bias.float() if self.global_proj.bias is not None else None,
+                )
+                # The comparison also rejects NaN and infinities, including
+                # values just past the limit that would round back to max.
+                if not (g_proj.abs() <= torch.finfo(wt_dtype).max).all():
+                    raise FloatingPointError(f"Non-finite or out-of-range global projection for {wt_dtype}.")
+                g_proj = g_proj.to(wt_dtype)
         e_global = (g_proj + self.token_type_emb.weight[1]).unsqueeze(1)
         e_player = self.player_proj(player_feats.to(wt_dtype)) + self.seat_rel_emb(self.seat_rel_range) + self.token_type_emb.weight[2]
         e_tile = (
@@ -1461,11 +1470,6 @@ class StructuredDualDecoder(nn.Module):
     def bump_weight_generation(self) -> int:
         return self.decoder1.bump_weight_generation()
 
-    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False):
-        res = super().load_state_dict(state_dict, strict=strict, assign=assign)
-        self.decoder1.bump_weight_generation()
-        return res
-
 
 @torch.no_grad()
 def cached_structured_decision(
@@ -1480,7 +1484,7 @@ def cached_structured_decision(
 ) -> Tensor:
     """Explicit incremental KVCache decision path mirroring stateless forward (§5.4)."""
     legal_actions(candidates)
-    feats = derive_structured_v2_batch(
+    feats: Mapping[str, Tensor] = derive_structured_v2_batch(
         sparse, numeric, progression, candidates,
         enable_early_shape_hint=encoder.enable_early_shape_hint,
         reward_weights=encoder.reward_weights,

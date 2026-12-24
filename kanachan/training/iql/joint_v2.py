@@ -1044,57 +1044,72 @@ def train_joint_iql_batches(
     """Train JointStructuredIQLModule with strict autograd, DDP, streaming, and pre-update safety guards."""
     import contextlib
 
-    if grad_accum_steps < 1:
-        raise ValueError("grad_accum_steps must be >= 1.")
-    if max_nonfinite_steps is not None and int(max_nonfinite_steps) < 0:
-        raise ValueError(f"max_nonfinite_steps must be >= 0, got {max_nonfinite_steps}.")
-    if max_consecutive_nonfinite_steps is not None and int(max_consecutive_nonfinite_steps) < 0:
-        raise ValueError(
-            f"max_consecutive_nonfinite_steps must be >= 0, got {max_consecutive_nonfinite_steps}."
-        )
-
-    raw = module.module if isinstance(module, DistributedDataParallel) else module
-    assert isinstance(raw, JointStructuredIQLModule)
-    raw.sync_targets_ddp()
-
-    stream_grp = getattr(batches, "grp", None)
-    if stream_grp is not None:
-        if (
-            stream_grp.grp_sha256 != recipe.get("grp_sha256")
-            or stream_grp.ruleset_sha256 != recipe.get("ruleset_sha256")
-        ):
-            raise ValueError(
-                "StreamingIQLDataset FrozenGRP identity disagrees with Joint IQL recipe (Fail-Closed)."
-            )
-    stream_src_sha = getattr(batches, "source_data_sha256", None)
-    if stream_src_sha and recipe.get("source_data_sha256") and stream_src_sha != recipe.get("source_data_sha256"):
-        raise ValueError(
-            "StreamingIQLDataset source_data_sha256 disagrees with Joint IQL recipe (Fail-Closed)."
-        )
-    stream_prep_sha = getattr(batches, "preprocess_recipe_sha256", None)
-    if stream_prep_sha and recipe.get("preprocess_recipe_sha256") and stream_prep_sha != recipe.get("preprocess_recipe_sha256"):
-        raise ValueError(
-            "StreamingIQLDataset preprocess_recipe_sha256 disagrees with Joint IQL recipe (Fail-Closed)."
-        )
-    stream_data_sha = getattr(batches, "data_sha256", None)
-    if stream_data_sha and recipe.get("data_sha256") and stream_data_sha != recipe.get("data_sha256"):
-        raise ValueError(
-            "StreamingIQLDataset data_sha256 disagrees with Joint IQL recipe (Fail-Closed)."
-        )
-    stream_rw = getattr(batches, "reward_weights", None)
-    if stream_rw is not None:
-        stream_rw_t = tuple(float(x) for x in stream_rw)
-        if stream_rw_t != raw.backbone.reward_weights:
-            raise ValueError(
-                f"StreamingIQLDataset reward_weights={stream_rw_t} disagrees with "
-                f"JointStructuredIQLModule backbone reward_weights={raw.backbone.reward_weights} (Fail-Closed)."
-            )
-
     is_dist = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if is_dist else 0
     world_size = dist.get_world_size() if is_dist else 1
+    raw = module.module if isinstance(module, DistributedDataParallel) else module
 
-    if is_dist and world_size > 1:
+    def _validate_local() -> tuple[dict[str, Any], tuple[Any, ...]]:
+        if grad_accum_steps < 1:
+            raise ValueError("grad_accum_steps must be >= 1.")
+        if max_nonfinite_steps is not None and int(max_nonfinite_steps) < 0:
+            raise ValueError(f"max_nonfinite_steps must be >= 0, got {max_nonfinite_steps}.")
+        if max_consecutive_nonfinite_steps is not None and int(max_consecutive_nonfinite_steps) < 0:
+            raise ValueError(
+                f"max_consecutive_nonfinite_steps must be >= 0, got {max_consecutive_nonfinite_steps}."
+            )
+
+        assert isinstance(raw, JointStructuredIQLModule)
+
+        stream_grp = getattr(batches, "grp", None)
+        if stream_grp is not None:
+            if (
+                stream_grp.grp_sha256 != recipe.get("grp_sha256")
+                or stream_grp.ruleset_sha256 != recipe.get("ruleset_sha256")
+            ):
+                raise ValueError(
+                    "StreamingIQLDataset FrozenGRP identity disagrees with Joint IQL recipe (Fail-Closed)."
+                )
+        stream_src_sha = getattr(batches, "source_data_sha256", None)
+        if stream_src_sha and recipe.get("source_data_sha256") and stream_src_sha != recipe.get("source_data_sha256"):
+            raise ValueError(
+                "StreamingIQLDataset source_data_sha256 disagrees with Joint IQL recipe (Fail-Closed)."
+            )
+        stream_prep_sha = getattr(batches, "preprocess_recipe_sha256", None)
+        if stream_prep_sha and recipe.get("preprocess_recipe_sha256") and stream_prep_sha != recipe.get("preprocess_recipe_sha256"):
+            raise ValueError(
+                "StreamingIQLDataset preprocess_recipe_sha256 disagrees with Joint IQL recipe (Fail-Closed)."
+            )
+        stream_data_sha = getattr(batches, "data_sha256", None)
+        if stream_data_sha and recipe.get("data_sha256") and stream_data_sha != recipe.get("data_sha256"):
+            raise ValueError(
+                "StreamingIQLDataset data_sha256 disagrees with Joint IQL recipe (Fail-Closed)."
+            )
+        stream_rw = getattr(batches, "reward_weights", None)
+        if stream_rw is not None:
+            stream_rw_t = tuple(float(x) for x in stream_rw)
+            if stream_rw_t != raw.backbone.reward_weights:
+                raise ValueError(
+                    f"StreamingIQLDataset reward_weights={stream_rw_t} disagrees with "
+                    f"JointStructuredIQLModule backbone reward_weights={raw.backbone.reward_weights} (Fail-Closed)."
+                )
+
+        inactive_ids = expected_inactive_iql_param_ids(raw)
+        validate_optimizer_parameter_coverage(
+            raw,
+            optimizer,
+            inactive_param_ids=inactive_ids,
+            context="train_joint_iql_batches",
+        )
+        expected_active_named = tuple(
+            (n, p)
+            for n, p in raw.named_parameters()
+            if p.requires_grad and id(p) not in inactive_ids
+        )
+        if not expected_active_named:
+            raise OptimizerCoverageError(
+                "[train_joint_iql_batches] No trainable parameters remain active in model/optimizer."
+            )
         local_identity = {
             "recipe": recipe,
             "source_data_sha256": stream_src_sha,
@@ -1104,6 +1119,12 @@ def train_joint_iql_batches(
             "ruleset_sha256": getattr(stream_grp, "ruleset_sha256", None) if stream_grp is not None else None,
             "reward_weights": list(raw.backbone.reward_weights),
         }
+        return local_identity, expected_active_named
+
+    local_identity, expected_active_named = ddp_sync_local_call(
+        _validate_local, is_ddp=is_dist, phase="iql_validate_training_identity"
+    )
+    if is_dist and world_size > 1:
         gathered_identities: list[Any] = [None] * world_size
         dist.all_gather_object(gathered_identities, local_identity)
         ref_id = gathered_identities[0]
@@ -1112,6 +1133,8 @@ def train_joint_iql_batches(
                 raise ValueError(
                     f"DDP Joint IQL identity/recipe mismatch between rank 0 and rank {peer_r} (Fail-Closed)."
                 )
+
+    raw.sync_targets_ddp()
 
     is_amp = amp_dtype is not None and device.type == "cuda" and amp_dtype != torch.float32
     scaler = grad_scaler or GradScaler("cuda", enabled=(is_amp and amp_dtype == torch.float16))
@@ -1168,23 +1191,6 @@ def train_joint_iql_batches(
     orig_ddp_broadcast_buffers = getattr(runner, "broadcast_buffers", None)
     has_bn_buffers = any(isinstance(m, torch.nn.modules.batchnorm._BatchNorm) for m in raw.modules())
     runner.train()
-
-    inactive_ids = expected_inactive_iql_param_ids(raw)
-    validate_optimizer_parameter_coverage(
-        raw,
-        optimizer,
-        inactive_param_ids=inactive_ids,
-        context="train_joint_iql_batches",
-    )
-    expected_active_named = tuple(
-        (n, p)
-        for n, p in raw.named_parameters()
-        if p.requires_grad and id(p) not in inactive_ids
-    )
-    if not expected_active_named:
-        raise OptimizerCoverageError(
-            "[train_joint_iql_batches] No trainable parameters remain active in model/optimizer."
-        )
 
     can_gpu_fused_guard = (
         device.type == "cuda"

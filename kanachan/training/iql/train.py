@@ -259,45 +259,53 @@ def run_joint_v2_iql(
 
     dataset = None
     try:
-        frozen_grp: FrozenGRP | None = None
-        custom_reward_fn = None
-        reward_plugin_path: Path | None = None
-        reward_scheme = str(getattr(config, "reward_scheme", "placement"))
-        reward_plugin_val = (
-            None if OmegaConf.is_missing(config, "reward_plugin") else config.reward_plugin
+        from kanachan.training.core.dataset_fingerprint import ddp_sync_local_call
+
+        def _load_reward_config() -> tuple[str, FrozenGRP | None, Any, Path | None]:
+            frozen_grp: FrozenGRP | None = None
+            custom_reward_fn = None
+            reward_plugin_path: Path | None = None
+            reward_scheme = str(getattr(config, "reward_scheme", "placement"))
+            reward_plugin_val = (
+                None if OmegaConf.is_missing(config, "reward_plugin") else config.reward_plugin
+            )
+            if reward_scheme not in ("placement", "round_and_placement", "grp_pbrs", "plugin"):
+                raise ValueError(f"Unknown v2_joint reward_scheme={reward_scheme!r}.")
+            if reward_scheme == "grp_pbrs":
+                if config.grp_checkpoint is None:
+                    raise ValueError("reward_scheme='grp_pbrs' requires grp_checkpoint=<path-to-frozen-grp.pt>.")
+                if reward_plugin_val is not None:
+                    raise ValueError("reward_plugin conflicts with reward_scheme='grp_pbrs'.")
+                frozen_grp = load_frozen_grp(Path(config.grp_checkpoint), require_gate=True)
+            elif reward_scheme == "plugin":
+                if reward_plugin_val is None or not Path(reward_plugin_val).is_file():
+                    raise ValueError("reward_scheme='plugin' requires a valid reward_plugin file.")
+                if config.grp_checkpoint is not None:
+                    raise ValueError("grp_checkpoint conflicts with reward_scheme='plugin'.")
+                reward_plugin_path = Path(reward_plugin_val)
+                ns: dict[str, Any] = {}
+                exec(reward_plugin_path.read_text(encoding="utf-8"), ns)  # noqa: S102
+                if "get_reward" not in ns:
+                    raise ValueError(f"Reward plugin {reward_plugin_val} does not define `get_reward`.")
+                custom_reward_fn = ns["get_reward"]
+            else:
+                if config.grp_checkpoint is not None:
+                    raise ValueError("grp_checkpoint was supplied without reward_scheme='grp_pbrs'.")
+                if reward_plugin_val is not None:
+                    raise ValueError("reward_plugin was supplied without reward_scheme='plugin'.")
+
+            from kanachan.training.grp import FrozenGRPPBRSReward
+
+            if reward_scheme == "grp_pbrs" or isinstance(custom_reward_fn, FrozenGRPPBRSReward):
+                if not math.isclose(float(config.discount_factor), 1.0, rel_tol=0.0, abs_tol=1e-9):
+                    raise ValueError(
+                        "FrozenGRPPBRSReward requires discount_factor=1.0 for exact PBRS telescoping."
+                    )
+            return reward_scheme, frozen_grp, custom_reward_fn, reward_plugin_path
+
+        reward_scheme, frozen_grp, custom_reward_fn, reward_plugin_path = ddp_sync_local_call(
+            _load_reward_config, is_ddp=(world_size >= 2), phase="iql_load_reward_config"
         )
-        if reward_scheme not in ("placement", "round_and_placement", "grp_pbrs", "plugin"):
-            raise ValueError(f"Unknown v2_joint reward_scheme={reward_scheme!r}.")
-        if reward_scheme == "grp_pbrs":
-            if config.grp_checkpoint is None:
-                raise ValueError("reward_scheme='grp_pbrs' requires grp_checkpoint=<path-to-frozen-grp.pt>.")
-            if reward_plugin_val is not None:
-                raise ValueError("reward_plugin conflicts with reward_scheme='grp_pbrs'.")
-            frozen_grp = load_frozen_grp(Path(config.grp_checkpoint), require_gate=True)
-        elif reward_scheme == "plugin":
-            if reward_plugin_val is None or not Path(reward_plugin_val).is_file():
-                raise ValueError("reward_scheme='plugin' requires a valid reward_plugin file.")
-            if config.grp_checkpoint is not None:
-                raise ValueError("grp_checkpoint conflicts with reward_scheme='plugin'.")
-            reward_plugin_path = Path(reward_plugin_val)
-            ns: dict[str, Any] = {}
-            exec(reward_plugin_path.read_text(encoding="utf-8"), ns)  # noqa: S102
-            if "get_reward" not in ns:
-                raise ValueError(f"Reward plugin {reward_plugin_val} does not define `get_reward`.")
-            custom_reward_fn = ns["get_reward"]
-        else:
-            if config.grp_checkpoint is not None:
-                raise ValueError("grp_checkpoint was supplied without reward_scheme='grp_pbrs'.")
-            if reward_plugin_val is not None:
-                raise ValueError("reward_plugin was supplied without reward_scheme='plugin'.")
-
-        from kanachan.training.grp import FrozenGRPPBRSReward
-
-        if reward_scheme == "grp_pbrs" or isinstance(custom_reward_fn, FrozenGRPPBRSReward):
-            if not math.isclose(float(config.discount_factor), 1.0, rel_tol=0.0, abs_tol=1e-9):
-                raise ValueError(
-                    "FrozenGRPPBRSReward requires discount_factor=1.0 for exact PBRS telescoping."
-                )
 
         dataset = StreamingIQLDataset(
             config.training_data,
@@ -330,7 +338,6 @@ def run_joint_v2_iql(
         )
 
         output_prefix = Path(HydraConfig.get().runtime.output_dir)
-        from kanachan.training.core.dataset_fingerprint import ddp_sync_local_call
 
         if world_size >= 2:
             ckpt_dir_holder = [

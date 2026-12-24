@@ -22,8 +22,8 @@ def _parse_arguments() -> Namespace:
     parser.add_argument("--device", help="device", metavar="DEV")
     parser.add_argument(
         "--dtype",
-        choices=("half", "float16", "float", "float32", "double", "float64"),
-        help="data type (defaults to `float16`)",
+        choices=("half", "float16", "bfloat16", "bf16", "float", "float32", "double", "float64"),
+        help="data type including bfloat16/bf16 (defaults to float32 on CPU, float16 on CUDA)",
         metavar="DTYPE",
     )
     parser.add_argument(

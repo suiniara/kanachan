@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import gzip
 import math
 import queue
@@ -29,7 +30,6 @@ from kanachan.structured_v2 import (
     DEFAULT_REWARD_WEIGHTS,
     OFFSETS_136,
     PAD_ACTION_ID,
-    permute_raw_four_fields,
     permute_structured_batch,
     validate_reward_weights,
 )
@@ -193,109 +193,17 @@ def _apply_suit_perm_transition(
     """Apply consistent suit permutation `perm_idx` to current state, action, and non-terminal next state."""
     if perm_idx == 0:
         return td
-    cur_dict = {
-        "v2_tile_feats": td["v2_tile_feats"],
-        "v2_events": td["v2_events"],
-        "v2_global_feats": td["v2_global_feats"],
-        "v2_player_feats": td["v2_player_feats"],
-        "v2_cand_ids": td["v2_cand_ids"],
-        "v2_cand_mask": td["v2_cand_mask"],
-        "v2_cand_mode": td["v2_cand_mode"],
-        "v2_cand_dyn": td["v2_cand_dyn"],
-        "action": td["action"],
-    }
-    p_cur = permute_structured_batch(cur_dict, perm_idx)
-
-    nxt = td["next"]
-    dummy_act = torch.zeros_like(td["action"])
-    nxt_dict = {
-        "v2_tile_feats": nxt["v2_tile_feats"],
-        "v2_events": nxt["v2_events"],
-        "v2_global_feats": nxt["v2_global_feats"],
-        "v2_player_feats": nxt["v2_player_feats"],
-        "v2_cand_ids": nxt["v2_cand_ids"],
-        "v2_cand_mask": nxt["v2_cand_mask"],
-        "v2_cand_mode": nxt["v2_cand_mode"],
-        "v2_cand_dyn": nxt["v2_cand_dyn"],
-        "action": dummy_act,
-    }
-    p_nxt = permute_structured_batch(nxt_dict, perm_idx)
-
-    done_col = nxt["done"].bool()
-    sp_p, _, pr_p, _, _ = permute_raw_four_fields(
-        td["sparse"], td["numeric"], td["progression"], td["candidates"], perm_idx
-    )
-    nxt_sp = nxt["sparse"].clone()
-    nxt_pr = nxt["progression"].clone()
-    if bool((~done_col).any().item()):
-        act_idx = (~done_col).nonzero(as_tuple=False).squeeze(-1)
-        sub_sp, _, sub_pr, _, _ = permute_raw_four_fields(
-            nxt["sparse"][act_idx],
-            nxt["numeric"][act_idx],
-            nxt["progression"][act_idx],
-            nxt["candidates"][act_idx],
-            perm_idx,
-        )
-        nxt_sp[act_idx] = sub_sp
-        nxt_pr[act_idx] = sub_pr
-    nxt_cands = torch.where(
-        done_col.unsqueeze(-1), nxt["candidates"], p_nxt["v2_cand_ids"]
-    )
-    nxt_out: dict[str, Tensor] = {
-        "sparse": nxt_sp,
-        "numeric": nxt["numeric"],
-        "progression": nxt_pr,
-        "candidates": nxt_cands,
-        "reward": nxt["reward"],
-        "discount": nxt["discount"],
-        "done": nxt["done"],
-        "end_of_game": nxt["end_of_game"],
-        "final_rank": nxt["final_rank"],
-    }
-    for k in (
-        "v2_tile_feats",
-        "v2_events",
-        "v2_event_len",
-        "v2_global_feats",
-        "v2_player_feats",
-        "v2_cand_ids",
-        "v2_cand_mask",
-        "v2_cand_mode",
-        "v2_cand_dyn",
-    ):
-        if k in p_nxt:
-            # Keep terminal rows zero-safe.
-            val = p_nxt[k]
-            if k != "v2_event_len":
-                view_shape = (done_col.shape[0],) + (1,) * (val.ndim - 1)
-                val = torch.where(done_col.view(view_shape), nxt[k], val)
-            nxt_out[k] = val
-        elif k in nxt.keys():
-            nxt_out[k] = nxt[k]
-
-    out_map: dict[str, Any] = {
-        "sparse": sp_p,
-        "numeric": td["numeric"],
-        "progression": pr_p,
-        "candidates": p_cur["v2_cand_ids"],
-        "action": p_cur["action"],
-        "next": nxt_out,
-    }
-    for k in (
-        "v2_tile_feats",
-        "v2_events",
-        "v2_event_len",
-        "v2_global_feats",
-        "v2_player_feats",
-        "v2_cand_ids",
-        "v2_cand_mask",
-        "v2_cand_mode",
-        "v2_cand_dyn",
-    ):
-        out_map[k] = p_cur[k] if k in p_cur else td[k]
-    if "batch_weight" in td.keys():
-        out_map["batch_weight"] = td["batch_weight"]
-    return TensorDict(out_map, batch_size=td.batch_size, device=td.device)
+    # Resolve the current/next risk jointly. Both raw and structured fields
+    # are transformed in the same traversal, including the chosen action slot.
+    out = permute_structured_batch(td, perm_idx)
+    done = td["next", "done"].bool()
+    for key in ("sparse", "progression", "candidates", "v2_tile_feats", "v2_events",
+                "v2_cand_ids", "v2_cand_mask", "v2_cand_mode", "v2_cand_dyn"):
+        if key in td["next"].keys():
+            value = out["next", key]
+            mask = done.view(-1, *([1] * (value.ndim - 1)))
+            out["next", key] = torch.where(mask, td["next", key], value)
+    return out
 
 
 class _CompactTransitionReservoir:
@@ -358,23 +266,33 @@ class _CompactTransitionReservoir:
         self._ensure_capacity(min(self.max_size, self.length + n_rows))
         undo: list[tuple[int, dict[str, Tensor] | None]] = []
 
-        for r in range(n_rows):
-            self.total_seen += 1
-            if self.length < self.max_size:
-                slot = self.length
-                self.length += 1
-                undo.append((slot, None))
-            else:
-                # Vitter Algorithm R: slot inclusion probability M / total_seen per transition.
-                j = int(torch.randint(0, self.total_seen, (1,), generator=rng).item())
-                if j >= self.max_size:
-                    continue
-                slot = j
-                prev = {k: v[slot].clone() for k, v in self._bufs.items()}
-                undo.append((slot, prev))
+        # Keep only the pre-game value of each overwritten, previously live slot.
+        # Newly appended slots disappear when length is restored.
+        saved_slots: set[int] = set()
+        prev_rng = rng.get_state()
+        try:
+            for r in range(n_rows):
+                self.total_seen += 1
+                if self.length < self.max_size:
+                    slot = self.length
+                    self.length += 1
+                else:
+                    # Vitter Algorithm R: slot inclusion probability M / total_seen per transition.
+                    j = int(torch.randint(0, self.total_seen, (1,), generator=rng).item())
+                    if j >= self.max_size:
+                        continue
+                    slot = j
+                    if slot < prev_len and slot not in saved_slots:
+                        prev = {k: v[slot].clone() for k, v in self._bufs.items()}
+                        undo.append((slot, prev))
+                        saved_slots.add(slot)
 
-            for k, buf in self._bufs.items():
-                buf[slot].copy_(game[k][r].to(dtype=buf.dtype))
+                for k, buf in self._bufs.items():
+                    buf[slot].copy_(game[k][r].to(dtype=buf.dtype))
+        except BaseException:
+            self.rollback_ingest(undo, prev_len, prev_seen)
+            rng.set_state(prev_rng)
+            raise
         return undo, prev_len, prev_seen
 
     def rollback_ingest(
@@ -453,6 +371,8 @@ class StreamingIQLDataset:
       ``pass_index`` increments by 1.
     - ``_ingest_rng``, ``_sample_rng``, and ``_aug_rng`` advance monotonically across passes so repeated
       passes remain bit-reproducible from checkpoints yet explore distinct sampling/augmentation draws.
+    - Full prefill limits pass zero to the retained population, with a short last batch
+      when needed. Subsequent passes resume streaming ingestion and the normal budget.
     - Pre-EOF ingestion for each batch advances until the reservoir has reached ``warmup_transitions``
       AND ``pass_transitions_seen >= (pass_batches_emitted + 1) * batch_size`` (or EOF), guaranteeing no
       double-counted warmup transitions and no spurious extra batches on long games (``L > batch_size``).
@@ -534,69 +454,75 @@ class StreamingIQLDataset:
         self.allow_all_terminal_stream = bool(allow_all_terminal_stream)
         self.require_nonempty_uuid = bool(require_nonempty_uuid)
 
-        ddp_sync_local_call(
-            lambda: _validate_rl_source_prefix(
+        def _validate_source() -> None:
+            if self.prefill_full_pass and self.drop_last and self.reservoir_size < self.batch_size:
+                raise ValueError("Full prefill with drop_last requires reservoir_size >= batch_size.")
+            _validate_rl_source_prefix(
                 self.source_files,
                 allow_all_terminal_stream=self.allow_all_terminal_stream,
                 require_nonempty_uuid=self.require_nonempty_uuid,
-            ),
-            is_ddp=is_ddp,
-            phase="iql_validate_prefix",
-        )
-
-        self.grp: FrozenGRP | None = None
-        if reward_fn is not None:
-            self.reward_fn = reward_fn
-            if isinstance(reward_fn, FrozenGRPPBRSReward):
-                self.grp = reward_fn.frozen_grp
-        elif self.reward_scheme == "grp_pbrs":
-            grp_obj = load_frozen_grp(Path(grp), require_gate=True) if isinstance(grp, (str, Path)) else grp
-            if not isinstance(grp_obj, FrozenGRP):
-                raise ValueError("StreamingIQLDataset reward_scheme='grp_pbrs' requires a verified FrozenGRP or Path.")
-            self.grp = grp_obj
-            self.reward_fn = FrozenGRPPBRSReward(grp_obj)
-        else:
-            if grp is not None and isinstance(grp, FrozenGRP):
-                self.grp = grp
-            self.reward_fn = configured_reward(
-                self.reward_scheme,
-                score_unit=self.score_unit,
-                round_weight=self.round_weight,
-                grp=self.grp,
             )
 
-        if self.reward_scheme == "grp_pbrs" or isinstance(self.reward_fn, FrozenGRPPBRSReward):
-            if not math.isclose(float(self.discount_factor), 1.0, rel_tol=0.0, abs_tol=1e-9):
-                raise ValueError(
-                    "FrozenGRPPBRSReward requires discount_factor=1.0 for exact PBRS telescoping."
+        ddp_sync_local_call(_validate_source, is_ddp=is_ddp, phase="iql_validate_prefix")
+
+        def _bind_reward() -> str | None:
+            self.grp: FrozenGRP | None = None
+            if reward_fn is not None:
+                self.reward_fn = reward_fn
+                if isinstance(reward_fn, FrozenGRPPBRSReward):
+                    self.grp = reward_fn.frozen_grp
+            elif self.reward_scheme == "grp_pbrs":
+                grp_obj = load_frozen_grp(Path(grp), require_gate=True) if isinstance(grp, (str, Path)) else grp
+                if not isinstance(grp_obj, FrozenGRP):
+                    raise ValueError("StreamingIQLDataset reward_scheme='grp_pbrs' requires a verified FrozenGRP or Path.")
+                self.grp = grp_obj
+                self.reward_fn = FrozenGRPPBRSReward(grp_obj)
+            else:
+                if grp is not None and isinstance(grp, FrozenGRP):
+                    self.grp = grp
+                self.reward_fn = configured_reward(
+                    self.reward_scheme,
+                    score_unit=self.score_unit,
+                    round_weight=self.round_weight,
+                    grp=self.grp,
                 )
 
-        if reward_weights is not None:
-            self.reward_weights: tuple[float, float, float, float] = validate_reward_weights(
-                reward_weights
-            )
-            if self.grp is not None:
-                grp_rw = validate_reward_weights(self.grp.rank_payoffs)
-                rw_f32 = tuple(float(torch.tensor(x, dtype=torch.float32).item()) for x in self.reward_weights)
-                grp_f32 = tuple(float(torch.tensor(x, dtype=torch.float32).item()) for x in grp_rw)
-                if rw_f32 != grp_f32:
+            if self.reward_scheme == "grp_pbrs" or isinstance(self.reward_fn, FrozenGRPPBRSReward):
+                if not math.isclose(float(self.discount_factor), 1.0, rel_tol=0.0, abs_tol=1e-9):
                     raise ValueError(
-                        f"Explicit reward_weights={self.reward_weights} disagrees with "
-                        f"FrozenGRP rank_payoffs={grp_rw} (Fail-Closed)."
+                        "FrozenGRPPBRSReward requires discount_factor=1.0 for exact PBRS telescoping."
                     )
-                self.reward_weights = grp_f32
-        elif self.grp is not None:
-            self.reward_weights = tuple(
-                float(torch.tensor(x, dtype=torch.float32).item())
-                for x in validate_reward_weights(self.grp.rank_payoffs)
-            )
-        else:
-            self.reward_weights = DEFAULT_REWARD_WEIGHTS
 
-        reward_plugin_sha = (
-            compute_reward_plugin_sha256(reward_fn, reward_plugin_path)
-            if (reward_fn is not None or reward_plugin_path is not None)
-            else None
+            if reward_weights is not None:
+                self.reward_weights: tuple[float, float, float, float] = validate_reward_weights(
+                    reward_weights
+                )
+                if self.grp is not None:
+                    grp_rw = validate_reward_weights(self.grp.rank_payoffs)
+                    rw_f32 = tuple(float(torch.tensor(x, dtype=torch.float32).item()) for x in self.reward_weights)
+                    grp_f32 = tuple(float(torch.tensor(x, dtype=torch.float32).item()) for x in grp_rw)
+                    if rw_f32 != grp_f32:
+                        raise ValueError(
+                            f"Explicit reward_weights={self.reward_weights} disagrees with "
+                            f"FrozenGRP rank_payoffs={grp_rw} (Fail-Closed)."
+                        )
+                    self.reward_weights = grp_f32
+            elif self.grp is not None:
+                self.reward_weights = tuple(
+                    float(torch.tensor(x, dtype=torch.float32).item())
+                    for x in validate_reward_weights(self.grp.rank_payoffs)
+                )
+            else:
+                self.reward_weights = DEFAULT_REWARD_WEIGHTS
+
+            return (
+                compute_reward_plugin_sha256(reward_fn, reward_plugin_path)
+                if (reward_fn is not None or reward_plugin_path is not None)
+                else None
+            )
+
+        reward_plugin_sha = ddp_sync_local_call(
+            _bind_reward, is_ddp=is_ddp, phase="iql_bind_reward"
         )
         self.source_data_sha256, self.source_file_fingerprints = compute_source_data_fingerprint(
             self.source_files,
@@ -885,12 +811,16 @@ class StreamingIQLDataset:
         with torch.no_grad():
             self.reward_fn(episode, True)
         reward = episode.get(("next", "reward"), None)
-        if not isinstance(reward, Tensor) or reward.shape[0] != n:
-            raise RuntimeError("Reward plugin did not produce valid next.reward tensor.")
-        done = episode["next", "done"].bool()
+        done = episode["next", "done"]
         discount = episode.get(("next", "discount"), None)
         if discount is None:
             discount = torch.full((n,), self.discount_factor, dtype=torch.float32)
+        for name, value in (("reward", reward), ("discount", discount), ("done", done)):
+            if not isinstance(value, Tensor) or value.shape != (n,):
+                raise RuntimeError(f"Reward plugin must produce next.{name} of shape ({n},).")
+            if not torch.isfinite(value.float()).all():
+                raise RuntimeError(f"Reward plugin produced non-finite next.{name} in float32.")
+        done = done.bool()
 
         final_scores = res[-1:, 10:14].long()
         own_seat = sp[-1, SEAT_INDEX].long() - SEAT_OFFSET
@@ -945,8 +875,7 @@ class StreamingIQLDataset:
             "undos": [],
         }
         if hasattr(self.reward_fn, "state_dict") and hasattr(self.reward_fn, "load_state_dict"):
-            import copy as _copy
-            snap["reward_fn_state"] = _copy.deepcopy(self.reward_fn.state_dict())
+            snap["reward_fn_state"] = copy.deepcopy(self.reward_fn.state_dict())
 
         try:
             needed_pass_transitions = (self.pass_batches_emitted + 1) * self.batch_size
@@ -964,16 +893,21 @@ class StreamingIQLDataset:
                 if game is None:
                     break
                 n_rows = int(game["act"].shape[0])
-                snap["undos"].append(self._reservoir.ingest_game(game, self._ingest_rng))
+                # A rollback to an empty reservoir only needs the old counters.
+                # Discard each game's transient log immediately during full prefill.
+                undo = self._reservoir.ingest_game(game, self._ingest_rng)
+                if snap["res_len"] > 0:
+                    snap["undos"].append(undo)
+                del undo
                 self.pass_transitions_seen += n_rows
 
+            prefilled = self.prefill_full_pass and self.pass_index == 0
             if self._eof and self.pass_target_batches is None:
-                if self.pass_transitions_seen == 0:
-                    self.pass_target_batches = 0
-                elif self.drop_last:
-                    self.pass_target_batches = self.pass_transitions_seen // self.batch_size
+                budget = self._reservoir.length if prefilled else self.pass_transitions_seen
+                if self.drop_last:
+                    self.pass_target_batches = budget // self.batch_size
                 else:
-                    self.pass_target_batches = math.ceil(self.pass_transitions_seen / self.batch_size)
+                    self.pass_target_batches = math.ceil(budget / self.batch_size)
                 if self.pass_target_batches == 0:
                     self._rank_has_zero_games = True
 
@@ -981,7 +915,11 @@ class StreamingIQLDataset:
                 if self.pass_batches_emitted >= self.pass_target_batches or self._reservoir.length == 0:
                     return None, snap
 
-            raw = self._reservoir.sample_batch(self.batch_size, self._sample_rng)
+            sample_size = self.batch_size
+            if prefilled:
+                remaining = self._reservoir.length - self.pass_batches_emitted * self.batch_size
+                sample_size = min(sample_size, remaining)
+            raw = self._reservoir.sample_batch(sample_size, self._sample_rng)
             perm_idx = (
                 int(torch.randint(0, 6, (1,), generator=self._aug_rng).item())
                 if self.suit_augmentation
@@ -1293,13 +1231,19 @@ class StreamingIQLDataset:
                 "aug_rng": self._aug_rng.get_state().clone(),
                 "reservoir": self._reservoir.state_dict(),
                 "reward_fn_state": (
-                    self.reward_fn.state_dict()
+                    copy.deepcopy(self.reward_fn.state_dict())
                     if hasattr(self.reward_fn, "state_dict") and hasattr(self.reward_fn, "load_state_dict")
                     else None
                 ),
             }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        if (
+            hasattr(self.reward_fn, "state_dict")
+            and hasattr(self.reward_fn, "load_state_dict")
+            and state.get("reward_fn_state") is None
+        ):
+            raise ValueError("Missing reward_fn_state for stateful reward plugin.")
         self._stop_prefetcher(rollback_queued=False, raise_worker_error=False)
         with self._lock:
             self._worker_error = None
@@ -1339,7 +1283,7 @@ class StreamingIQLDataset:
             self._aug_rng.set_state(state["aug_rng"].cpu())
             self._reservoir.load_state_dict(state["reservoir"])
             if state.get("reward_fn_state") is not None and hasattr(self.reward_fn, "load_state_dict"):
-                self.reward_fn.load_state_dict(state["reward_fn_state"])
+                self.reward_fn.load_state_dict(copy.deepcopy(state["reward_fn_state"]))
 
     def reset_pass(self) -> None:
         """Reset current-pass cursor/counters for another epoch while keeping cumulative reservoir & RNGs."""

@@ -46,6 +46,10 @@ private:
 
   std::array<std::uint_fast8_t, 34u> getOwnFulu34_() const;
 
+  static std::vector<std::uint_fast8_t> physicalWaits_(
+    std::vector<std::uint_fast8_t> shoupai34,
+    std::array<std::uint_fast8_t, 34u> const &fulu34, bool first_only = false);
+
   bool hasPhysicalTenpai_(std::vector<std::uint_fast8_t> shoupai34) const;
 
   std::uint_fast8_t getNumFulu_() const;

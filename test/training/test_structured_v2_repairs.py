@@ -1024,7 +1024,7 @@ class TestGPUHotPathZeroSyncAndAudit(unittest.TestCase):
 
             # 2. TrajectoryBCModel with NextEventHead & FinalRankHead on CUDA BF16: 0 sync on intermediate steps
             closed = {1: 1, 2: 1, 3: 1, 11: 1, 12: 1, 13: 1, 21: 1, 22: 1, 23: 1, 31: 2, 32: 2}
-            sp = torch.tensor([_make_sparse(seat=k % 4, left=42 - k, closed37=closed, zimo=32) for k in range(4)], dtype=torch.int32)
+            sp = torch.tensor([_make_sparse(seat=(k // 2) * 2, left=42 - k, closed37=closed, zimo=32) for k in range(4)], dtype=torch.int32)
             nu = torch.tensor([[0, 0, 25000, 25000, 25000, 25000]] * 4, dtype=torch.int32)
             pr = torch.tensor([[0, 16, 2165] + [2165] * 106, [0, 16, 28, 2165] + [2165] * 105] * 2, dtype=torch.int32)
             ca = torch.tensor([[4, 44, 84, 130] + [PAD_ACTION_ID] * 28] * 4, dtype=torch.int32)

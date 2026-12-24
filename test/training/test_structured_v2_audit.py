@@ -1071,7 +1071,7 @@ def _make_ron_round_rows(
             left=69,
             scores=scores,
             pr=[0, disc_tok],
-            ca=[221, 543],
+            ca=[221, 543 + ((loser - winner) % 4) - 1],
             act=1,
             rs=(rs_code,),
             delta=delta,

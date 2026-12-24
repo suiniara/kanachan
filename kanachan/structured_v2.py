@@ -688,8 +688,8 @@ def permute_structured_batch(
             ref = batch[ref_k]
             break
 
-    out = batch.clone(recurse=False) if not isinstance(batch, dict) and hasattr(batch, "clone") else dict(batch)
     if ref is None:
+        out = batch.clone(recurse=False) if not isinstance(batch, dict) and hasattr(batch, "clone") else dict(batch)
         if "next" in batch and batch["next"] is not None:
             out["next"] = permute_structured_batch(batch["next"], perm_idx)
         return out
@@ -703,23 +703,26 @@ def permute_structured_batch(
         p_t = perm_idx.to(device=device, dtype=torch.long)
         p_vec = p_t.expand(bsz) if p_t.ndim == 0 else p_t
 
-    def _ryuuiisou_win_mask(mapping: Any) -> torch.Tensor | None:
-        tf = mapping.get("v2_tile_feats")
+    return _apply_structured_permutation(batch, resolve_suit_permutation(batch, p_vec))
+
+
+def resolve_suit_permutation(batch: Any, p_vec: torch.Tensor) -> torch.Tensor:
+    """Choose one idempotent, souzu-safe permutation per row of related states."""
+    def _ryuuiisou_win_mask(mapping: Any, prefix: str = "") -> torch.Tensor | None:
+        tf = mapping.get(prefix + "v2_tile_feats", None)
         if tf is None:
-            tf = mapping.get("tile_feats")
-        cids = mapping.get("v2_cand_ids")
+            tf = mapping.get(prefix + "tile_feats", None)
+        cids = mapping.get(prefix + "v2_cand_ids", None)
         if cids is None:
-            cids = mapping.get("cand_ids")
+            cids = mapping.get(prefix + "cand_ids", None)
         if cids is None:
-            cids = mapping.get("candidates")
+            cids = mapping.get(prefix + "candidates", None)
         if tf is None or cids is None or tf.ndim < 3 or tf.shape[-2] != 34 or tf.shape[-1] < 6:
             return None
         # Flatten leading dims if trajectory-batched [B, T, ...], reduce to per-row [B]
-        tf_work = tf
-        cids_work = cids
-        has_win = (cids_work == 219) | ((cids_work >= 543) & (cids_work <= 545))
+        has_win = (cids == 219) | ((cids >= 543) & (cids <= 545))
         has_win = has_win.any(dim=-1)
-        own = (tf_work[..., 0] > 0.5) | (tf_work[..., 5] > 0.5)  # [..., 34]
+        own = (tf[..., 0] > 0.5) | (tf[..., 5] > 0.5)  # [..., 34]
         non_hatsu_honors = own[..., [27, 28, 29, 30, 31, 33]].any(dim=-1)
         green_ranks = (1, 2, 3, 5, 7)
         non_green_ranks = (0, 4, 6, 8)
@@ -738,23 +741,30 @@ def permute_structured_batch(
             risky = risky.any(dim=-1)
         return risky
 
-    risky_ryuu = _ryuuiisou_win_mask(batch)
+    risky = _ryuuiisou_win_mask(batch)
     if "next" in batch and batch["next"] is not None:
         next_risky = _ryuuiisou_win_mask(batch["next"])
-        if next_risky is not None:
-            risky_ryuu = next_risky if risky_ryuu is None else (risky_ryuu | next_risky)
-    if risky_ryuu is not None and bool(risky_ryuu.any().item()):
-        # SUIT_PERMS[0]=(0,1,2) and SUIT_PERMS[2]=(1,0,2) both keep souzu fixed,
-        # preserving Ryuuiisou yakuman / non-yakuman validity in cand_dyn WIN_EVAL.
-        souzu_safe = torch.where((p_vec % 2) == 0, torch.zeros_like(p_vec), torch.full_like(p_vec, 2))
-        p_vec = torch.where(risky_ryuu.to(device=device), souzu_safe, p_vec)
+    else:
+        next_risky = _ryuuiisou_win_mask(batch, "next_")
+    if next_risky is not None:
+        risky = next_risky if risky is None else (risky | next_risky)
+    if risky is None:
+        return p_vec
+    # Preserve both permutations that fix souzu, splitting the other four evenly.
+    safe = p_vec.new_tensor((0, 0, 2, 2, 0, 2))[p_vec]
+    return torch.where(risky.to(p_vec.device), safe, p_vec)
 
+
+def _apply_structured_permutation(batch: Any, p_vec: torch.Tensor) -> Any:
+    """Apply a resolved permutation without changing it in nested states."""
+    out = batch.clone(recurse=False) if not isinstance(batch, dict) and hasattr(batch, "clone") else dict(batch)
+    device = p_vec.device
     inv_b34 = torch.from_numpy(INV_PERM_BASE34.copy()).to(device=device, dtype=torch.long)[p_vec, :34]
     p_t37 = torch.from_numpy(PERM_TILE37.copy()).to(device=device, dtype=torch.long)[p_vec]
     p_act = torch.from_numpy(PERM_ACTION_ID.copy()).to(device=device, dtype=torch.long)[p_vec]
 
     if "next" in batch and batch["next"] is not None:
-        out["next"] = permute_structured_batch(batch["next"], p_vec)
+        out["next"] = _apply_structured_permutation(batch["next"], p_vec)
 
     if "sparse" in out:
         out["sparse"] = _permute_raw_sparse(out["sparse"], p_t37)
@@ -1027,5 +1037,6 @@ __all__ = [
     "is_red5_tile37",
     "permute_raw_four_fields",
     "permute_structured_batch",
+    "resolve_suit_permutation",
     "tile34",
 ]

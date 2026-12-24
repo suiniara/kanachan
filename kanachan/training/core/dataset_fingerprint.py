@@ -820,7 +820,7 @@ def compute_iql_preprocess_fingerprint(
         "reward_weights": [float(x) for x in rw],
         "grp": grp_meta,
         "reservoir_size": int(reservoir_size),
-        "reservoir_sampler_version": 2,
+        "reservoir_sampler_version": 3 if prefill_full_pass else 2,
         "prefill_full_pass": bool(prefill_full_pass),
         "warmup_transitions": int(warmup_transitions),
         "batch_size": int(batch_size),

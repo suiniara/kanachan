@@ -326,7 +326,7 @@ bool Shoupai::isTingpai() const
     tingpai_cache_ = false;
     return false;
   }
-  tingpai_cache_ = hasPhysicalTenpai_(std::move(shoupai34));
+  tingpai_cache_ = !physicalWaits_(std::move(shoupai34), getOwnFulu34_(), true).empty();
   return tingpai_cache_;
 }
 
@@ -367,13 +367,14 @@ std::array<std::uint_fast8_t, 34u> Shoupai::getOwnFulu34_() const
   return fulu34;
 }
 
-bool Shoupai::hasPhysicalTenpai_(std::vector<std::uint_fast8_t> shoupai34) const
+std::vector<std::uint_fast8_t> Shoupai::physicalWaits_(
+  std::vector<std::uint_fast8_t> shoupai34,
+  std::array<std::uint_fast8_t, 34u> const &fulu34, bool const first_only)
 {
-  if (Nyanten::calculateReplacementNumber(shoupai34) != 1u) {
-    return false;
-  }
-  auto const fulu34 = getOwnFulu34_();
-  for (std::uint_fast8_t t = 0u; t < 34u; ++t) {
+  std::vector<std::uint_fast8_t> waits;
+  // Keep both red and ordinary five codes for matching draws and river tiles.
+  for (std::uint_fast8_t i = 0u; i < 37u; ++i) {
+    std::uint_fast8_t const t = tile37To34_(i);
     if (shoupai34[t] + fulu34[t] >= 4u) {
       continue;
     }
@@ -381,10 +382,19 @@ bool Shoupai::hasPhysicalTenpai_(std::vector<std::uint_fast8_t> shoupai34) const
     std::uint_fast8_t const rep = Nyanten::calculateReplacementNumber(shoupai34);
     --shoupai34[t];
     if (rep == 0u) {
-      return true;
+      waits.push_back(i);
+      if (first_only) {
+        break;
+      }
     }
   }
-  return false;
+  return waits;
+}
+
+bool Shoupai::hasPhysicalTenpai_(std::vector<std::uint_fast8_t> shoupai34) const
+{
+  return Nyanten::calculateReplacementNumber(shoupai34) == 1u
+    && !physicalWaits_(std::move(shoupai34), getOwnFulu34_(), true).empty();
 }
 
 std::uint_fast8_t Shoupai::getNumGangzi() const
@@ -803,24 +813,7 @@ void Shoupai::updateHupaiList_()
   KANACHAN_ASSERT((tingpai_cache_));
   KANACHAN_ASSERT((replacement_number_lower_bound_ == 1u));
 
-  hupai_list_.clear();
-
-  std::vector<std::uint_fast8_t> shoupai34 = getShoupai34_();
-  auto const fulu34 = getOwnFulu34_();
-  std::uint_fast8_t const num_fulu = getNumFulu_();
-  for (std::uint_fast8_t i = 0u; i < 37u; ++i) {
-    std::uint_fast8_t const hupai34 = tile37To34_(i);
-    if (shoupai34[hupai34] + fulu34[hupai34] >= 4u) {
-      continue;
-    }
-    ++shoupai34[hupai34];
-    std::uint_fast8_t const replacement_number = Nyanten::calculateReplacementNumber(shoupai34);
-    if (replacement_number == 0u) {
-      hupai_list_.push_back(i);
-    }
-    --shoupai34[hupai34];
-  }
-
+  hupai_list_ = physicalWaits_(getShoupai34_(), getOwnFulu34_());
   KANACHAN_ASSERT((hupai_list_.size() >= 1u));
 }
 
@@ -878,7 +871,6 @@ std::vector<std::uint_fast16_t> Shoupai::getCandidatesOnZimo(
   }
   else {
     // 立直中ではない．
-    std::uint_fast8_t const num_fulu = getNumFulu_();
     bool const menqian = isMenqian();
     bool const m0 = (shoupai_[0u] == 1u || zimo_tile == 0u);
     bool const p0 = (shoupai_[10u] == 1u || zimo_tile == 10u);
@@ -1048,56 +1040,11 @@ std::vector<std::uint_fast16_t> Shoupai::getCandidatesOnZimo(
     // 立直中の暗槓．送り槓を禁止するよう注意する．
     KANACHAN_ASSERT((hupai_list_.size() >= 1u));
     while (shoupai34[zimo_tile_34] == 4u) {
-      std::vector<std::uint_fast8_t> new_shoupai34 = getShoupai34_();
-      std::uint_fast8_t const num_fulu = getNumFulu_();
+      auto new_shoupai34 = getShoupai34_();
+      auto new_fulu34 = getOwnFulu34_();
       new_shoupai34[zimo_tile_34] -= 3u;
-      std::uint_fast8_t const replacement_number = Nyanten::calculateReplacementNumber(new_shoupai34);
-      if (replacement_number >= 2u) {
-        // 暗槓すると聴牌が外れるので送り槓になる．
-        break;
-      }
-
-      std::vector<std::uint_fast8_t> new_hupai_list;
-      for (std::uint_fast8_t i = 0u; i < 37u; ++i) {
-        std::uint_fast8_t const hupai34 = [i]() -> std::uint_fast8_t {
-          if (i == 0u) {
-            return 4u;
-          }
-          if (/*1u <= i && */i <= 9u) {
-            return i - 1u;
-          }
-          if (i == 10u) {
-            return 13u;
-          }
-          if (/*11u <= i && */i <= 19u) {
-            return i - 2u;
-          }
-          if (i == 20u) {
-            return 22u;
-          }
-          if (/*21u <= i && */i < 37u) {
-            return i - 3u;
-          }
-          KANACHAN_THROW<std::logic_error>("A logic error.");
-        }();
-        if (new_shoupai34[hupai34] == 4u) {
-          new_shoupai34[hupai34] -= 2u;
-          std::uint_fast8_t const replacement_number = Nyanten::calculateReplacementNumber(new_shoupai34);
-          if (replacement_number == 0u) {
-            new_hupai_list.push_back(i);
-          }
-          new_shoupai34[hupai34] += 2u;
-        }
-        else {
-          ++new_shoupai34[hupai34];
-          std::uint_fast8_t const replacement_number = Nyanten::calculateReplacementNumber(new_shoupai34);
-          if (replacement_number == 0u) {
-            new_hupai_list.push_back(i);
-          }
-          --new_shoupai34[hupai34];
-        }
-      }
-      if (new_hupai_list != hupai_list_) {
+      new_fulu34[zimo_tile_34] += 4u;
+      if (physicalWaits_(std::move(new_shoupai34), new_fulu34) != hupai_list_) {
         // 暗槓すると待ちが変わるので送り槓になる．
         break;
       }

@@ -8,7 +8,7 @@ import json
 import logging
 import math
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Iterator, Sequence
 
@@ -54,7 +54,8 @@ from kanachan.structured_v2 import (
     PAD_ACTION_ID,
     PERM_TILE37,
     derive_structured_v2_batch,
-    permute_structured_batch,
+    _apply_structured_permutation,
+    resolve_suit_permutation,
     validate_reward_weights,
 )
 from kanachan.training.core.dataset_fingerprint import (
@@ -427,7 +428,7 @@ def _validate_games_completeness(
                 if chosen_acts:
                     if kind == "dahai":
                         act_ok = any(
-                            0 <= a < 148 and ((not is_riichi) or (a & 1) == 1)
+                            0 <= a < 148 and bool(a & 1) == is_riichi
                             for a in chosen_acts
                         )
                     elif kind == "ankan":
@@ -458,6 +459,7 @@ def _validate_games_completeness(
         if rs_raw[0] <= 15:
             if len(rs_raw) > 3:
                 raise ValueError(f"{r_ctx}: Win round_summary has too many codes: {rs_raw}.")
+            ron_winners: set[int] = set()
             for code in rs_raw:
                 if code <= 3:
                     if len(rs_raw) != 1:
@@ -468,6 +470,17 @@ def _validate_games_completeness(
                     winner = (code - 4) // 3
                     losers = [s for s in range(4) if s != winner]
                     loser = losers[(code - 4) % 3]
+                    if winner in ron_winners:
+                        raise ValueError(f"{r_ctx}: Duplicate ron winner in round_summary={rs_raw}.")
+                    ron_winners.add(winner)
+                    if len(max_pr) < 2:
+                        raise ValueError(f"{r_ctx}: Missing event triggering ron in round_summary={rs_raw}.")
+                    trigger, discarder, _ = _decode_prog_token(max_pr[-1])
+                    if trigger not in {"dahai", "ankan", "kakan"} or loser != discarder:
+                        raise ValueError(
+                            f"{r_ctx}: Ron loser {loser} disagrees with last event "
+                            f"{trigger} by seat {discarder}, round_summary={rs_raw}."
+                        )
                     rel_loser = (loser - winner) % 4
                     expected_acts = {543 + rel_loser - 1}
                 else:
@@ -877,18 +890,24 @@ class InMemoryRoundBCDataSource(list[RoundTrajectory]):
 def _compute_in_memory_rounds_sha256(rounds: Sequence[RoundTrajectory]) -> str:
     """Compute a deterministic ordered content digest for an in-memory sequence of RoundTrajectory."""
     h = hashlib.sha256()
-    h.update(b"kanachan_inmem_bc_rounds_v1:")
-    h.update(str(len(rounds)).encode("utf-8"))
+    h.update(b"kanachan_inmem_bc_rounds_v2:")
+
+    def _add(payload: bytes) -> None:
+        h.update(len(payload).to_bytes(8, "little"))
+        h.update(payload)
+
+    _add(str(len(rounds)).encode("ascii"))
+    schema = fields(RoundTrajectory)
     for r in rounds:
-        h.update(b"|")
-        h.update(str(int(r.round_event_len)).encode("utf-8"))
-        h.update(b":")
-        h.update(str(int(r.observer_seat)).encode("utf-8"))
-        h.update(b":")
-        h.update(r.decision_event_len.detach().cpu().contiguous().numpy().tobytes())
-        h.update(r.action_idx.detach().cpu().contiguous().numpy().tobytes())
-        h.update(r.round_events.detach().cpu().contiguous().numpy().tobytes())
-        h.update(r.v2_global_feats[:, 44:48].detach().cpu().float().contiguous().numpy().tobytes())
+        for field in schema:
+            value = getattr(r, field.name)
+            _add(field.name.encode("ascii"))
+            if isinstance(value, Tensor):
+                t = value.detach().cpu().contiguous()
+                _add(json.dumps([str(t.dtype), list(t.shape)]).encode("ascii"))
+                _add(t.reshape(-1).view(torch.uint8).numpy().tobytes())
+            else:
+                _add(json.dumps(value, allow_nan=False).encode("utf-8"))
     return h.hexdigest()
 
 
@@ -1188,7 +1207,8 @@ class LengthBucketBatchSampler:
             "drop_last": self.drop_last,
         }
 
-    def load_state_dict(self, state: dict[str, Any]) -> None:
+    def validate_resume_state(self, state: dict[str, Any]) -> tuple[int, int]:
+        """Validate without changing state or entering schedule collectives."""
         cur_len_sha = hashlib.sha256(
             ",".join(str(x) for x in self.lengths).encode("utf-8")
         ).hexdigest()
@@ -1204,17 +1224,24 @@ class LengthBucketBatchSampler:
             or bool(state.get("drop_last", False)) != self.drop_last
         ):
             raise ValueError("LengthBucketBatchSampler config mismatch on resume.")
-        target_epoch = int(state["epoch"])
-        if target_epoch < 0:
-            raise ValueError(f"LengthBucketBatchSampler invalid negative epoch={target_epoch} on resume.")
-        self.epoch = target_epoch
-        self._build_epoch_batches()
-        target_cursor = int(state["cursor"])
+        epoch, cursor = state["epoch"], state["cursor"]
+        if type(epoch) is not int or epoch < 0 or not -(1 << 63) <= self.seed + epoch * 1009 < (1 << 64):
+            raise ValueError(f"LengthBucketBatchSampler invalid epoch={epoch!r} on resume.")
+        if type(cursor) is not int or not 0 <= cursor <= len(self):
+            raise ValueError(f"LengthBucketBatchSampler cursor={cursor!r} out of bounds [0, {len(self)}] on resume.")
+        return epoch, cursor
+
+    def apply_resume_cursor(self, target_cursor: int) -> None:
         if not 0 <= target_cursor <= len(self.batches):
             raise ValueError(
                 f"LengthBucketBatchSampler cursor={target_cursor} out of bounds [0, {len(self.batches)}] on resume."
             )
         self.cursor = target_cursor
+
+    def load_state_dict(self, state: dict[str, Any]) -> None:
+        epoch, cursor = self.validate_resume_state(state)
+        self.reset_epoch(epoch)
+        self.apply_resume_cursor(cursor)
 
 
 def _permute_events_only(events: Tensor, perm_idx: int) -> Tensor:
@@ -1270,6 +1297,15 @@ def collate_round_batch(
             else 0
         )
 
+        if perm_idx != 0:
+            # [1, T, ...] reduces the win risk over this observer's entire round.
+            perm_idx = int(resolve_suit_permutation(
+                {
+                    "v2_tile_feats": r.v2_tile_feats.unsqueeze(0),
+                    "v2_cand_ids": r.v2_cand_ids.unsqueeze(0),
+                },
+                torch.tensor([perm_idx], dtype=torch.long),
+            ).item())
         r_ev = _permute_events_only(r.round_events, perm_idx)
         round_events[b, :lr] = r_ev
         round_event_len[b] = lr
@@ -1277,10 +1313,8 @@ def collate_round_batch(
         dec_mask[b, :t] = True
 
         if perm_idx != 0:
-            dummy_ev = torch.zeros((t, 1, 10), dtype=torch.uint8)
             step_batch = {
                 "v2_tile_feats": r.v2_tile_feats,
-                "v2_events": dummy_ev,
                 "v2_global_feats": r.v2_global_feats,
                 "v2_player_feats": r.v2_player_feats,
                 "v2_cand_ids": r.v2_cand_ids,
@@ -1289,7 +1323,7 @@ def collate_round_batch(
                 "v2_cand_dyn": r.v2_cand_dyn,
                 "action": r.action_idx,
             }
-            p_batch = permute_structured_batch(step_batch, perm_idx)
+            p_batch = _apply_structured_permutation(step_batch, torch.full((t,), perm_idx, dtype=torch.long))
             tf_s = p_batch["v2_tile_feats"]
             gf_s = p_batch["v2_global_feats"]
             pf_s = p_batch["v2_player_feats"]
@@ -2044,16 +2078,36 @@ def load_trajectory_bc_checkpoint(
         phase="bc_load_checkpoint_validate",
     )
 
-    if sampler is not None and samp_state is not None:
-        if is_dist and world_size > 1:
-            target_ep = int(samp_state["epoch"])
-            ep_list: list[Any] = [None] * world_size
-            dist.all_gather_object(ep_list, target_ep)
-            if any(int(ep) != int(ep_list[0]) for ep in ep_list):
-                raise ValueError(
-                    f"DDP BC checkpoint sampler epochs disagree across ranks: {ep_list} (Fail-Closed)."
-                )
-        sampler.load_state_dict(samp_state)
+    def _validate_sampler_local() -> tuple[int, int, bool] | None:
+        if sampler is None:
+            return None
+        assert samp_state is not None
+        epoch, cursor = sampler.validate_resume_state(samp_state)
+        return epoch, cursor, bool(getattr(sampler, "_shared_ddp", False))
+
+    distributed = is_dist and world_size > 1
+    target = ddp_sync_local_call(
+        _validate_sampler_local, is_ddp=distributed, phase="bc_validate_resume_sampler"
+    )
+    if distributed:
+        targets: list[Any] = [None] * world_size
+        dist.all_gather_object(targets, target)
+        if any(peer != targets[0] for peer in targets):
+            raise ValueError(f"DDP BC checkpoint sampler epochs/cursors or schedule modes disagree: {targets}.")
+    if target is not None:
+        assert sampler is not None
+        epoch, cursor, shared = target
+        # Shared disk schedules broadcast internally. Every rank must enter,
+        # including ranks whose current epoch already matches the checkpoint.
+        if shared:
+            sampler.reset_epoch(epoch)
+        else:
+            ddp_sync_local_call(
+                lambda: sampler.reset_epoch(epoch), is_ddp=distributed, phase="bc_build_resume_epoch"
+            )
+        ddp_sync_local_call(
+            lambda: sampler.apply_resume_cursor(cursor), is_ddp=distributed, phase="bc_apply_resume_cursor"
+        )
 
     def _apply_rest_local() -> int:
         raw.load_state_dict(payload["model"], strict=True)
@@ -2325,78 +2379,47 @@ def train_trajectory_bc_steps(
     from kanachan.training.core.optimizers import attach_cleanup_error_diagnostic
     import sys
 
-    if grad_accum_steps < 1:
-        raise ValueError("grad_accum_steps must be >= 1.")
-    if max_nonfinite_steps is not None and int(max_nonfinite_steps) < 0:
-        raise ValueError(f"max_nonfinite_steps must be >= 0, got {max_nonfinite_steps}.")
-    if max_consecutive_nonfinite_steps is not None and int(max_consecutive_nonfinite_steps) < 0:
-        raise ValueError(
-            f"max_consecutive_nonfinite_steps must be >= 0, got {max_consecutive_nonfinite_steps}."
-        )
-
     is_dist = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if is_dist else 0
     world_size = dist.get_world_size() if is_dist else 1
 
     owns_sampler = sampler is None
-    if isinstance(rounds, SpoolingRoundBCDataSource):
-        eff_batch_size = int(sampler.batch_size) if sampler is not None else int(batch_size)
-        eff_sampler_seed = int(sampler.seed) if sampler is not None else int(sampler_seed)
-        eff_bucket_mult = (
-            int(getattr(sampler, "bucket_mult", bucket_mult))
-            if sampler is not None
-            else int(bucket_mult)
-        )
-        eff_drop_last = (
-            bool(getattr(sampler, "drop_last", drop_last))
-            if sampler is not None
-            else bool(drop_last)
-        )
-        rounds.bind_preprocess_config(
-            suit_augmentation=bool(suit_augmentation),
-            aug_seed=int(aug_seed),
-            sampler_seed=eff_sampler_seed,
-            batch_size=eff_batch_size,
-            bucket_mult=eff_bucket_mult,
-            drop_last=eff_drop_last,
-        )
-        if sampler is None:
-            sampler = rounds.create_sampler(
-                batch_size=batch_size,
-                seed=sampler_seed,
-                bucket_mult=bucket_mult,
-                rank=rank,
-                world_size=world_size,
-                drop_last=drop_last,
-            )
-    elif sampler is None:
-        lengths = [r.round_event_len for r in rounds]
-        sampler = LengthBucketBatchSampler(
-            lengths,
-            batch_size=batch_size,
-            seed=sampler_seed,
-            bucket_mult=bucket_mult,
-            rank=rank,
-            world_size=world_size,
-            drop_last=drop_last,
-        )
+    raw = model.module if isinstance(model, DistributedDataParallel) else model
 
-    assert sampler is not None
-    ddp_model = isinstance(model, DistributedDataParallel)
-    orig_ddp_broadcast_buffers = getattr(model, "broadcast_buffers", None)
-    try:
-        aug_gen: torch.Generator | None = None
-        if suit_augmentation:
-            aug_gen = torch.Generator(device="cpu")
-            aug_gen.manual_seed(
-                bc_aug_seed_for_cursor(
-                    int(aug_seed), int(rank), int(sampler.epoch), int(sampler.cursor)
-                )
+    def _validate_local(recipe: dict[str, Any] | None) -> tuple[dict[str, Any], tuple[Any, ...]]:
+        if grad_accum_steps < 1:
+            raise ValueError("grad_accum_steps must be >= 1.")
+        if max_nonfinite_steps is not None and int(max_nonfinite_steps) < 0:
+            raise ValueError(f"max_nonfinite_steps must be >= 0, got {max_nonfinite_steps}.")
+        if max_consecutive_nonfinite_steps is not None and int(max_consecutive_nonfinite_steps) < 0:
+            raise ValueError(
+                f"max_consecutive_nonfinite_steps must be >= 0, got {max_consecutive_nonfinite_steps}."
+            )
+
+        if isinstance(rounds, SpoolingRoundBCDataSource):
+            eff_batch_size = int(sampler.batch_size) if sampler is not None else int(batch_size)
+            eff_sampler_seed = int(sampler.seed) if sampler is not None else int(sampler_seed)
+            eff_bucket_mult = (
+                int(getattr(sampler, "bucket_mult", bucket_mult))
+                if sampler is not None
+                else int(bucket_mult)
+            )
+            eff_drop_last = (
+                bool(getattr(sampler, "drop_last", drop_last))
+                if sampler is not None
+                else bool(drop_last)
+            )
+            rounds.bind_preprocess_config(
+                suit_augmentation=bool(suit_augmentation),
+                aug_seed=int(aug_seed),
+                sampler_seed=eff_sampler_seed,
+                batch_size=eff_batch_size,
+                bucket_mult=eff_bucket_mult,
+                drop_last=eff_drop_last,
             )
 
         base_lr = float(optimizer.param_groups[0].get("initial_lr", optimizer.param_groups[0]["lr"]))
         base_wd = float(optimizer.param_groups[0].get("weight_decay", 0.0))
-        raw = model.module if isinstance(model, DistributedDataParallel) else model
         assert isinstance(raw, TrajectoryBCModel)
 
         src_rw = getattr(rounds, "reward_weights", None)
@@ -2407,23 +2430,26 @@ def train_trajectory_bc_steps(
                     f"BC data source reward_weights={src_rw_t} disagrees with "
                     f"TrajectoryBCModel backbone reward_weights={raw.backbone.reward_weights} (Fail-Closed)."
                 )
-        elif not hasattr(rounds, "get_rounds") and len(rounds) > 0:
+        in_memory = not hasattr(rounds, "get_rounds")
+        if in_memory:
             exp_rw = torch.tensor(raw.backbone.reward_weights, dtype=torch.float32)
             for r_obj in rounds:
-                if hasattr(r_obj, "v2_global_feats") and r_obj.v2_global_feats.shape[-1] >= 48:
-                    gf_rw = r_obj.v2_global_feats[:, 44:48].detach().cpu().float()
-                    if not torch.allclose(gf_rw, exp_rw.unsqueeze(0).expand_as(gf_rw), atol=1e-5, rtol=0.0):
-                        raise ValueError(
-                            "In-memory BC RoundTrajectory global_feats[44:48] reward_weights disagrees with "
-                            f"TrajectoryBCModel backbone reward_weights={raw.backbone.reward_weights} (Fail-Closed)."
-                        )
+                if r_obj.v2_global_feats.ndim != 2 or r_obj.v2_global_feats.shape[1] != 48:
+                    raise ValueError("In-memory BC global features must have shape [T, 48].")
+                gf_rw = r_obj.v2_global_feats[:, 44:48].detach().cpu().float()
+                if not torch.equal(gf_rw, exp_rw.unsqueeze(0).expand_as(gf_rw)):
+                    raise ValueError(
+                        "In-memory BC RoundTrajectory global_feats[44:48] reward_weights disagrees with "
+                        f"TrajectoryBCModel backbone reward_weights={raw.backbone.reward_weights} (Fail-Closed)."
+                    )
 
         src_sha = str(getattr(rounds, "source_data_sha256", "") or "")
         prep_sha = str(getattr(rounds, "preprocess_recipe_sha256", "") or "")
         ord_sha = str(getattr(rounds, "ordered_sample_sha256", "") or "")
-        if not ord_sha and not hasattr(rounds, "get_rounds") and len(rounds) > 0:
+        if in_memory:
+            # Both the list and its tensors may have changed since construction.
             ord_sha = _compute_in_memory_rounds_sha256(rounds)
-        if not prep_sha and hasattr(rounds, "source_data_sha256"):
+        if in_memory or not prep_sha:
             prep_sha = compute_bc_preprocess_fingerprint(
                 allow_unlabeled=bool(getattr(rounds, "allow_unlabeled", False)),
                 allow_incomplete=bool(getattr(rounds, "allow_incomplete", False)),
@@ -2431,14 +2457,16 @@ def train_trajectory_bc_steps(
                 max_rounds=getattr(rounds, "max_rounds", None),
                 suit_augmentation=bool(suit_augmentation),
                 aug_seed=int(aug_seed),
-                sampler_seed=int(sampler_seed),
-                batch_size=int(batch_size),
-                bucket_mult=int(bucket_mult),
-                drop_last=bool(drop_last),
+                sampler_seed=int(getattr(sampler, "seed", sampler_seed)),
+                batch_size=int(getattr(sampler, "batch_size", batch_size)),
+                bucket_mult=int(getattr(sampler, "bucket_mult", bucket_mult)),
+                drop_last=bool(getattr(sampler, "drop_last", drop_last)),
+                reward_weights=raw.backbone.reward_weights,
             )
+        source_identity = src_sha or ord_sha
         resolved_data_sha = (
             data_sha256
-            or (combine_dataset_identity(src_sha, prep_sha) if (src_sha and prep_sha) else "")
+            or (combine_dataset_identity(source_identity, prep_sha) if source_identity and prep_sha else "")
             or str(getattr(rounds, "data_sha256", "") or "")
         )
         if recipe is None:
@@ -2464,6 +2492,11 @@ def train_trajectory_bc_steps(
                     "BC data source ordered_sample_sha256 disagrees with training recipe (Fail-Closed)."
                 )
 
+            if in_memory:
+                recipe = dict(recipe, ordered_sample_sha256=ord_sha, preprocess_recipe_sha256=prep_sha)
+                if src_sha:
+                    recipe["source_data_sha256"] = src_sha
+
         inactive_ids = _expected_inactive_bc_param_ids(raw)
         validate_optimizer_parameter_coverage(
             raw,
@@ -2480,15 +2513,29 @@ def train_trajectory_bc_steps(
             raise OptimizerCoverageError(
                 "[train_trajectory_bc_steps] No trainable parameters remain active in BC model/optimizer."
             )
+        local_bc_id = {
+            "recipe": recipe,
+            "owns_sampler": owns_sampler,
+            "disk_source": isinstance(rounds, SpoolingRoundBCDataSource),
+            "shared_schedule": bool(
+                getattr(rounds, "_persistent_cache", False) if owns_sampler
+                else getattr(sampler, "_shared_ddp", False)
+            ),
+            "source_data_sha256": src_sha,
+            "preprocess_recipe_sha256": prep_sha,
+            "ordered_sample_sha256": ord_sha,
+            "reward_weights": list(raw.backbone.reward_weights),
+        }
+        return local_bc_id, expected_active_named
 
+    local_bc_id, expected_active_named = ddp_sync_local_call(
+        lambda: _validate_local(recipe), is_ddp=is_dist, phase="bc_validate_training_identity"
+    )
+    recipe = local_bc_id["recipe"]
+    ddp_model = isinstance(model, DistributedDataParallel)
+    orig_ddp_broadcast_buffers = getattr(model, "broadcast_buffers", None)
+    try:
         if is_dist and world_size > 1:
-            local_bc_id = {
-                "recipe": recipe,
-                "source_data_sha256": src_sha,
-                "preprocess_recipe_sha256": prep_sha,
-                "ordered_sample_sha256": ord_sha,
-                "reward_weights": list(raw.backbone.reward_weights),
-            }
             gathered_bc_ids: list[Any] = [None] * world_size
             dist.all_gather_object(gathered_bc_ids, local_bc_id)
             for peer_r in range(1, world_size):
@@ -2496,6 +2543,31 @@ def train_trajectory_bc_steps(
                     raise ValueError(
                         f"DDP Trajectory BC identity/recipe mismatch between rank 0 and rank {peer_r} (Fail-Closed)."
                     )
+
+        if sampler is None:
+            if isinstance(rounds, SpoolingRoundBCDataSource):
+                sampler = rounds.create_sampler(
+                    batch_size=batch_size, seed=sampler_seed, bucket_mult=bucket_mult,
+                    rank=rank, world_size=world_size, drop_last=drop_last,
+                )
+            else:
+                sampler = ddp_sync_local_call(
+                    lambda: LengthBucketBatchSampler(
+                        [r.round_event_len for r in rounds], batch_size=batch_size,
+                        seed=sampler_seed, bucket_mult=bucket_mult, rank=rank,
+                        world_size=world_size, drop_last=drop_last,
+                    ),
+                    is_ddp=is_dist, phase="bc_create_memory_sampler",
+                )
+
+        aug_gen: torch.Generator | None = None
+        if suit_augmentation:
+            aug_gen = torch.Generator(device="cpu")
+            aug_gen.manual_seed(
+                bc_aug_seed_for_cursor(
+                    int(aug_seed), int(rank), int(sampler.epoch), int(sampler.cursor)
+                )
+            )
 
         is_amp = amp_dtype is not None and device.type == "cuda" and amp_dtype != torch.float32
         scaler = grad_scaler or GradScaler("cuda", enabled=(is_amp and amp_dtype == torch.float16))
