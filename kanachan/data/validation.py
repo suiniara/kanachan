@@ -34,6 +34,12 @@ def state(fields):
             raise ValueError("Invalid feature lengths or values.")
     if len(numeric) != c.NUM_NUMERIC_FEATURES or min(numeric[:2]) < 0:
         raise ValueError("Invalid numeric features.")
+    if progression[0] != 0:
+        raise ValueError("Progression missing BOS=0.")
+    if len(candidates) > 30:
+        raise ValueError("Candidate count exceeds V2 upper bound 30.")
+    if any(candidates[i] >= candidates[i + 1] for i in range(len(candidates) - 1)):
+        raise ValueError("Action candidates must be strictly ascending and unique.")
     return sparse, numeric, progression, candidates
 
 
@@ -128,12 +134,12 @@ def validate_rl(lines, metadata, expected_rows, expected_seats):
                     )
                 if len(progression) < len(prev_prog) or progression[: len(prev_prog)] != prev_prog:
                     raise ValueError("RL intra-round progression is not a valid monotonic prefix.")
+                if left_tiles > prev_left_tiles:
+                    raise ValueError(
+                        f"RL intra-round remaining wall tiles increased ({prev_left_tiles} -> {left_tiles}); "
+                        "reversed decision ordering detected."
+                    )
                 if len(progression) == len(prev_prog):
-                    if left_tiles > prev_left_tiles:
-                        raise ValueError(
-                            f"RL intra-round remaining wall tiles increased ({prev_left_tiles} -> {left_tiles}); "
-                            "reversed decision ordering detected."
-                        )
                     if left_tiles == prev_left_tiles and is_own <= prev_is_own:
                         raise ValueError(
                             "RL duplicate or reversed decision at identical progression and remaining wall tiles."

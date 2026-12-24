@@ -1095,7 +1095,7 @@ class TestStructuredV2Phase1B(unittest.TestCase):
             21: 1, 22: 1, 23: 1, 31: 2, 32: 2,
         }
         sp = torch.tensor(
-            [_make_sparse(seat=k % 4, left=48 - k, doras=(1,), closed37=closed, zimo=32) for k in range(8)],
+            [_make_sparse(seat=(k // 2) % 4, left=48 - k, doras=(1,), closed37=closed, zimo=32) for k in range(8)],
             dtype=torch.int32,
         )
         nu = torch.tensor([[0, 0, 25000, 25000, 25000, 25000]] * 8, dtype=torch.int32)

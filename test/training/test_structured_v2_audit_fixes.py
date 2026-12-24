@@ -2528,7 +2528,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
                 cfg, world_size=1, rank=0, local_rank=0, device=cpu, dtype=f32, amp_dtype=f32
             )
             self.assertEqual(prep_res["status"], "spool_prepared")
-            self.assertTrue((spool_dir / "meta.json").is_file())
+            self.assertTrue(any(spool_dir.glob("*/meta.json")))
             self.assertGreater(prep_res["num_rounds"], 0)
             cfg_bad_ws = copy.deepcopy(cfg)
             with self.assertRaises(ValueError):
@@ -2848,6 +2848,232 @@ class AuditFixesRegressionTests(unittest.TestCase):
                     qq.detach(), cands_q, torch.zeros((2,), dtype=torch.int64), torch.zeros((2,), dtype=f32),
                     alpha=0.1, temperature=1e-50,
                 )
+
+    # ------------------------------------------------------------------
+    # 20. Adversarial audit fixes: GRP __main__, IQL warmup/prefill &
+    #     sync rollback & stateful plugin, BC completeness/in-memory/spool
+    #     isolation, FP16 reward_weights safety, Ryuuiisou perm, manifest
+    # ------------------------------------------------------------------
+    def test_20_adversarial_audit_fixes(self):
+        from kanachan.nn.structured_dual_decoder import _decoder_weight_signature
+        from kanachan.structured_v2 import permute_structured_batch
+        from kanachan.training.bc.trajectory_v2 import (
+            InMemoryRoundBCDataSource,
+            build_round_trajectories_from_raw,
+        )
+        from kanachan.training.core.dataset_fingerprint import (
+            resolve_dataset_source_with_manifest,
+        )
+        from tools.repair_rl_ordering import process_rl_file
+
+        cpu = torch.device("cpu")
+        f32 = torch.float32
+
+        # 1. python -m kanachan.training.grp actually executes CLI entrypoint
+        grp_help = subprocess.run(
+            [sys.executable, "-B", "-m", "kanachan.training.grp", "--help"],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(grp_help.returncode, 0, grp_help.stderr)
+        self.assertIn("--rank-payoffs", grp_help.stdout)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+
+            # 2. StreamingIQLDataset default warmup == reservoir_size + prefill_full_pass + sync rollback
+            rl_2g = root / "two_games.rl.tsv"
+            rl_2g.write_text(
+                "".join(_make_rl_game_lines(seat=0, uuid="tw-0") + _make_rl_game_lines(seat=1, uuid="tw-1")),
+                encoding="utf-8",
+            )
+            with StreamingIQLDataset(
+                rl_2g, batch_size=2, reservoir_size=16, warmup_transitions=None, max_prefetch=0, prefill_full_pass=True
+            ) as ds_def:
+                self.assertEqual(ds_def.warmup_transitions, 16)
+                b_first = ds_def.next_batch()
+                self.assertIsNotNone(b_first)
+                self.assertTrue(ds_def._eof)
+                self.assertEqual(ds_def.pass_transitions_seen, 6)
+
+            # Sync max_prefetch=0 rollback when _build_tensordict_batch raises
+            with StreamingIQLDataset(
+                rl_2g, batch_size=2, reservoir_size=16, warmup_transitions=2, max_prefetch=0
+            ) as ds_rb:
+                orig_build = ds_rb._build_tensordict_batch
+                ds_rb._build_tensordict_batch = lambda *_a, **_kw: (_ for _ in ()).throw(RuntimeError("boom"))
+                with self.assertRaisesRegex(RuntimeError, "boom"):
+                    ds_rb.next_batch()
+                self.assertEqual(ds_rb.pass_batches_emitted, 0)
+                self.assertEqual(ds_rb._reservoir.length, 0)
+                ds_rb._build_tensordict_batch = orig_build
+                self.assertIsNotNone(ds_rb.next_batch())
+
+            # Stateful reward plugin with state_dict/load_state_dict rolls back identically under prefetch
+            class _StatefulReward:
+                def __init__(self) -> None:
+                    self.calls = 0
+
+                def state_dict(self) -> dict[str, int]:
+                    return {"calls": self.calls}
+
+                def load_state_dict(self, st: dict[str, int]) -> None:
+                    self.calls = int(st["calls"])
+
+                def __call__(self, episode: TensorDict, contiguous: bool) -> None:
+                    self.calls += 1
+                    n = int(episode.size(0))
+                    episode["next", "done"] = episode["next", "end_of_game"].bool().clone()
+                    episode["next", "reward"] = torch.full((n,), float(self.calls), dtype=torch.float32)
+
+            rf1 = _StatefulReward()
+            rf2 = _StatefulReward()
+            with StreamingIQLDataset(
+                rl_2g, batch_size=2, reservoir_size=16, warmup_transitions=2,
+                reward_fn=rf1, max_prefetch=2,
+            ) as ds_s1:
+                _ = ds_s1.next_batch()
+                snap_st = ds_s1.state_dict()
+                rem1 = [ds_s1.next_batch() for _ in range(2)]
+            with StreamingIQLDataset(
+                rl_2g, batch_size=2, reservoir_size=16, warmup_transitions=2,
+                reward_fn=rf2, max_prefetch=2,
+            ) as ds_s2:
+                ds_s2.load_state_dict(snap_st)
+                rem2 = [ds_s2.next_batch() for _ in range(2)]
+            for b1, b2 in zip(rem1, rem2, strict=True):
+                torch.testing.assert_close(b1["next", "reward"], b2["next", "reward"])
+
+            # 3. BC completeness rejects SKIP masquerading as missing dahai AND wrong Ron deal-in source
+            good_bc = _make_bc_tonpuusen_lines("cmp-0")
+            # Replace seat 0 dahai action with SKIP (221) while keeping same progression=(0,)
+            bad_skip_lines = list(good_bc)
+            c0 = bad_skip_lines[0].rstrip("\r\n").split("\t")
+            c0[4] = "221"
+            c0[5] = "0"
+            bad_skip_lines[0] = "\t".join(c0) + "\n"
+            p_skip = root / "bad_skip.bc.tsv"
+            p_skip.write_text("".join(bad_skip_lines), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_bc_rounds(p_skip, allow_incomplete=False)
+
+            bad_ron_lines = list(good_bc)
+            c1 = bad_ron_lines[1].rstrip("\r\n").split("\t")
+            c1[4] = "543"  # wrong source (shimocha instead of kamicha=545)
+            c1[5] = "0"
+            bad_ron_lines[1] = "\t".join(c1) + "\n"
+            p_ron = root / "bad_ron.bc.tsv"
+            p_ron.write_text("".join(bad_ron_lines), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                parse_bc_rounds(p_ron, allow_incomplete=False)
+
+            # 4. build_round_trajectories_from_raw rejects mixed observer seats & sets uuid/observer_seat
+            closed = {1: 1, 2: 1, 3: 1, 11: 1, 12: 1, 13: 1, 21: 1, 22: 1, 23: 1, 31: 3, 32: 1}
+            sp_mix = torch.tensor(
+                [_make_sparse(seat=k % 2, left=48 - k, doras=(1,), closed37=closed, zimo=32) for k in range(2)],
+                dtype=torch.int32,
+            )
+            nu_mix = torch.tensor([[0, 0, 25000, 25000, 25000, 25000]] * 2, dtype=torch.int32)
+            pr_mix = torch.tensor([_pad_prog([_dahai(1, 35)]), _pad_prog([_dahai(1, 35), _dahai(2, 35)])], dtype=torch.int32)
+            ca_mix = torch.tensor([_pad_cands([4, 44, 84, 130])] * 2, dtype=torch.int32)
+            act_mix = torch.tensor([0, 1], dtype=torch.long)
+            with self.assertRaises(ValueError):
+                build_round_trajectories_from_raw(sp_mix, nu_mix, pr_mix, ca_mix, act_mix, ["g0", "g0"])
+
+            # 5. parse_bc_rounds returns InMemoryRoundBCDataSource with reward_weights & content hash enforcement
+            ok_bc_p = root / "ok_mem.bc.tsv"
+            ok_bc_p.write_text("".join(good_bc), encoding="utf-8")
+            custom_rds = parse_bc_rounds(ok_bc_p, reward_weights=(2.0, 0.5, -0.5, -2.0))
+            self.assertIsInstance(custom_rds, InMemoryRoundBCDataSource)
+            default_m = TrajectoryBCModel(
+                preset="v2_tiny", dimension=64, num_heads=4, dim_feedforward=128,
+                n_d1_layers=1, n_d2_layers=1, device=cpu, dtype=f32,
+            )
+            default_opt = torch.optim.AdamW(adamw_parameter_groups(default_m, 0.01), lr=1e-3)
+            with self.assertRaises(ValueError):
+                train_trajectory_bc_steps(default_m, custom_rds, default_opt, batch_size=2, max_steps=1, device=cpu)
+            # Even stripping to a bare Python list must still be caught via global_feats[44:48]!
+            with self.assertRaises(ValueError):
+                train_trajectory_bc_steps(default_m, list(custom_rds), default_opt, batch_size=2, max_steps=1, device=cpu)
+
+            # 6. Versioned BC spool cache dirs isolate concurrent/distinct datasets sharing cache root
+            bc_a = root / "a.bc.tsv"
+            bc_b = root / "b.bc.tsv"
+            bc_a.write_text("".join(_make_bc_tonpuusen_lines("va-0")), encoding="utf-8")
+            bc_b.write_text("".join(_make_bc_tonpuusen_lines("vb-0")), encoding="utf-8")
+            shared_root = root / "shared_cache_root"
+            with (
+                SpoolingRoundBCDataSource(bc_a, cache_dir=shared_root, num_hash_buckets=2) as sa,
+                SpoolingRoundBCDataSource(bc_b, cache_dir=shared_root, num_hash_buckets=2) as sb,
+            ):
+                self.assertNotEqual(sa.cache_dir, sb.cache_dir)
+                self.assertEqual(sa.cache_dir.parent, shared_root)
+                self.assertEqual(sb.cache_dir.parent, shared_root)
+
+            # 7. FP16 global_proj safe with large reward_weights & weight generation invalidates KVCache sig
+            m_fp16 = StructuredDualDecoder(
+                preset="v2_tiny", dimension=64, num_heads=4, dim_feedforward=128,
+                n_d1_layers=1, n_d2_layers=1, reward_weights=(100000.0, 0.0, 0.0, -100000.0),
+                device=cpu, dtype=f32,
+            )
+            sig_before = _decoder_weight_signature(m_fp16.decoder1, m_fp16.decoder1.rope_base)
+            m_fp16.bump_weight_generation()
+            sig_after = _decoder_weight_signature(m_fp16.decoder1, m_fp16.decoder1.rope_base)
+            self.assertNotEqual(sig_before, sig_after)
+
+            # 8. Unconditional left_tiles check across growing progression in repair_rl_ordering
+            sp_l50 = _make_sparse(seat=0, chang=0, ju=0, left=50, doras=(1,), closed37=closed, zimo=32, tonpuusen=True, pad=False)
+            sp_l55 = _make_sparse(seat=0, chang=0, ju=0, left=55, doras=(1,), closed37=closed, zimo=32, tonpuusen=True, pad=False)
+            nu_s = "0,0,25000,25000,25000,25000"
+            res_eog = "0,0,0,0,0,0,25000,25000,25000,25000,25000,25000,25000,25000"
+            bad_lt = root / "bad_lt.rl.tsv"
+            bad_lt.write_text(
+                "\t".join([
+                    "g-lt", ",".join(map(str, sp_l50)), nu_s, "0", "4,44,84,130", "0",
+                    ",".join(map(str, sp_l55)), nu_s, "0,5", "4,44,84,130",
+                ]) + "\n"
+                + "\t".join([
+                    "g-lt", ",".join(map(str, sp_l55)), nu_s, "0,5", "4,44,84,130", "0",
+                    "5", res_eog,
+                ]) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                process_rl_file(bad_lt, output_path=None)
+
+            # 9. Manifest Windows relative subpath + hyphenated split + manifest-less split mismatch
+            ds_win_dir = root / "win_ds"
+            (ds_win_dir / "shards").mkdir(parents=True)
+            win_f = ds_win_dir / "shards" / "train-0001.bc.tsv"
+            win_f.write_text("".join(good_bc), encoding="utf-8")
+            (ds_win_dir / "dataset.json").write_text(
+                json.dumps({"files": {"train": {"bc": {"path": "shards\\train-0001.bc.tsv"}}}}),
+                encoding="utf-8",
+            )
+            resolved_w, _ = resolve_dataset_source_with_manifest(ds_win_dir, kind="bc", split="train")
+            self.assertEqual(resolved_w, [win_f])
+
+            val_only_dir = root / "val_only_ds"
+            val_only_dir.mkdir()
+            (val_only_dir / "validation-0001.bc.tsv").write_text("".join(good_bc), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                resolve_dataset_source_with_manifest(val_only_dir, kind="bc", split="train")
+
+            # 10. Ryuuiisou winning hand preserves souzu under permute_structured_batch
+            tf_ryuu = torch.zeros((1, 34, 70), dtype=f32)
+            # 234s (tiles 19,20,21), 6s (23), 8s (25), hatsu (32)
+            for b_idx in (19, 20, 21, 23, 25, 32):
+                tf_ryuu[0, b_idx, 0] = 1.0
+            cids_ryuu = torch.full((1, 32), PAD_ACTION_ID, dtype=torch.int32)
+            cids_ryuu[0, 0] = 219  # Tsumo
+            perm_out = permute_structured_batch(
+                {"v2_tile_feats": tf_ryuu, "v2_cand_ids": cids_ryuu}, perm_idx=3
+            )
+            # Souzu tiles 19,20,21,23,25 must remain in souzu (not moved to man/pin!)
+            for b_idx in (19, 20, 21, 23, 25, 32):
+                self.assertEqual(float(perm_out["v2_tile_feats"][0, b_idx, 0].item()), 1.0)
 
 
 def _run_ddp_worker(mode: str, rank: int, world_size: int, out_dir: Path) -> int:

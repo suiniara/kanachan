@@ -161,7 +161,8 @@ def _compute_rope_tables(
 
 
 def _decoder_weight_signature(module: nn.Module, rope_base: float) -> tuple[Any, ...]:
-    """Build a lightweight version + pointer + strided-content digest for KV cache invalidation."""
+    """Build a lightweight version + generation + pointer + strided-content digest for KV cache invalidation."""
+    gen = int(getattr(module, "_weight_generation", 0))
     tensors: list[Tensor] = []
     meta: list[tuple[int, int]] = []
     for p in module.parameters():
@@ -173,7 +174,7 @@ def _decoder_weight_signature(module: nn.Module, rope_base: float) -> tuple[Any,
         ver = -1 if torch.is_inference(b) else int(b._version)
         meta.append((b.data_ptr(), ver))
     if not tensors:
-        return (float(rope_base), (), ())
+        return (gen, float(rope_base), (), ())
     by_dev: dict[torch.device, list[Tensor]] = {}
     for t in tensors:
         flat = t.reshape(-1)
@@ -196,7 +197,7 @@ def _decoder_weight_signature(module: nn.Module, rope_base: float) -> tuple[Any,
             ]
         )
         stats.extend(vec.cpu().tolist())
-    return (float(rope_base), tuple(meta), tuple(stats))
+    return (gen, float(rope_base), tuple(meta), tuple(stats))
 
 
 def _init_linear(linear: nn.Linear, std: float = 0.02) -> None:
@@ -807,6 +808,15 @@ class TrajectoryCausalDecoder(nn.Module):
         )
         return torch.cat([cache.last_hidden.unsqueeze(1), seats], dim=1)
 
+    def bump_weight_generation(self) -> int:
+        self._weight_generation = int(getattr(self, "_weight_generation", 0)) + 1
+        return self._weight_generation
+
+    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False):
+        res = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        self.bump_weight_generation()
+        return res
+
 
 class ModeRoutedCandDyn(nn.Module):
     """DDP-safe branchless 7-mode router for cand_dyn [B, K, 8] -> [B, K, 64] (§3.3.1)."""
@@ -1064,7 +1074,16 @@ class DecisionStitchDecoder(nn.Module):
         wt_dtype = self.global_proj.weight.dtype
 
         e_d1 = d1_mem.to(wt_dtype) + self.d1_slot_emb(self.d1_slot_range) + self.token_type_emb.weight[0]
-        e_global = (self.global_proj(global_feats.to(wt_dtype)) + self.token_type_emb.weight[1]).unsqueeze(1)
+        if wt_dtype == torch.float16:
+            # Compute global projection in FP32 so large finite reward_weights never overflow FP16 input cast.
+            g_proj = F.linear(
+                global_feats.float(),
+                self.global_proj.weight.float(),
+                self.global_proj.bias.float() if self.global_proj.bias is not None else None,
+            ).to(wt_dtype)
+        else:
+            g_proj = self.global_proj(global_feats.to(wt_dtype))
+        e_global = (g_proj + self.token_type_emb.weight[1]).unsqueeze(1)
         e_player = self.player_proj(player_feats.to(wt_dtype)) + self.seat_rel_emb(self.seat_rel_range) + self.token_type_emb.weight[2]
         e_tile = (
             self.tile_proj(tile_feats.to(wt_dtype))
@@ -1438,6 +1457,14 @@ class StructuredDualDecoder(nn.Module):
         raise TypeError(
             f"StructuredDualDecoder expected 4, 9, or 13 tensor arguments, got {len(args)}."
         )
+
+    def bump_weight_generation(self) -> int:
+        return self.decoder1.bump_weight_generation()
+
+    def load_state_dict(self, state_dict: Mapping[str, Any], strict: bool = True, assign: bool = False):
+        res = super().load_state_dict(state_dict, strict=strict, assign=assign)
+        self.decoder1.bump_weight_generation()
+        return res
 
 
 @torch.no_grad()

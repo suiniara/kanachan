@@ -304,13 +304,27 @@ def build_shard(job, settings):
             if kind == "rl" and seen != set(accepted):
                 raise RuntimeError("RL conversion lost complete games.")
         # BC consumes independent decisions, so mix rows within each shard.
-        # RL and EOR were already converted from complete, ordered games.
         with bc.open(encoding="utf-8") as reader:
             shuffled = list(reader)
         random.Random(fingerprint).shuffle(shuffled)
         with bc.open("w", encoding="utf-8", newline="\n") as writer:
             writer.writelines(shuffled)
         del shuffled
+        # Shuffle RL at complete-game granularity (preserving each observer's ordered
+        # trajectory and contiguous per-game grouping) to avoid chronological prefix drift.
+        rl_file = work / "rl.tsv"
+        with rl_file.open(encoding="utf-8") as reader:
+            rl_games = [
+                list(group)
+                for _, group in groupby(
+                    reader, key=lambda line: line.split("\t", 1)[0]
+                )
+            ]
+        random.Random(f"{fingerprint}:rl").shuffle(rl_games)
+        with rl_file.open("w", encoding="utf-8", newline="\n") as writer:
+            for game_lines in rl_games:
+                writer.writelines(game_lines)
+        del rl_games
         for kind in KINDS:
             destination = work / f"{kind}.tsv.gz"
             compress(work / f"{kind}.tsv", destination)

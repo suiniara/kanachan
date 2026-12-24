@@ -1094,6 +1094,25 @@ def train_joint_iql_batches(
     rank = dist.get_rank() if is_dist else 0
     world_size = dist.get_world_size() if is_dist else 1
 
+    if is_dist and world_size > 1:
+        local_identity = {
+            "recipe": recipe,
+            "source_data_sha256": stream_src_sha,
+            "preprocess_recipe_sha256": stream_prep_sha,
+            "data_sha256": stream_data_sha,
+            "grp_sha256": getattr(stream_grp, "grp_sha256", None) if stream_grp is not None else None,
+            "ruleset_sha256": getattr(stream_grp, "ruleset_sha256", None) if stream_grp is not None else None,
+            "reward_weights": list(raw.backbone.reward_weights),
+        }
+        gathered_identities: list[Any] = [None] * world_size
+        dist.all_gather_object(gathered_identities, local_identity)
+        ref_id = gathered_identities[0]
+        for peer_r in range(1, world_size):
+            if gathered_identities[peer_r] != ref_id:
+                raise ValueError(
+                    f"DDP Joint IQL identity/recipe mismatch between rank 0 and rank {peer_r} (Fail-Closed)."
+                )
+
     is_amp = amp_dtype is not None and device.type == "cuda" and amp_dtype != torch.float32
     scaler = grad_scaler or GradScaler("cuda", enabled=(is_amp and amp_dtype == torch.float16))
 
@@ -1340,7 +1359,7 @@ def train_joint_iql_batches(
             b: TensorDict | None = None
             try:
                 b = batches.next_batch()
-                if b is None and max_steps is not None:
+                if b is None and max_steps is not None and not (is_dist and world_size > 1):
                     batches.reset_pass()
                     b = batches.next_batch()
             except BaseException as exc:  # noqa: BLE001
@@ -1361,8 +1380,33 @@ def train_joint_iql_batches(
                 if int(flags_t[2].item()) > 0:
                     return None, True, False, local_pull_exc, True
                 if int(flags_t[0].item()) == 0:
-                    return None, True, False, None, False
-                any_ghost_mb = int(flags_t[1].item()) > 0
+                    # All ranks reached EOF for this pass.
+                    if max_steps is None:
+                        return None, True, False, None, False
+                    # Synchronize pass reset across all ranks together so short shards never oversample.
+                    try:
+                        batches.reset_pass()
+                        b = batches.next_batch()
+                    except BaseException as exc:  # noqa: BLE001
+                        local_pull_exc = exc
+                        b = None
+                    flags2_t = torch.tensor(
+                        [
+                            1 if b is not None else 0,
+                            1 if (b is None and local_pull_exc is None) else 0,
+                            1 if local_pull_exc is not None else 0,
+                        ],
+                        device=sync_dev,
+                        dtype=torch.int32,
+                    )
+                    dist.all_reduce(flags2_t, op=dist.ReduceOp.MAX)
+                    if int(flags2_t[2].item()) > 0:
+                        return None, True, False, local_pull_exc, True
+                    if int(flags2_t[0].item()) == 0:
+                        return None, True, False, None, False
+                    any_ghost_mb = int(flags2_t[1].item()) > 0
+                else:
+                    any_ghost_mb = int(flags_t[1].item()) > 0
                 if b is None:
                     try:
                         b = batches.ghost_batch()

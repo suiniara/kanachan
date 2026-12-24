@@ -31,6 +31,16 @@ namespace{
 using std::placeholders::_1;
 namespace python = boost::python;
 
+constexpr std::uint_fast8_t tile37To34_(std::uint_fast8_t const t37) noexcept
+{
+  if (t37 == 0u) return 4u;
+  if (t37 <= 9u) return t37 - 1u;
+  if (t37 == 10u) return 13u;
+  if (t37 <= 19u) return t37 - 2u;
+  if (t37 == 20u) return 22u;
+  return t37 - 3u;
+}
+
 constexpr std::array<std::uint_fast8_t, 37u> offsets_to_136_{
     0u,   1u,   5u,   9u,  13u,  17u,  20u,  24u,  28u,  32u,
    36u,  37u,  41u,  45u,  49u,  53u,  56u,  60u,  64u,  68u,
@@ -311,9 +321,70 @@ bool Shoupai::isTingpai() const
 
   std::vector<std::uint_fast8_t> shoupai34 = getShoupai34_();
   std::uint_fast8_t const replacement_number = Nyanten::calculateReplacementNumber(shoupai34);
-  tingpai_cache_ = (replacement_number == 1u);
   replacement_number_lower_bound_ = replacement_number;
+  if (replacement_number != 1u) {
+    tingpai_cache_ = false;
+    return false;
+  }
+  tingpai_cache_ = hasPhysicalTenpai_(std::move(shoupai34));
   return tingpai_cache_;
+}
+
+std::array<std::uint_fast8_t, 34u> Shoupai::getOwnFulu34_() const
+{
+  std::array<std::uint_fast8_t, 34u> fulu34{};
+  for (std::uint_fast16_t const fulu : fulu_list_) {
+    if (fulu == std::numeric_limits<std::uint_fast16_t>::max()) {
+      break;
+    }
+    if (fulu < 90u) {
+      auto const &chi = chi_encode_[fulu];
+      ++fulu34[tile37To34_(chi[0u])];
+      ++fulu34[tile37To34_(chi[1u])];
+      ++fulu34[tile37To34_(chi[2u])];
+    }
+    else if (fulu < 210u) {
+      std::uint_fast8_t const peng_idx = static_cast<std::uint_fast8_t>((fulu - 90u) % 40u);
+      auto const &peng = peng_encode_[peng_idx];
+      ++fulu34[tile37To34_(peng[0u])];
+      ++fulu34[tile37To34_(peng[1u])];
+      ++fulu34[tile37To34_(peng[2u])];
+    }
+    else if (fulu < 321u) {
+      std::uint_fast8_t const enc = static_cast<std::uint_fast8_t>((fulu - 210u) % 37u);
+      fulu34[tile37To34_(enc)] += 4u;
+    }
+    else if (fulu < 355u) {
+      std::uint_fast8_t const enc = static_cast<std::uint_fast8_t>(fulu - 321u);
+      fulu34[enc] += 4u;
+    }
+    else {
+      KANACHAN_ASSERT((fulu < 392u));
+      std::uint_fast8_t const enc = static_cast<std::uint_fast8_t>(fulu - 355u);
+      fulu34[tile37To34_(enc)] += 4u;
+    }
+  }
+  return fulu34;
+}
+
+bool Shoupai::hasPhysicalTenpai_(std::vector<std::uint_fast8_t> shoupai34) const
+{
+  if (Nyanten::calculateReplacementNumber(shoupai34) != 1u) {
+    return false;
+  }
+  auto const fulu34 = getOwnFulu34_();
+  for (std::uint_fast8_t t = 0u; t < 34u; ++t) {
+    if (shoupai34[t] + fulu34[t] >= 4u) {
+      continue;
+    }
+    ++shoupai34[t];
+    std::uint_fast8_t const rep = Nyanten::calculateReplacementNumber(shoupai34);
+    --shoupai34[t];
+    if (rep == 0u) {
+      return true;
+    }
+  }
+  return false;
 }
 
 std::uint_fast8_t Shoupai::getNumGangzi() const
@@ -735,45 +806,19 @@ void Shoupai::updateHupaiList_()
   hupai_list_.clear();
 
   std::vector<std::uint_fast8_t> shoupai34 = getShoupai34_();
+  auto const fulu34 = getOwnFulu34_();
   std::uint_fast8_t const num_fulu = getNumFulu_();
   for (std::uint_fast8_t i = 0u; i < 37u; ++i) {
-    std::uint_fast8_t const hupai34 = [i]() -> std::uint_fast8_t {
-      if (i == 0u) {
-        return 4u;
-      }
-      if (/*1u <= i && */i <= 9u) {
-        return i - 1u;
-      }
-      if (i == 10u) {
-        return 13u;
-      }
-      if (/*11u <= i && */i <= 19u) {
-        return i - 2u;
-      }
-      if (i == 20u) {
-        return 22u;
-      }
-      if (/*21u <= i && */i < 37u) {
-        return i - 3u;
-      }
-      KANACHAN_THROW<std::logic_error>("A logic error.");
-    }();
-    if (shoupai34[hupai34] == 4u) {
-      shoupai34[hupai34] -= 2u;
-      std::uint_fast8_t const replacement_number = Nyanten::calculateReplacementNumber(shoupai34);
-      if (replacement_number == 0u) {
-        hupai_list_.push_back(i);
-      }
-      shoupai34[hupai34] += 2u;
+    std::uint_fast8_t const hupai34 = tile37To34_(i);
+    if (shoupai34[hupai34] + fulu34[hupai34] >= 4u) {
+      continue;
     }
-    else {
-      ++shoupai34[hupai34];
-      std::uint_fast8_t const replacement_number = Nyanten::calculateReplacementNumber(shoupai34);
-      if (replacement_number == 0u) {
-        hupai_list_.push_back(i);
-      }
-      --shoupai34[hupai34];
+    ++shoupai34[hupai34];
+    std::uint_fast8_t const replacement_number = Nyanten::calculateReplacementNumber(shoupai34);
+    if (replacement_number == 0u) {
+      hupai_list_.push_back(i);
     }
+    --shoupai34[hupai34];
   }
 
   KANACHAN_ASSERT((hupai_list_.size() >= 1u));
@@ -843,9 +888,8 @@ std::vector<std::uint_fast16_t> Shoupai::getCandidatesOnZimo(
         continue;
       }
       --shoupai34[i];
-      std::uint_fast8_t const replacement_number = Nyanten::calculateReplacementNumber(shoupai34);
+      bool const lizhi = menqian && !lizhi_prohibited && hasPhysicalTenpai_(shoupai34);
       ++shoupai34[i];
-      bool const lizhi = menqian && (replacement_number == 1u) && !lizhi_prohibited;
 
       auto append = [&](std::uint_fast8_t const tile, bool const moqi) mutable -> void
       {
@@ -1506,7 +1550,7 @@ std::vector<std::uint_fast16_t> Shoupai::getCandidatesOnAngang(
   if (n < 13u || !head) {
     return std::vector<std::uint_fast16_t>();
   }
-  KANACHAN_ASSERT((n == 14u && head));
+  KANACHAN_ASSERT((n == 13u && head));
 
   std::vector<std::uint_fast16_t> candidate;
   candidate.push_back(221u);

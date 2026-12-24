@@ -140,14 +140,18 @@ def _parse_step(cols: list[str], *, orig_index: int, loc: str) -> _DecisionStep:
         raise ValueError(
             f"Invalid progression length {len(pr)} (expected 1..{MAX_LENGTH_OF_PROGRESSION_FEATURES}) at {loc}."
         )
+    if pr[0] != 0:
+        raise ValueError(f"Progression missing BOS=0 at {loc}.")
     if any(not 0 <= x < NUM_TYPES_OF_PROGRESSION_FEATURES for x in pr):
         raise ValueError(f"Progression token out of range at {loc}.")
-    if not (1 <= len(ca) <= MAX_NUM_ACTION_CANDIDATES):
+    if not (1 <= len(ca) <= 30):
         raise ValueError(
-            f"Invalid candidate count {len(ca)} (expected 1..{MAX_NUM_ACTION_CANDIDATES}) at {loc}."
+            f"Invalid candidate count {len(ca)} (expected 1..30) at {loc}."
         )
     if any(not 0 <= x < NUM_TYPES_OF_ACTIONS for x in ca):
         raise ValueError(f"Action candidate out of range at {loc}.")
+    if any(ca[i] >= ca[i + 1] for i in range(len(ca) - 1)):
+        raise ValueError(f"Action candidates must be strictly ascending and unique at {loc}.")
 
     seat = sp[6] - 71
     chang = sp[7] - 75
@@ -210,11 +214,11 @@ def _validate_sorted_steps(steps: list[_DecisionStep], *, ctx: str) -> None:
         if cur.round_key == prev.round_key:
             if len(cur.prog_tokens) < len(prev.prog_tokens) or cur.prog_tokens[: len(prev.prog_tokens)] != prev.prog_tokens:
                 raise ValueError(f"{ctx}: Non-prefix progression within round {cur.round_key}.")
+            if cur.left_tiles > prev.left_tiles:
+                raise ValueError(
+                    f"{ctx}: Remaining wall tiles increased ({prev.left_tiles} -> {cur.left_tiles})."
+                )
             if len(cur.prog_tokens) == len(prev.prog_tokens):
-                if cur.left_tiles > prev.left_tiles:
-                    raise ValueError(
-                        f"{ctx}: Remaining wall tiles increased ({prev.left_tiles} -> {cur.left_tiles})."
-                    )
                 if cur.left_tiles == prev.left_tiles and cur.is_own_turn <= prev.is_own_turn:
                     raise ValueError(
                         f"{ctx}: Duplicate/ambiguous decision at identical progression and left_tiles."

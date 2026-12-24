@@ -1151,3 +1151,7 @@ __all__ = [
     "shape_hanchan_pbrs_rewards",
     "train_pure_state_grp",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

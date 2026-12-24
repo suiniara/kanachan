@@ -139,6 +139,8 @@ def _main():
             config.dtype = "float16"
     if config.dtype in ("half", "float16"):
         dtype = torch.half
+    elif config.dtype in ("bfloat16", "bf16"):
+        dtype = torch.bfloat16
     elif config.dtype in ("float", "float32"):
         dtype = torch.float
     elif config.dtype in ("double", "float64"):
@@ -146,6 +148,17 @@ def _main():
     else:
         msg = f"{config.dtype}: An invalid data type."
         raise ValueError(msg)
+
+    def _validate_model_dtype_compatibility(model: torch.nn.Module, label: str) -> None:
+        for mod in model.modules():
+            rw = getattr(mod, "reward_weights", None)
+            if rw is not None:
+                rw_t = torch.tensor(list(rw), dtype=dtype)
+                if not bool(torch.isfinite(rw_t).all().item()):
+                    raise ValueError(
+                        f"{label} reward_weights={rw} overflows simulation dtype={dtype}; "
+                        "use --dtype bfloat16 or --dtype float32."
+                    )
 
     if not config.baseline_model.exists():
         msg = f"{config.baseline_model}: Does not exist."
@@ -156,6 +169,7 @@ def _main():
     baseline_model = load_model(
         config.baseline_model, map_location=torch.device("cpu")
     )
+    _validate_model_dtype_compatibility(baseline_model, "baseline_model")
     baseline_model.to(device=device, dtype=dtype)
     baseline_model.requires_grad_(False)
     baseline_model.eval()
@@ -176,6 +190,7 @@ def _main():
     proposed_model = load_model(
         config.proposed_model, map_location=torch.device("cpu")
     )
+    _validate_model_dtype_compatibility(proposed_model, "proposed_model")
     proposed_model.to(device=device, dtype=dtype)
     proposed_model.requires_grad_(False)
     proposed_model.eval()

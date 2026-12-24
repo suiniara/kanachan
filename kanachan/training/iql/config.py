@@ -109,6 +109,7 @@ class JointV2Config(Config):
     reward_plugin: Path | None = None
     batch_size: int = 32
     require_nonempty_uuid: bool = True
+    prefill_full_pass: bool = False
     defaults: list[Any] = field(default_factory=lambda: [
         {"device": "cuda"},
         {"encoder": "v2_base"},

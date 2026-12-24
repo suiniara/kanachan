@@ -175,7 +175,7 @@ def _make_complete_tonpuusen_bc_lines(
                     ",".join(map(str, sp_win)),
                     ",".join(map(str, nu)),
                     f"0,{disc_tok}",
-                    "221,543",
+                    "221,545",
                     "1",
                     str(rs_code),
                     ",".join(map(str, res_common)),

@@ -416,7 +416,11 @@ def _file_dataset_kind(path: Path) -> str | None:
 def _file_dataset_split(path: Path) -> str | None:
     name = path.name.lower()
     for split in ("train", "validation", "val", "test"):
-        if name.startswith(f"{split}.") or name.startswith(f"{split}_"):
+        if (
+            name.startswith(f"{split}.")
+            or name.startswith(f"{split}_")
+            or name.startswith(f"{split}-")
+        ):
             return "validation" if split == "val" else split
     return None
 
@@ -498,15 +502,20 @@ def resolve_dataset_source_with_manifest(
                     )
                 raw_str = str(entry["path"])
                 is_win_path = "\\" in raw_str or (len(raw_str) >= 2 and raw_str[1] == ":")
-                raw_name = PureWindowsPath(raw_str).name if is_win_path else Path(raw_str).name
+                win_p = PureWindowsPath(raw_str) if is_win_path else None
+                raw_name = win_p.name if win_p is not None else Path(raw_str).name
                 raw_path = Path(raw_str)
                 cand: Path | None = None
                 # Always prefer files inside the target dataset directory before falling back to stored absolute path.
                 local_by_name = p / raw_name
-                if is_win_path:
-                    if local_by_name.is_file():
+                if win_p is not None:
+                    if not win_p.is_absolute():
+                        rel_win_in_dir = p.joinpath(*win_p.parts)
+                        if rel_win_in_dir.is_file():
+                            cand = rel_win_in_dir
+                    if cand is None and local_by_name.is_file():
                         cand = local_by_name
-                    elif raw_path.is_file():
+                    elif cand is None and raw_path.is_file():
                         cand = raw_path
                 elif not raw_path.is_absolute():
                     rel_in_dir = p / raw_path
@@ -550,6 +559,12 @@ def resolve_dataset_source_with_manifest(
                     f"{label} source directory {p} mixes multiple dataset splits "
                     f"({sorted(splits)}). Pass an explicit split file or a directory "
                     f"containing dataset.json."
+                )
+            req_split = "validation" if str(split).lower() == "val" else str(split).lower()
+            if len(splits) == 1 and next(iter(splits)) != req_split:
+                raise ValueError(
+                    f"{label} source directory {p} contains split {next(iter(splits))!r}, "
+                    f"which does not match requested split {req_split!r}."
                 )
             return files, None
         raise FileNotFoundError(f"{label} source path does not exist: {p}")
@@ -772,6 +787,7 @@ def compute_iql_preprocess_fingerprint(
     aug_seed: int,
     schema_version: str | None = None,
     reward_weights: tuple[float, float, float, float] | None = None,
+    prefill_full_pass: bool = False,
 ) -> str:
     """Hash full IQL preprocessing, reward/GRP identity, reservoir & replay configuration."""
     grp_meta = None
@@ -805,6 +821,7 @@ def compute_iql_preprocess_fingerprint(
         "grp": grp_meta,
         "reservoir_size": int(reservoir_size),
         "reservoir_sampler_version": 2,
+        "prefill_full_pass": bool(prefill_full_pass),
         "warmup_transitions": int(warmup_transitions),
         "batch_size": int(batch_size),
         "drop_last": bool(drop_last),

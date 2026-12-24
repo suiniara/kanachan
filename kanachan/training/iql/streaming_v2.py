@@ -115,6 +115,16 @@ def _extract_raw_temporal_meta(
         )
     if not prog_tokens or not cand_tokens:
         raise RuntimeError(f"Empty progression or candidates at {loc}.")
+    if prog_tokens[0] != 0:
+        raise RuntimeError(f"Progression missing BOS=0 at {loc}.")
+    if len(cand_tokens) > 30:
+        raise RuntimeError(
+            f"Candidate count {len(cand_tokens)} exceeds V2 upper bound 30 at {loc}."
+        )
+    if any(cand_tokens[i] >= cand_tokens[i + 1] for i in range(len(cand_tokens) - 1)):
+        raise RuntimeError(
+            f"Action candidates must be strictly ascending and unique at {loc}."
+        )
     is_own_turn = 1 if any(0 <= c < 221 for c in cand_tokens) else 0
     return seat_val, (chang, ju, ben), prog_tokens, left_tiles, is_own_turn
 
@@ -289,7 +299,13 @@ def _apply_suit_perm_transition(
 
 
 class _CompactTransitionReservoir:
-    """Fixed-capacity raw transition store using Vitter Algorithm R with LIFO rollback support."""
+    """Fixed-capacity raw transition store using Vitter Algorithm R with LIFO rollback support.
+
+    Algorithm R maintains uniform expected slot inclusion per ingested transition *appearance*
+    over the ingested prefix (``M / total_seen``). Across multiple passes, the same logical
+    transition may appear in multiple ingested occurrences (so unique-item coverage can be
+    < 1 even when ``M == N_unique`` while expected slot multiplicity remains uniform).
+    """
 
     def __init__(self, max_size: int) -> None:
         if max_size < 1:
@@ -473,6 +489,7 @@ class StreamingIQLDataset:
         allow_all_terminal_stream: bool = False,
         require_nonempty_uuid: bool = False,
         verify_source_per_rank: bool = False,
+        prefill_full_pass: bool = False,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1.")
@@ -491,10 +508,11 @@ class StreamingIQLDataset:
         )
         self.batch_size = int(batch_size)
         self.reservoir_size = int(reservoir_size)
+        self.prefill_full_pass = bool(prefill_full_pass)
         self.warmup_transitions = (
             min(self.reservoir_size, max(0, int(warmup_transitions)))
             if warmup_transitions is not None
-            else min(self.reservoir_size, max(self.batch_size, 256))
+            else self.reservoir_size
         )
         self.reward_scheme = str(reward_scheme)
         self.score_unit = float(score_unit)
@@ -607,6 +625,7 @@ class StreamingIQLDataset:
             aug_seed=self.aug_seed,
             schema_version=self.schema_version,
             reward_weights=self.reward_weights,
+            prefill_full_pass=self.prefill_full_pass,
         )
         self.data_sha256 = combine_dataset_identity(
             self.source_data_sha256, self.preprocess_recipe_sha256
@@ -761,13 +780,13 @@ class StreamingIQLDataset:
                         raise RuntimeError(
                             f"RL intra-round progression is not a valid monotonic prefix at {loc}."
                         )
+                    if left_tiles > prev_left_tiles:
+                        raise RuntimeError(
+                            f"RL intra-round remaining wall tiles increased at {loc} "
+                            f"({prev_left_tiles} -> {left_tiles}); reversed RL dataset ordering detected. "
+                            "Run tools/repair_rl_ordering.py to fix."
+                        )
                     if len(prog_tokens) == len(prev_prog):
-                        if left_tiles > prev_left_tiles:
-                            raise RuntimeError(
-                                f"RL intra-round remaining wall tiles increased at {loc} "
-                                f"({prev_left_tiles} -> {left_tiles}); reversed RL dataset ordering detected. "
-                                "Run tools/repair_rl_ordering.py to fix."
-                            )
                         if left_tiles == prev_left_tiles and is_own <= prev_is_own:
                             raise RuntimeError(
                                 f"RL duplicate or reversed decision at identical progression and left_tiles at {loc}."
@@ -925,11 +944,20 @@ class StreamingIQLDataset:
             "aug_rng": self._aug_rng.get_state().clone(),
             "undos": [],
         }
+        if hasattr(self.reward_fn, "state_dict") and hasattr(self.reward_fn, "load_state_dict"):
+            import copy as _copy
+            snap["reward_fn_state"] = _copy.deepcopy(self.reward_fn.state_dict())
 
         try:
             needed_pass_transitions = (self.pass_batches_emitted + 1) * self.batch_size
+            need_full_prefill = (
+                self.prefill_full_pass
+                and self.pass_index == 0
+                and self.pass_batches_emitted == 0
+            )
             while not self._eof and (
-                self._reservoir.length < self.warmup_transitions
+                need_full_prefill
+                or self._reservoir.length < self.warmup_transitions
                 or self.pass_transitions_seen < needed_pass_transitions
             ):
                 game = self._read_next_owned_game()
@@ -1024,6 +1052,8 @@ class StreamingIQLDataset:
         self._ingest_rng.set_state(snap["ingest_rng"])
         self._sample_rng.set_state(snap["sample_rng"])
         self._aug_rng.set_state(snap["aug_rng"])
+        if "reward_fn_state" in snap and hasattr(self.reward_fn, "load_state_dict"):
+            self.reward_fn.load_state_dict(snap["reward_fn_state"])
 
     def _stop_prefetcher(
         self,
@@ -1162,10 +1192,16 @@ class StreamingIQLDataset:
                 return td
         else:
             with self._lock:
-                raw, _ = self._produce_next_raw_with_rollback()
+                raw, cur_snap = self._produce_next_raw_with_rollback()
             if raw is None:
                 return None
-            td = self._build_tensordict_batch(raw, batch_weight=1.0)
+            try:
+                td = self._build_tensordict_batch(raw, batch_weight=1.0)
+            except BaseException:
+                if cur_snap is not None:
+                    with self._lock:
+                        self._rollback_snapshot(cur_snap)
+                raise
             self._last_batch = td
             return td
 
@@ -1256,6 +1292,11 @@ class StreamingIQLDataset:
                 "sample_rng": self._sample_rng.get_state().clone(),
                 "aug_rng": self._aug_rng.get_state().clone(),
                 "reservoir": self._reservoir.state_dict(),
+                "reward_fn_state": (
+                    self.reward_fn.state_dict()
+                    if hasattr(self.reward_fn, "state_dict") and hasattr(self.reward_fn, "load_state_dict")
+                    else None
+                ),
             }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
@@ -1297,6 +1338,8 @@ class StreamingIQLDataset:
             self._sample_rng.set_state(state["sample_rng"].cpu())
             self._aug_rng.set_state(state["aug_rng"].cpu())
             self._reservoir.load_state_dict(state["reservoir"])
+            if state.get("reward_fn_state") is not None and hasattr(self.reward_fn, "load_state_dict"):
+                self.reward_fn.load_state_dict(state["reward_fn_state"])
 
     def reset_pass(self) -> None:
         """Reset current-pass cursor/counters for another epoch while keeping cumulative reservoir & RNGs."""

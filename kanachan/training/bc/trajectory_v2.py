@@ -57,7 +57,12 @@ from kanachan.structured_v2 import (
     permute_structured_batch,
     validate_reward_weights,
 )
-from kanachan.training.core.dataset_fingerprint import bc_aug_seed_for_cursor
+from kanachan.training.core.dataset_fingerprint import (
+    SOURCE_V3_BC_FORMAT_VERSION,
+    bc_aug_seed_for_cursor,
+    compute_source_data_fingerprint,
+    ddp_sync_local_call,
+)
 from kanachan.training.core.features import validate_sparse_prefix
 from kanachan.training.core.optimizers import (
     OptimizerCoverageError,
@@ -404,6 +409,8 @@ def _validate_games_completeness(
             raise ValueError(f"{r_ctx}: Missing initial round state at dealer opening progression=(0,).")
 
         # Every non-riichi action (or non-dahai action even during riichi) must have a recorded step
+        # whose chosen action matches the progression event family (preventing SKIP from masquerading as draw+discard).
+        seat_pr_actions: dict[tuple[int, tuple[int, ...]], set[int]] = info.get("seat_pr_actions", {})
         riichi_active = [False, False, False, False]
         for i in range(1, len(max_pr)):
             try:
@@ -416,6 +423,30 @@ def _validate_games_completeness(
                     raise ValueError(
                         f"{r_ctx}: Incomplete round (missing seat {actor} decision at progression length {i} for {kind})."
                     )
+                chosen_acts = seat_pr_actions.get((actor, prefix_i), set())
+                if chosen_acts:
+                    if kind == "dahai":
+                        act_ok = any(
+                            0 <= a < 148 and ((not is_riichi) or (a & 1) == 1)
+                            for a in chosen_acts
+                        )
+                    elif kind == "ankan":
+                        act_ok = any(148 <= a < 182 for a in chosen_acts)
+                    elif kind == "kakan":
+                        act_ok = any(182 <= a < 219 for a in chosen_acts)
+                    elif kind == "chi":
+                        act_ok = any(222 <= a < 312 for a in chosen_acts)
+                    elif kind == "pon":
+                        act_ok = any(312 <= a < 432 for a in chosen_acts)
+                    elif kind == "dmk":
+                        act_ok = any(432 <= a < 543 for a in chosen_acts)
+                    else:
+                        act_ok = False
+                    if not act_ok:
+                        raise ValueError(
+                            f"{r_ctx}: Incomplete round (seat {actor} at progression length {i} "
+                            f"has actions {sorted(chosen_acts)}, none matching {kind}, is_riichi={is_riichi})."
+                        )
             if is_riichi:
                 riichi_active[actor] = True
 
@@ -435,12 +466,16 @@ def _validate_games_completeness(
                     expected_acts = {219}
                 elif code <= 15:
                     winner = (code - 4) // 3
-                    expected_acts = {543, 544, 545}
+                    losers = [s for s in range(4) if s != winner]
+                    loser = losers[(code - 4) % 3]
+                    rel_loser = (loser - winner) % 4
+                    expected_acts = {543 + rel_loser - 1}
                 else:
                     raise ValueError(f"{r_ctx}: Mixed win and non-win round_summary codes: {rs_raw}.")
                 if not (seat_actions_at_max.get(winner, set()) & expected_acts):
                     raise ValueError(
-                        f"{r_ctx}: Incomplete win round (missing winning decision for seat {winner}, round_summary={rs_raw})."
+                        f"{r_ctx}: Incomplete win round (missing winning decision {sorted(expected_acts)} "
+                        f"for seat {winner}, round_summary={rs_raw}, observed={sorted(seat_actions_at_max.get(winner, set()))})."
                     )
         elif 16 <= rs_raw[0] <= 27:
             if not (4 <= len(rs_raw) <= 7) or any(not (16 <= c <= 27) for c in rs_raw):
@@ -643,6 +678,7 @@ def _validate_and_stage_bc_lines(
                     "results": res_raw,
                     "all_prs": [],
                     "seat_prs": {},
+                    "seat_pr_actions": {},
                     "seat_actions_at_max": {},
                     "min_left": sp[9] - 82,
                     "init_nu": tuple(nu) if pr_len == 1 else None,
@@ -669,6 +705,7 @@ def _validate_and_stage_bc_lines(
             pr_tuple = tuple(pr[:pr_len])
             pinfo["all_prs"].append(pr_tuple)
             pinfo["seat_prs"].setdefault(seat, set()).add(pr_tuple)
+            pinfo["seat_pr_actions"].setdefault((seat, pr_tuple), set()).add(ca[act])
             pinfo["min_left"] = min(int(pinfo["min_left"]), int(sp[9] - 82))
 
         key = (uuid, sp[SEAT_INDEX], sp[7], sp[8], nu[0])
@@ -812,6 +849,49 @@ def _validate_and_stage_bc_lines(
     return out_items, seen_labeled, len(game_meta)
 
 
+class InMemoryRoundBCDataSource(list[RoundTrajectory]):
+    """List-compatible in-memory RoundTrajectory dataset carrying identity and feature metadata."""
+
+    def __init__(
+        self,
+        rounds: Iterable[RoundTrajectory],
+        *,
+        reward_weights: tuple[float, float, float, float] = DEFAULT_REWARD_WEIGHTS,
+        source_data_sha256: str = "",
+        ordered_sample_sha256: str = "",
+        allow_unlabeled: bool = False,
+        allow_incomplete: bool = False,
+        enable_early_shape_hint: bool = False,
+        max_rounds: int | None = None,
+    ) -> None:
+        super().__init__(rounds)
+        self.reward_weights = validate_reward_weights(reward_weights)
+        self.source_data_sha256 = str(source_data_sha256)
+        self.ordered_sample_sha256 = str(ordered_sample_sha256)
+        self.allow_unlabeled = bool(allow_unlabeled)
+        self.allow_incomplete = bool(allow_incomplete)
+        self.enable_early_shape_hint = bool(enable_early_shape_hint)
+        self.max_rounds = max_rounds
+
+
+def _compute_in_memory_rounds_sha256(rounds: Sequence[RoundTrajectory]) -> str:
+    """Compute a deterministic ordered content digest for an in-memory sequence of RoundTrajectory."""
+    h = hashlib.sha256()
+    h.update(b"kanachan_inmem_bc_rounds_v1:")
+    h.update(str(len(rounds)).encode("utf-8"))
+    for r in rounds:
+        h.update(b"|")
+        h.update(str(int(r.round_event_len)).encode("utf-8"))
+        h.update(b":")
+        h.update(str(int(r.observer_seat)).encode("utf-8"))
+        h.update(b":")
+        h.update(r.decision_event_len.detach().cpu().contiguous().numpy().tobytes())
+        h.update(r.action_idx.detach().cpu().contiguous().numpy().tobytes())
+        h.update(r.round_events.detach().cpu().contiguous().numpy().tobytes())
+        h.update(r.v2_global_feats[:, 44:48].detach().cpu().float().contiguous().numpy().tobytes())
+    return h.hexdigest()
+
+
 def parse_bc_rounds(
     path: Path,
     *,
@@ -821,8 +901,14 @@ def parse_bc_rounds(
     reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
     allow_unlabeled: bool = False,
     allow_incomplete: bool = False,
-) -> list[RoundTrajectory]:
+) -> InMemoryRoundBCDataSource:
     """Read source-v3 BC TSV/TSV.GZ lines, validate isolation/completeness, and group rounds."""
+    rw_valid = validate_reward_weights(reward_weights)
+    src_sha, _ = compute_source_data_fingerprint(
+        [Path(path)],
+        source_format=SOURCE_V3_BC_FORMAT_VERSION,
+        max_items=max_rounds,
+    )
     with _open_tsv(path) as fp:
         def _iter_lines() -> Iterable[tuple[int, str]]:
             for line_no, line in enumerate(fp):
@@ -835,11 +921,20 @@ def parse_bc_rounds(
             allow_unlabeled=allow_unlabeled,
             allow_incomplete=allow_incomplete,
             enable_early_shape_hint=enable_early_shape_hint,
-            reward_weights=reward_weights,
+            reward_weights=rw_valid,
             max_rounds=max_rounds,
             derive_full_v2=True,
         )
-    return rounds
+    return InMemoryRoundBCDataSource(
+        rounds,
+        reward_weights=rw_valid,
+        source_data_sha256=src_sha,
+        ordered_sample_sha256=_compute_in_memory_rounds_sha256(rounds),
+        allow_unlabeled=allow_unlabeled,
+        allow_incomplete=allow_incomplete,
+        enable_early_shape_hint=enable_early_shape_hint,
+        max_rounds=max_rounds,
+    )
 
 
 def build_round_trajectories_from_raw(
@@ -889,9 +984,28 @@ def build_round_trajectories_from_raw(
     rounds: list[RoundTrajectory] = []
     for gid, idxs in grouped.items():
         sub = torch.tensor(idxs, dtype=torch.long)
+        sub_sp = sp[sub]
+        sub_nu = nu[sub]
+        seats_in_group = set(int(x) for x in (sub_sp[:, SEAT_INDEX] - SEAT_OFFSET).tolist())
+        if len(seats_in_group) != 1:
+            raise ValueError(
+                f"build_round_trajectories_from_raw: round group {gid!r} mixes multiple observer seats "
+                f"{sorted(seats_in_group)} (each RoundTrajectory must belong to a single observer seat)."
+            )
+        obs_seat = next(iter(seats_in_group))
+        if not 0 <= obs_seat < 4:
+            raise ValueError(f"build_round_trajectories_from_raw: invalid observer seat {obs_seat} in {gid!r}.")
+        round_keys = {
+            (int(sub_sp[j, 7].item()) - 75, int(sub_sp[j, 8].item()) - 78, int(sub_nu[j, 0].item()))
+            for j in range(int(sub.shape[0]))
+        }
+        if len(round_keys) != 1:
+            raise ValueError(
+                f"build_round_trajectories_from_raw: round group {gid!r} spans multiple physical rounds {sorted(round_keys)}."
+            )
         sub_feats = {k: v[sub] for k, v in feats.items()}
         local_order = _order_and_validate_prefix_steps(
-            sp[sub], nu[sub], pr[sub], ca[sub], sub_feats, ctx=gid, check_v2_events=False
+            sub_sp, sub_nu, pr[sub], ca[sub], sub_feats, ctx=gid, check_v2_events=True
         )
         order = sub[torch.tensor(local_order, dtype=torch.long)]
         last_i = int(order[-1].item())
@@ -923,9 +1037,16 @@ def build_round_trajectories_from_raw(
                 action_idx=actions[order].long(),
                 final_rank=rk_round,
                 observer_total_steps=t_player,
+                uuid=str(gid),
+                observer_seat=obs_seat,
             )
         )
-    return rounds
+    return InMemoryRoundBCDataSource(
+        rounds,
+        reward_weights=validate_reward_weights(reward_weights),
+        ordered_sample_sha256=_compute_in_memory_rounds_sha256(rounds),
+        enable_early_shape_hint=enable_early_shape_hint,
+    )
 
 
 class LengthBucketBatchSampler:
@@ -1051,22 +1172,33 @@ class LengthBucketBatchSampler:
             yield batch
 
     def state_dict(self) -> dict[str, Any]:
+        len_sha = hashlib.sha256(
+            ",".join(str(x) for x in self.lengths).encode("utf-8")
+        ).hexdigest()
         return {
             "epoch": self.epoch,
             "cursor": self.cursor,
             "seed": self.seed,
             "batch_size": self.batch_size,
+            "bucket_mult": self.bucket_mult,
             "num_items": len(self.lengths),
+            "lengths_sha256": len_sha,
             "rank": self.rank,
             "world_size": self.world_size,
             "drop_last": self.drop_last,
         }
 
     def load_state_dict(self, state: dict[str, Any]) -> None:
+        cur_len_sha = hashlib.sha256(
+            ",".join(str(x) for x in self.lengths).encode("utf-8")
+        ).hexdigest()
+        saved_len_sha = state.get("lengths_sha256")
         if (
             state["seed"] != self.seed
             or state["batch_size"] != self.batch_size
+            or int(state.get("bucket_mult", self.bucket_mult)) != self.bucket_mult
             or state["num_items"] != len(self.lengths)
+            or (saved_len_sha is not None and saved_len_sha != cur_len_sha)
             or int(state.get("rank", 0)) != self.rank
             or int(state.get("world_size", 1)) != self.world_size
             or bool(state.get("drop_last", False)) != self.drop_last
@@ -1834,98 +1966,133 @@ def load_trajectory_bc_checkpoint(
     stream_state_out: list[Any] | None = None,
 ) -> int:
     del map_location  # Load on CPU first to preserve rank/device isolation and avoid VRAM spikes.
-    payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    saved_recipe = payload.get("recipe")
-    if not isinstance(saved_recipe, dict):
-        raise ValueError("Trajectory BC checkpoint missing valid recipe dictionary (Fail-Closed).")
-    if saved_recipe.get("source_data_sha256") != expected_recipe.get("source_data_sha256"):
-        raise ValueError("Trajectory BC resume source_data_sha256 differs (Fail-Closed).")
-    if saved_recipe.get("preprocess_recipe_sha256") != expected_recipe.get("preprocess_recipe_sha256"):
-        raise ValueError("Trajectory BC resume preprocess_recipe_sha256 differs (Fail-Closed).")
-    if saved_recipe.get("ordered_sample_sha256", "") != expected_recipe.get("ordered_sample_sha256", ""):
-        raise ValueError("Trajectory BC resume ordered_sample_sha256 differs (Fail-Closed).")
-    if saved_recipe != expected_recipe:
-        raise ValueError("Trajectory BC resume recipe/manifest/hyperparameters differ (Fail-Closed).")
-    raw = model.module if isinstance(model, DistributedDataParallel) else model
-    assert isinstance(raw, TrajectoryBCModel)
-    raw.load_state_dict(payload["model"], strict=True)
-    optimizer.load_state_dict(payload["optimizer"])
-    move_optimizer_state(optimizer)
-    saved_sched = payload.get("scheduler")
-    if (scheduler is not None) != (saved_sched is not None):
-        raise ValueError(
-            "Trajectory BC resume scheduler configuration differs from checkpoint (Fail-Closed)."
-        )
-    if scheduler is not None and saved_sched is not None:
-        scheduler.load_state_dict(saved_sched)
-    saved_scaler = payload.get("grad_scaler")
-    live_scaler_active = bool(grad_scaler is not None and grad_scaler.is_enabled())
-    ckpt_scaler_active = bool(saved_scaler)
-    if live_scaler_active != ckpt_scaler_active:
-        raise ValueError(
-            "Trajectory BC resume GradScaler enabled state differs from checkpoint (Fail-Closed)."
-        )
-    if live_scaler_active and grad_scaler is not None and saved_scaler is not None:
-        grad_scaler.load_state_dict(saved_scaler)
-
     is_dist = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if is_dist else 0
     world_size = dist.get_world_size() if is_dist else 1
-    if "world_size" in payload and int(payload["world_size"]) != world_size:
-        raise ValueError(
-            f"Checkpoint world_size={payload['world_size']} does not match current world_size={world_size}."
-        )
+    raw = model.module if isinstance(model, DistributedDataParallel) else model
+    assert isinstance(raw, TrajectoryBCModel)
 
-    if sampler is not None:
-        if payload.get("sampler_by_rank") is not None:
-            samp_list = payload["sampler_by_rank"]
-            if len(samp_list) != world_size:
-                raise ValueError(
-                    f"Checkpoint world_size={len(samp_list)} does not match current world_size={world_size}."
-                )
-            sampler.load_state_dict(samp_list[rank])
-        else:
-            if world_size > 1:
-                raise ValueError("Multi-rank DDP resume requires per-rank 'sampler_by_rank' state.")
-            sampler.load_state_dict(payload["sampler"])
-
-    if stats_out is not None:
-        stats_out.clear()
-        for k, v in (payload.get("numerical_stats") or {}).items():
-            stats_out[str(k)] = int(v)
-
-    if payload.get("rng_by_rank") is not None:
-        rng_list = payload["rng_by_rank"]
-        if len(rng_list) != world_size:
+    def _load_and_validate_local() -> tuple[dict[str, Any], dict[str, Any] | None]:
+        payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        if not isinstance(payload, dict):
+            raise ValueError("Trajectory BC checkpoint payload must be a dictionary.")
+        saved_recipe = payload.get("recipe")
+        if not isinstance(saved_recipe, dict):
+            raise ValueError("Trajectory BC checkpoint missing valid recipe dictionary (Fail-Closed).")
+        if saved_recipe.get("source_data_sha256") != expected_recipe.get("source_data_sha256"):
+            raise ValueError("Trajectory BC resume source_data_sha256 differs (Fail-Closed).")
+        if saved_recipe.get("preprocess_recipe_sha256") != expected_recipe.get("preprocess_recipe_sha256"):
+            raise ValueError("Trajectory BC resume preprocess_recipe_sha256 differs (Fail-Closed).")
+        if saved_recipe.get("ordered_sample_sha256", "") != expected_recipe.get("ordered_sample_sha256", ""):
+            raise ValueError("Trajectory BC resume ordered_sample_sha256 differs (Fail-Closed).")
+        if saved_recipe != expected_recipe:
+            raise ValueError("Trajectory BC resume recipe/manifest/hyperparameters differ (Fail-Closed).")
+        if "world_size" in payload and int(payload["world_size"]) != world_size:
             raise ValueError(
-                f"Checkpoint world_size={len(rng_list)} does not match current world_size={world_size}."
+                f"Checkpoint world_size={payload['world_size']} does not match current world_size={world_size}."
             )
-        restore_rng(rng_list[rank])
-    elif payload.get("rng") is not None:
-        if world_size > 1:
+        saved_sched = payload.get("scheduler")
+        if (scheduler is not None) != (saved_sched is not None):
+            raise ValueError(
+                "Trajectory BC resume scheduler configuration differs from checkpoint (Fail-Closed)."
+            )
+        saved_scaler = payload.get("grad_scaler")
+        live_scaler_active = bool(grad_scaler is not None and grad_scaler.is_enabled())
+        ckpt_scaler_active = bool(saved_scaler)
+        if live_scaler_active != ckpt_scaler_active:
+            raise ValueError(
+                "Trajectory BC resume GradScaler enabled state differs from checkpoint (Fail-Closed)."
+            )
+        if payload.get("rng_by_rank") is not None:
+            if len(payload["rng_by_rank"]) != world_size:
+                raise ValueError(
+                    f"Checkpoint world_size={len(payload['rng_by_rank'])} does not match current world_size={world_size}."
+                )
+        elif payload.get("rng") is not None and world_size > 1:
             raise ValueError("Multi-rank DDP resume requires per-rank 'rng_by_rank' state.")
-        restore_rng(payload["rng"])
-
-    if aug_generator is not None:
-        if payload.get("aug_rng_by_rank") is not None:
-            aug_list = payload["aug_rng_by_rank"]
-            if len(aug_list) != world_size:
+        if aug_generator is not None and payload.get("aug_rng_by_rank") is not None:
+            if len(payload["aug_rng_by_rank"]) != world_size:
                 raise ValueError(
-                    f"Checkpoint world_size={len(aug_list)} does not match current world_size={world_size}."
+                    f"Checkpoint world_size={len(payload['aug_rng_by_rank'])} does not match current world_size={world_size}."
                 )
-            if aug_list[rank] is not None:
-                aug_generator.set_state(aug_list[rank].cpu())
-        elif payload.get("aug_rng") is not None:
-            aug_generator.set_state(payload["aug_rng"].cpu())
+        if stream_state_out is not None and payload.get("stream_state_by_rank") is not None:
+            if len(payload["stream_state_by_rank"]) != world_size:
+                raise ValueError(
+                    f"Checkpoint world_size={len(payload['stream_state_by_rank'])} does not match current world_size={world_size}."
+                )
 
-    if stream_state_out is not None and payload.get("stream_state_by_rank") is not None:
-        ss_list = payload["stream_state_by_rank"]
-        if len(ss_list) != world_size:
-            raise ValueError(
-                f"Checkpoint world_size={len(ss_list)} does not match current world_size={world_size}."
-            )
-        stream_state_out[:] = [ss_list[rank]]
-    return int(payload["step"])
+        samp_state: dict[str, Any] | None = None
+        if sampler is not None:
+            if payload.get("sampler_by_rank") is not None:
+                samp_list = payload["sampler_by_rank"]
+                if len(samp_list) != world_size:
+                    raise ValueError(
+                        f"Checkpoint world_size={len(samp_list)} does not match current world_size={world_size}."
+                    )
+                samp_state = samp_list[rank]
+            else:
+                if world_size > 1:
+                    raise ValueError("Multi-rank DDP resume requires per-rank 'sampler_by_rank' state.")
+                samp_state = payload["sampler"]
+            if not isinstance(samp_state, dict) or int(samp_state.get("epoch", -1)) < 0:
+                raise ValueError(f"Invalid sampler state in checkpoint for rank {rank}.")
+        return payload, samp_state
+
+    payload, samp_state = ddp_sync_local_call(
+        _load_and_validate_local,
+        is_ddp=(is_dist and world_size > 1),
+        phase="bc_load_checkpoint_validate",
+    )
+
+    if sampler is not None and samp_state is not None:
+        if is_dist and world_size > 1:
+            target_ep = int(samp_state["epoch"])
+            ep_list: list[Any] = [None] * world_size
+            dist.all_gather_object(ep_list, target_ep)
+            if any(int(ep) != int(ep_list[0]) for ep in ep_list):
+                raise ValueError(
+                    f"DDP BC checkpoint sampler epochs disagree across ranks: {ep_list} (Fail-Closed)."
+                )
+        sampler.load_state_dict(samp_state)
+
+    def _apply_rest_local() -> int:
+        raw.load_state_dict(payload["model"], strict=True)
+        optimizer.load_state_dict(payload["optimizer"])
+        move_optimizer_state(optimizer)
+        saved_sched = payload.get("scheduler")
+        if scheduler is not None and saved_sched is not None:
+            scheduler.load_state_dict(saved_sched)
+        saved_scaler = payload.get("grad_scaler")
+        if grad_scaler is not None and grad_scaler.is_enabled() and saved_scaler is not None:
+            grad_scaler.load_state_dict(saved_scaler)
+
+        if stats_out is not None:
+            stats_out.clear()
+            for k, v in (payload.get("numerical_stats") or {}).items():
+                stats_out[str(k)] = int(v)
+
+        if payload.get("rng_by_rank") is not None:
+            restore_rng(payload["rng_by_rank"][rank])
+        elif payload.get("rng") is not None:
+            restore_rng(payload["rng"])
+
+        if aug_generator is not None:
+            if payload.get("aug_rng_by_rank") is not None:
+                aug_list = payload["aug_rng_by_rank"]
+                if aug_list[rank] is not None:
+                    aug_generator.set_state(aug_list[rank].cpu())
+            elif payload.get("aug_rng") is not None:
+                aug_generator.set_state(payload["aug_rng"].cpu())
+
+        if stream_state_out is not None and payload.get("stream_state_by_rank") is not None:
+            stream_state_out[:] = [payload["stream_state_by_rank"][rank]]
+        return int(payload["step"])
+
+    return ddp_sync_local_call(
+        _apply_rest_local,
+        is_ddp=(is_dist and world_size > 1),
+        phase="bc_load_checkpoint_apply_state",
+    )
 
 
 def _compute_bc_grad_norm_and_nonfinite(
@@ -2240,10 +2407,22 @@ def train_trajectory_bc_steps(
                     f"BC data source reward_weights={src_rw_t} disagrees with "
                     f"TrajectoryBCModel backbone reward_weights={raw.backbone.reward_weights} (Fail-Closed)."
                 )
+        elif not hasattr(rounds, "get_rounds") and len(rounds) > 0:
+            exp_rw = torch.tensor(raw.backbone.reward_weights, dtype=torch.float32)
+            for r_obj in rounds:
+                if hasattr(r_obj, "v2_global_feats") and r_obj.v2_global_feats.shape[-1] >= 48:
+                    gf_rw = r_obj.v2_global_feats[:, 44:48].detach().cpu().float()
+                    if not torch.allclose(gf_rw, exp_rw.unsqueeze(0).expand_as(gf_rw), atol=1e-5, rtol=0.0):
+                        raise ValueError(
+                            "In-memory BC RoundTrajectory global_feats[44:48] reward_weights disagrees with "
+                            f"TrajectoryBCModel backbone reward_weights={raw.backbone.reward_weights} (Fail-Closed)."
+                        )
 
         src_sha = str(getattr(rounds, "source_data_sha256", "") or "")
         prep_sha = str(getattr(rounds, "preprocess_recipe_sha256", "") or "")
         ord_sha = str(getattr(rounds, "ordered_sample_sha256", "") or "")
+        if not ord_sha and not hasattr(rounds, "get_rounds") and len(rounds) > 0:
+            ord_sha = _compute_in_memory_rounds_sha256(rounds)
         if not prep_sha and hasattr(rounds, "source_data_sha256"):
             prep_sha = compute_bc_preprocess_fingerprint(
                 allow_unlabeled=bool(getattr(rounds, "allow_unlabeled", False)),
@@ -2301,6 +2480,22 @@ def train_trajectory_bc_steps(
             raise OptimizerCoverageError(
                 "[train_trajectory_bc_steps] No trainable parameters remain active in BC model/optimizer."
             )
+
+        if is_dist and world_size > 1:
+            local_bc_id = {
+                "recipe": recipe,
+                "source_data_sha256": src_sha,
+                "preprocess_recipe_sha256": prep_sha,
+                "ordered_sample_sha256": ord_sha,
+                "reward_weights": list(raw.backbone.reward_weights),
+            }
+            gathered_bc_ids: list[Any] = [None] * world_size
+            dist.all_gather_object(gathered_bc_ids, local_bc_id)
+            for peer_r in range(1, world_size):
+                if gathered_bc_ids[peer_r] != gathered_bc_ids[0]:
+                    raise ValueError(
+                        f"DDP Trajectory BC identity/recipe mismatch between rank 0 and rank {peer_r} (Fail-Closed)."
+                    )
 
         is_amp = amp_dtype is not None and device.type == "cuda" and amp_dtype != torch.float32
         scaler = grad_scaler or GradScaler("cuda", enabled=(is_amp and amp_dtype == torch.float16))

@@ -44,6 +44,10 @@ public:
 private:
   std::vector<std::uint_fast8_t> getShoupai34_() const;
 
+  std::array<std::uint_fast8_t, 34u> getOwnFulu34_() const;
+
+  bool hasPhysicalTenpai_(std::vector<std::uint_fast8_t> shoupai34) const;
+
   std::uint_fast8_t getNumFulu_() const;
 
   boost::python::list getShoupai136_(boost::python::list fulu_list, std::uint_fast8_t hupai) const;

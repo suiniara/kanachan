@@ -291,7 +291,9 @@ def run_joint_v2_iql(
             if reward_plugin_val is not None:
                 raise ValueError("reward_plugin was supplied without reward_scheme='plugin'.")
 
-        if reward_scheme == "grp_pbrs" or custom_reward_fn.__class__.__name__ == "FrozenGRPPBRSReward":
+        from kanachan.training.grp import FrozenGRPPBRSReward
+
+        if reward_scheme == "grp_pbrs" or isinstance(custom_reward_fn, FrozenGRPPBRSReward):
             if not math.isclose(float(config.discount_factor), 1.0, rel_tol=0.0, abs_tol=1e-9):
                 raise ValueError(
                     "FrozenGRPPBRSReward requires discount_factor=1.0 for exact PBRS telescoping."
@@ -324,6 +326,7 @@ def run_joint_v2_iql(
             allow_all_terminal_stream=allow_all_terminal_stream,
             require_nonempty_uuid=require_nonempty_uuid,
             verify_source_per_rank=verify_source_per_rank,
+            prefill_full_pass=bool(getattr(config, "prefill_full_pass", False)),
         )
 
         output_prefix = Path(HydraConfig.get().runtime.output_dir)
@@ -476,6 +479,7 @@ def run_joint_v2_iql(
             "round_weight": float(config.round_weight),
             "reservoir_size": int(dataset.reservoir_size),
             "warmup_transitions": int(dataset.warmup_transitions),
+            "prefill_full_pass": bool(dataset.prefill_full_pass),
             "batch_size": int(config.batch_size),
             "gradient_accumulation_steps": int(config.gradient_accumulation_steps),
             "q_max_gradient_norm": float(config.q_max_gradient_norm),
@@ -496,12 +500,13 @@ def run_joint_v2_iql(
             "annealing_steps_factor": int(getattr(config.optimizer, "annealing_steps_factor", 1)),
             "warmup_start_lr": float(getattr(config.optimizer, "warmup_start_lr", 0.0)),
         }
+        resolved_grp = dataset.grp if dataset.grp is not None else frozen_grp
         recipe = build_joint_iql_recipe(
             module,
             base_lr=float(config.optimizer.learning_rate),
             weight_decay=float(config.optimizer.weight_decay),
             decoder1_lr_scale=float(config.decoder1_lr_scale),
-            grp=frozen_grp,
+            grp=resolved_grp,
             data_sha256=dataset.data_sha256,
             source_data_sha256=dataset.source_data_sha256,
             preprocess_recipe_sha256=dataset.preprocess_recipe_sha256,
@@ -536,8 +541,8 @@ def run_joint_v2_iql(
             )
             _config.encoder.dump(config.encoder)
             _config.optimizer.dump(config.optimizer)
-            if frozen_grp is not None:
-                logging.info("FrozenGRP checksum: %s (report=%s)", frozen_grp.grp_sha256, frozen_grp.calibration_report)
+            if resolved_grp is not None:
+                logging.info("FrozenGRP checksum: %s (report=%s)", resolved_grp.grp_sha256, resolved_grp.calibration_report)
 
         tensorboard_path = output_prefix / "tensorboard"
         summary_writer: SummaryWriter | None = None

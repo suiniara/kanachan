@@ -1503,19 +1503,6 @@ class SpoolingRoundBCDataSource:
         self.schema_version = str(schema_version or SOURCE_V3_BC_FORMAT_VERSION)
 
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
-        if cache_dir is None:
-            self._temp_dir = tempfile.TemporaryDirectory(prefix="kanachan_bc_spool_")
-            self.cache_dir = Path(self._temp_dir.name)
-            self._persistent_cache = False
-        else:
-            self.cache_dir = Path(cache_dir)
-            self.cache_dir.mkdir(parents=True, exist_ok=True)
-            self._persistent_cache = True
-
-        self.rounds_path = self.cache_dir / "rounds.bin"
-        self.index_path = self.cache_dir / "index.bin"
-        self.meta_path = self.cache_dir / "meta.json"
-
         self.source_data_sha256, self.source_file_fingerprints = compute_source_data_fingerprint(
             self.source_files,
             source_format=self.schema_version,
@@ -1532,6 +1519,23 @@ class SpoolingRoundBCDataSource:
             schema_version=self.schema_version,
             reward_weights=self.reward_weights,
         )
+        if cache_dir is None:
+            self._temp_dir = tempfile.TemporaryDirectory(prefix="kanachan_bc_spool_")
+            self.cache_root = Path(self._temp_dir.name)
+            self.cache_dir = self.cache_root
+            self._persistent_cache = False
+        else:
+            self.cache_root = Path(cache_dir)
+            spool_key = hashlib.sha256(
+                f"{self.source_data_sha256}:{self.spool_recipe_sha256}".encode("utf-8")
+            ).hexdigest()[:24]
+            self.cache_dir = self.cache_root / f"v2_{spool_key}"
+            self.cache_dir.mkdir(parents=True, exist_ok=True)
+            self._persistent_cache = True
+
+        self.rounds_path = self.cache_dir / "rounds.bin"
+        self.index_path = self.cache_dir / "index.bin"
+        self.meta_path = self.cache_dir / "meta.json"
         self.preprocess_recipe_sha256 = compute_bc_preprocess_fingerprint(
             allow_unlabeled=self.allow_unlabeled,
             allow_incomplete=self.allow_incomplete,
@@ -1711,17 +1715,20 @@ class SpoolingRoundBCDataSource:
     def _build_disk_cache(self) -> None:
         from kanachan.training.bc.trajectory_v2 import _validate_and_stage_bc_lines
 
+        import uuid as _uuid
+
         pid = os.getpid()
         tid = threading.get_ident()
-        bucket_dir = self.cache_dir / f".buckets_p{pid}_t{tid}_tmp"
+        gen = _uuid.uuid4().hex[:12]
+        bucket_dir = self.cache_dir / f".buckets_p{pid}_t{tid}_{gen}_tmp"
         if bucket_dir.exists():
             shutil.rmtree(bucket_dir)
         bucket_dir.mkdir(parents=True, exist_ok=True)
 
-        tmp_rounds = self.cache_dir / f"rounds.bin.p{pid}.t{tid}.tmp"
-        tmp_index = self.cache_dir / f"index.bin.p{pid}.t{tid}.tmp"
-        tmp_meta = self.cache_dir / f"meta.json.p{pid}.t{tid}.tmp"
-        tmp_unsorted_idx = self.cache_dir / f"index.unsorted.p{pid}.t{tid}.tmp"
+        tmp_rounds = self.cache_dir / f"rounds.bin.p{pid}.t{tid}.{gen}.tmp"
+        tmp_index = self.cache_dir / f"index.bin.p{pid}.t{tid}.{gen}.tmp"
+        tmp_meta = self.cache_dir / f"meta.json.p{pid}.t{tid}.{gen}.tmp"
+        tmp_unsorted_idx = self.cache_dir / f"index.unsorted.p{pid}.t{tid}.{gen}.tmp"
         for p in (tmp_rounds, tmp_index, tmp_meta, tmp_unsorted_idx):
             p.unlink(missing_ok=True)
 
@@ -1778,23 +1785,34 @@ class SpoolingRoundBCDataSource:
                 from concurrent.futures import ThreadPoolExecutor
 
                 max_in_flight = int(self.spool_workers)
-                in_flight: deque[Any] = deque()
+                max_in_flight_bytes = max(int(self.max_bucket_bytes) * 2, 128 * 1024 * 1024)
+                in_flight: deque[tuple[Any, int]] = deque()
+                in_flight_bytes = 0
                 exhausted = False
+                pending_lp: Path | None = None
                 with ThreadPoolExecutor(max_workers=max_in_flight, thread_name_prefix="bc-spool") as pool:
                     try:
                         while True:
                             while not exhausted and len(in_flight) < max_in_flight:
-                                nxt_lp = next(leaf_iter, None)
+                                nxt_lp = pending_lp if pending_lp is not None else next(leaf_iter, None)
+                                pending_lp = None
                                 if nxt_lp is None:
                                     exhausted = True
                                     break
-                                in_flight.append(pool.submit(_stage_leaf_bucket, nxt_lp))
+                                leaf_sz = nxt_lp.stat().st_size if nxt_lp.exists() else 0
+                                if in_flight and (in_flight_bytes + leaf_sz) > max_in_flight_bytes:
+                                    pending_lp = nxt_lp
+                                    break
+                                in_flight.append((pool.submit(_stage_leaf_bucket, nxt_lp), leaf_sz))
+                                in_flight_bytes += leaf_sz
                             if not in_flight:
                                 break
                             # Consume strictly in original leaf_iter order for bit-exact determinism.
-                            yield in_flight.popleft().result()
+                            fut, fsz = in_flight.popleft()
+                            in_flight_bytes -= fsz
+                            yield fut.result()
                     finally:
-                        for fut in in_flight:
+                        for fut, _ in in_flight:
                             fut.cancel()
 
             unsorted_buf: list[bytes] = []

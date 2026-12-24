@@ -684,11 +684,19 @@ void PlayerState::onLiuju(
       // 次局開始時の点数が現在の点数よりも1000点減っているということは，
       // 四風連打もしくは四槓散了を確定させた打牌が立直宣言だったということ．
       // そしてこの立直宣言は成立する．
-      if (seat == seat_) {
-        score_ -= 1000;
+      if (seat != seat_) {
+        KANACHAN_THROW<std::runtime_error>(_1)
+          << "Unexpected score drop on non-declaring seat " << static_cast<unsigned>(seat_);
       }
-      ++liqibang_;
+      score_ -= 1000;
     }
+    std::uint_fast8_t const next_liq = next_record.liqibang();
+    if (next_liq != liqibang_ && next_liq != liqibang_ + 1u) {
+      KANACHAN_THROW<std::runtime_error>(_1)
+        << "Unexpected liqibang transition on liuju: "
+        << static_cast<unsigned>(liqibang_) << " -> " << static_cast<unsigned>(next_liq);
+    }
+    liqibang_ = next_liq;
   }
   else if (record.type() == 4u) {
     // 四家立直

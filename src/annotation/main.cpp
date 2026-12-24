@@ -536,7 +536,17 @@ void convert(std::filesystem::path const &ph, std::ostream &output) {
 
       std::uint_fast8_t const next_benchang = [&]() -> std::uint_fast8_t
       {
-        bool const game_end = record_count + 1u == record_size;
+        bool game_end = true;
+        for (std::size_t i = record_count + 1u; i < record_size; ++i) {
+          std::string const &rr = (game_record_version == 0u)
+            ? records_0[i]
+            : records_210715[i].result();
+          if (game_record_version == 210715u && rr.empty()) {
+            continue;
+          }
+          game_end = false;
+          break;
+        }
         if (game_end) {
           return 0u;
         }
@@ -601,7 +611,7 @@ void convert(std::filesystem::path const &ph, std::ostream &output) {
             return records_0[record_count + 1u];
           }
           if (game_record_version == 210715u) {
-            for (std::size_t i = record_count + 1u; record_count < record_size; ++i) {
+            for (std::size_t i = record_count + 1u; i < record_size; ++i) {
               std::string const &rr_ = records_210715[i].result();
               if (!rr_.empty()) {
                 return rr_;
