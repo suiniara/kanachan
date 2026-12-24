@@ -176,7 +176,7 @@ def run_v2_trajectory_bc(
                 batch_size=int(config.batch_size),
                 drop_last=bool(config.drop_last),
                 verify_source_per_rank=False,
-                spool_workers=max(1, int(config.num_workers or 1)),
+                spool_workers=max(1, int(getattr(config, "num_workers", None) or 1)),
             )
             sampler = data_source.create_sampler(
                 batch_size=int(config.batch_size),
@@ -279,7 +279,7 @@ def run_v2_trajectory_bc(
             batch_size=int(config.batch_size),
             drop_last=bool(config.drop_last),
             verify_source_per_rank=verify_source_per_rank,
-            spool_workers=max(1, int(config.num_workers or 1)),
+            spool_workers=max(1, int(getattr(config, "num_workers", None) or 1)),
         )
         sampler = data_source.create_sampler(
             batch_size=int(config.batch_size),
@@ -439,7 +439,7 @@ def run_v2_trajectory_bc(
                 sampler=sampler,
                 grad_accum_steps=int(config.gradient_accumulation_steps),
                 prefetch_batches=int(config.prefetch_batches),
-                prefetch_workers=max(1, int(config.num_workers or 1)),
+                prefetch_workers=max(1, int(getattr(config, "num_workers", None) or 1)),
                 drop_last=bool(config.drop_last),
                 max_nonfinite_steps=(
                     int(max_nonfinite_steps) if max_nonfinite_steps is not None else None

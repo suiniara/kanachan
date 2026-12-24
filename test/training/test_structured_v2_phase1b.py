@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import copy
 import datetime
-import gzip
 import json
 import os
 import random
@@ -68,6 +67,7 @@ from kanachan.training.bc.trajectory_v2 import (
 from kanachan.training.core.optimizers import adamw_parameter_groups
 from kanachan.training.core.rl.discrete_cql import scalar_cql_loss
 from kanachan.training.core.test_env import (
+    harvest_bc_games,
     preferred_test_device,
     require_or_skip_real_data,
 )
@@ -880,24 +880,9 @@ class TestStructuredV2Phase1B(unittest.TestCase):
         val_bc = require_or_skip_real_data(
             self, "bc", context="three-mode forward equivalence on real trajectories"
         )
-        game_lines: dict[str, list[str]] = {}
-        max_idx: dict[str, int] = {}
-        with gzip.open(val_bc, "rt", encoding="utf-8") as fp:
-            for idx_line, line in enumerate(fp):
-                if idx_line >= 15000:
-                    break
-                u = line.split("\t", 1)[0]
-                game_lines.setdefault(u, []).append(line)
-                max_idx[u] = idx_line
-        complete_lines: list[str] = []
-        picked_games = 0
-        for u, lines_u in game_lines.items():
-            if max_idx[u] < 10000 and len(lines_u) >= 80:
-                complete_lines.extend(lines_u)
-                picked_games += 1
-                if picked_games >= 2:
-                    break
-        self.assertTrue(complete_lines)
+        games = harvest_bc_games(val_bc, max_games=2)
+        self.assertTrue(games)
+        complete_lines = [line for game in games for line in game]
         with tempfile.TemporaryDirectory() as tmp_val:
             val_sub = Path(tmp_val) / "val_complete.tsv"
             val_sub.write_text("".join(complete_lines), encoding="utf-8")

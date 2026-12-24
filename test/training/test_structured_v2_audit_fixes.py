@@ -373,6 +373,162 @@ def _make_rl_game_lines(*, seat: int = 0, uuid: str = "") -> list[str]:
 
 
 class AuditFixesRegressionTests(unittest.TestCase):
+    def test_spawned_bc_spool_parity_and_cleanup(self):
+        import kanachan.training.bc.streaming_v2 as spool
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(spool, "_SPOOL_MP_MIN_BYTES", 0):
+            root = Path(tmp)
+            src = root / "train.bc.tsv"
+            games = [_make_bc_tonpuusen_lines(f"game-{i}") for i in range(8)]
+            rows = [line for step in zip(*games, strict=True) for line in step]
+            src.write_text("".join(rows), encoding="utf-8")
+            # Split evenly so each leaf fits individually but both exceed a single worker's budget.
+            limit = 3 * src.stat().st_size // 4
+            layout = dict(num_hash_buckets=2, max_bucket_bytes=limit)
+            submit = spool.ProcessPoolExecutor.submit
+            submitted = []
+
+            def track_submit(executor, fn, path):
+                self.assertTrue(limit / 2 < path.stat().st_size <= limit)
+                if submitted:
+                    # Check admission order without relying on worker startup timing.
+                    submitted[0].result.assert_not_called()
+                future = mock.Mock(wraps=submit(executor, fn, path))
+                submitted.append(future)
+                return future
+
+            with (
+                mock.patch.object(spool, "_uuid_bucket", lambda uuid, num_buckets, **kw: int(uuid[-1]) % num_buckets),
+                mock.patch.object(spool.ProcessPoolExecutor, "submit", track_submit),
+                mock.patch.object(spool, "ProcessPoolExecutor", wraps=spool.ProcessPoolExecutor) as pool,
+                SpoolingRoundBCDataSource(src, spool_workers=1, **layout) as serial,
+                SpoolingRoundBCDataSource(src, spool_workers=2, **layout) as parallel,
+            ):
+                pool.assert_called_once()
+                self.assertEqual(len(submitted), 2)
+                self.assertEqual(pool.call_args.kwargs["mp_context"].get_start_method(), "spawn")
+                self.assertEqual(serial.data_sha256, parallel.data_sha256)
+                self.assertEqual(serial.ordered_sample_sha256, parallel.ordered_sample_sha256)
+                for name in ("rounds.bin", "index.bin", "meta.json"):
+                    self.assertEqual((serial.cache_dir / name).read_bytes(), (parallel.cache_dir / name).read_bytes())
+                self.assertEqual([r.uuid for r in parallel.get_rounds(range(8))], [f"game-{i}" for i in range(8)])
+
+            src.write_text("game-0\tbroken\n" + "".join(rows[1:]), encoding="utf-8")
+            cache = root / "failed"
+            with self.assertRaisesRegex(ValueError, "line 1 .*Expected 8 columns"):
+                SpoolingRoundBCDataSource(src, cache_dir=cache, num_hash_buckets=4, spool_workers=2)
+            self.assertEqual(list(cache.iterdir()), [])
+
+    def test_rl_repair_workers_and_compression(self):
+        from tools import repair_rl_ordering as repair
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(repair, "_BATCH_ROWS", 3):
+            src = Path(tmp) / "train.rl.tsv"
+            dst = Path(tmp) / "fixed.rl.tsv.gz"
+            # Reverse the two decisions at equal progression length, retaining next_* continuity.
+            draw = "2,5,7,23,39,55,71,75,78,133\t0,0,25000,25000,25000,25000\t0,453\t4,44"
+            skip = "2,5,7,23,39,55,71,75,78,134\t0,0,25000,25000,25000,25000\t0,453\t221,222"
+            rev = f"rev\t{draw}\t0\t{skip}\nrev\t{skip}\t0\t5\t" + ",".join(["0"] * 14) + "\n"
+            first = "".join(_make_rl_game_lines(uuid="g"))
+            other = "".join(_make_rl_game_lines(uuid="g", seat=1))
+            src.write_text(first + rev + other, encoding="utf-8")
+
+            def run(workers: int, *args: str) -> tuple[int, dict[str, Any]]:
+                with mock.patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    code = repair.main(["--input", str(src), "--workers", str(workers), *args])
+                    return code, json.loads(stdout.getvalue())
+
+            check = run(1, "--check-only")
+            self.assertEqual(check, run(2, "--check-only"))
+            self.assertEqual((check[0], check[1]["reordered_pairs"]), (1, 1))
+            serial = run(1, "--output", str(dst))
+            expected = dst.read_bytes()
+            self.assertEqual(serial, run(2, "--output", str(dst), "--compresslevel", "3"))
+            self.assertEqual(dst.read_bytes(), expected)
+            self.assertEqual(repair.process_rl_file(dst)["reordered_pairs"], 0)
+            for key in ("rows", "unique_games", "observer_trajectories", "affected_trajectories", "reordered_pairs"):
+                self.assertEqual(serial[1][key], check[1][key])
+
+            for bad, message in (
+                (first, "Duplicate terminal trajectory"),
+                (other.replace("32000,26000,22000,20000", "31000,27000,22000,20000"), "Conflicting final"),
+                (rev.replace("221,222", "222,221"), "strictly ascending"),
+            ):
+                src.write_text(first + bad, encoding="utf-8")
+                with self.assertRaisesRegex(ValueError, message):
+                    run(2, "--output", str(dst))
+                self.assertEqual(dst.read_bytes(), expected)
+                self.assertFalse(list(dst.parent.glob(".*.tmp")))
+            with self.assertRaisesRegex(ValueError, "strictly ascending"):
+                run(2, "--check-only")
+            for level in ("0", "10"):
+                with mock.patch("sys.stderr", new_callable=io.StringIO), self.assertRaises(SystemExit):
+                    run(1, "--check-only", "--compresslevel", level)
+
+    def test_v2_entrypoints_without_num_workers(self):
+        from dataclasses import asdict
+        from omegaconf import OmegaConf
+        from kanachan.training.bc.config import TrajectoryV2Config
+        from kanachan.training.bc.train import run_v2_trajectory_bc
+        from kanachan.training.core.config.decoder import GlobalActionDecoderConfig
+        from kanachan.training.core.config.device import CpuConfig
+        from kanachan.training.core.config.encoder import StructuredV2TinyEncoderConfig
+        from kanachan.training.core.config.optimizer import AdamWOptimizerConfig
+        from kanachan.training.iql.config import JointV2Config
+        from kanachan.training.iql.train import run_joint_v2_iql
+
+        def config(cls, path):
+            values = asdict(cls(
+                device=CpuConfig(), encoder=StructuredV2TinyEncoderConfig(),
+                decoder=GlobalActionDecoderConfig(), optimizer=AdamWOptimizerConfig(),
+                training_data=path, batch_size=2,
+            ))
+            del values["num_workers"]
+            return OmegaConf.create(values)
+
+        runtime = dict(world_size=1, rank=0, local_rank=0, device=torch.device("cpu"),
+                       dtype=torch.float32, amp_dtype=torch.float32)
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "train.bc.tsv"
+            src.write_text("".join(_make_bc_tonpuusen_lines("game")), encoding="utf-8")
+            bc = config(TrajectoryV2Config, src)
+            bc.spool_cache_dir = Path(tmp) / "spool"
+            bc.prepare_spool_only = True
+            self.assertEqual(run_v2_trajectory_bc(bc, **runtime)["status"], "spool_prepared")
+            bc.prepare_spool_only = False
+            with (
+                mock.patch("kanachan.training.bc.train.HydraConfig.get") as hydra,
+                mock.patch("kanachan.training.bc.train.SummaryWriter"),
+                mock.patch("kanachan.training.bc.trajectory_v2.train_trajectory_bc_steps", side_effect=StopIteration) as train,
+            ):
+                hydra.return_value.runtime.output_dir = tmp
+                with self.assertRaises(StopIteration):
+                    run_v2_trajectory_bc(bc, **runtime)
+                self.assertEqual(train.call_args.kwargs["prefetch_workers"], 1)
+
+            iql = config(JointV2Config, Path(tmp) / "train.rl.tsv")
+            with mock.patch("kanachan.training.iql.streaming_v2.StreamingIQLDataset", side_effect=StopIteration) as data:
+                with self.assertRaises(StopIteration):
+                    run_joint_v2_iql(iql, **runtime)
+                data.assert_called_once()
+                iql.num_workers = 2
+                with self.assertRaisesRegex(ValueError, "num_workers <= 1"):
+                    run_joint_v2_iql(iql, **runtime)
+
+    def test_harvest_bc_games_across_shard_sizes(self):
+        from kanachan.training.core.test_env import harvest_bc_games
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "validation.bc.tsv.gz"
+            for size in (10, 64):
+                with gzip.open(path, "wt", encoding="utf-8") as fp:
+                    for i in range(615):
+                        for game in range(size):
+                            fp.write(f"g{game}\t{i}\n")
+                    fp.write("tail\t0\n" * 6_000)
+                games = harvest_bc_games(path, max_games=2)
+                self.assertEqual(games, [[f"g{g}\t{i}\n" for i in range(615)] for g in range(2)])
+
     # ------------------------------------------------------------------
     # 1. C++ memory safety, type validation, bounds & B == 0
     # ------------------------------------------------------------------

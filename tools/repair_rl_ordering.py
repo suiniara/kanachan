@@ -30,10 +30,16 @@ dataset manifest.
 from __future__ import annotations
 
 import argparse
+from collections import deque
+from collections.abc import Iterator
+from concurrent.futures import Future, ProcessPoolExecutor
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 import gzip
 import hashlib
+import io
 import json
+import multiprocessing
 import os
 from pathlib import Path
 import tempfile
@@ -49,6 +55,7 @@ NUM_TYPES_OF_ACTIONS = 546
 MAX_NUM_ROUND_SUMMARY = 7
 NUM_TYPES_OF_ROUND_SUMMARY = 29
 MAX_ROWS_PER_TRAJECTORY = 4096
+_BATCH_ROWS = 2048
 _SPARSE_PREFIX_RANGES = (
     (0, 5),
     (5, 7),
@@ -85,10 +92,21 @@ def _open_text_read(path: Path):
     return path.open("rt", encoding="utf-8")
 
 
-def _open_text_write(path: Path, *, compress: bool):
-    if compress:
-        return gzip.open(path, "wt", encoding="utf-8", compresslevel=6)
-    return path.open("wt", encoding="utf-8", newline="\n")
+@contextmanager
+def _open_text_write(path: Path | None, *, compress: bool, compresslevel: int):
+    if path is None:
+        yield None
+    elif compress:
+        # Exclude the random temporary filename and wall clock from the gzip header.
+        with (
+            path.open("wb") as raw,
+            gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0, compresslevel=compresslevel) as gz,
+            io.TextIOWrapper(gz, encoding="utf-8", newline="\n") as fp,
+        ):
+            yield fp
+    else:
+        with path.open("wt", encoding="utf-8", newline="\n") as fp:
+            yield fp
 
 
 def _parse_int_list(raw: str, *, expected_len: int, label: str, loc: str) -> list[int]:
@@ -119,10 +137,10 @@ def _parse_step(cols: list[str], *, orig_index: int, loc: str) -> _DecisionStep:
     uuid = cols[0]
     if not uuid.strip():
         raise ValueError(f"Empty UUID at {loc}.")
-    sp = [int(x) for x in cols[1].split(",")]
-    nu = [int(x) for x in cols[2].split(",")]
-    pr = tuple(int(x) for x in cols[3].split(","))
-    ca = [int(x) for x in cols[4].split(",")]
+    sp = list(map(int, cols[1].split(",")))
+    nu = list(map(int, cols[2].split(",")))
+    pr = tuple(map(int, cols[3].split(",")))
+    ca = list(map(int, cols[4].split(",")))
     if not (10 <= len(sp) <= MAX_NUM_ACTIVE_SPARSE_FEATURES):
         raise ValueError(
             f"Invalid sparse length {len(sp)} (expected 10..{MAX_NUM_ACTIVE_SPARSE_FEATURES}) at {loc}."
@@ -175,7 +193,7 @@ def _parse_step(cols: list[str], *, orig_index: int, loc: str) -> _DecisionStep:
     act = int(cols[5])
     if not 0 <= act < len(ca):
         raise ValueError(f"Illegal action index {act} (len={len(ca)}) at {loc}.")
-    is_own_turn = 1 if any(0 <= c < 221 for c in ca) else 0
+    is_own_turn = int(ca[0] < 221)  # Already validated as nonnegative and strictly ascending.
     return _DecisionStep(
         uuid=uuid,
         seat=seat,
@@ -396,12 +414,115 @@ def repair_rl_game_lines(raw_lines: list[str], *, ctx: str = "game") -> tuple[li
     return out_lines, reordered_pairs
 
 
+_Trajectory = tuple[str, list[str]]
+_Repaired = tuple[str, int, int, str, int, tuple[int, int, int, int]]
+
+
+def _iter_trajectories(input_path: Path) -> Iterator[_Trajectory]:
+    cur_game: list[str] = []
+    trajectory_no = 0
+    with _open_text_read(input_path) as in_fp:
+        for line_no, line in enumerate(in_fp, start=1):
+            if line == "\n":
+                raise ValueError(f"Blank line at {input_path}:{line_no}.")
+            n_tabs = line.count("\t")
+            if n_tabs not in (7, 9, 11):
+                raise ValueError(
+                    f"Expected 8, 10, or 12 columns at {input_path}:{line_no}, got {n_tabs + 1}."
+                )
+            cur_game.append(line)
+            if len(cur_game) > MAX_ROWS_PER_TRAJECTORY:
+                raise ValueError(
+                    f"Observer trajectory exceeded {MAX_ROWS_PER_TRAJECTORY} rows without an "
+                    f"8-column terminal row at {input_path}:{line_no}."
+                )
+            if n_tabs == 7:
+                yield f"{input_path}:traj#{trajectory_no}", cur_game
+                trajectory_no += 1
+                cur_game = []
+    if cur_game:
+        raise ValueError(f"Incomplete RL trajectory at EOF of {input_path} ({len(cur_game)} trailing lines).")
+
+
+def _repair_trajectory(trajectory: _Trajectory, write_output: bool) -> _Repaired:
+    ctx, lines = trajectory
+    repaired, n_rev, uid, seat, scores = _repair_rl_game_lines_with_meta(lines, ctx=ctx)
+    return "".join(repaired) if write_output else "", len(repaired), n_rev, uid, seat, scores
+
+
+def _repair_batch(batch: list[_Trajectory], write_output: bool) -> list[_Repaired | ValueError]:
+    results: list[_Repaired | ValueError] = []
+    for trajectory in batch:
+        try:
+            results.append(_repair_trajectory(trajectory, write_output))
+        except ValueError as exc:
+            # Let the parent check earlier trajectories for duplicate seats first.
+            results.append(exc)
+            break
+    return results
+
+
+def _iter_repaired(
+    trajectories: Iterator[_Trajectory], *, workers: int, write_output: bool,
+) -> Iterator[_Repaired]:
+    if workers == 1:
+        for trajectory in trajectories:
+            yield _repair_trajectory(trajectory, write_output)
+        return
+
+    pending: deque[Future[list[_Repaired | ValueError]]] = deque()
+
+    def consume_first() -> Iterator[_Repaired]:
+        for result in pending.popleft().result():
+            if isinstance(result, ValueError):
+                raise result
+            yield result
+
+    with ProcessPoolExecutor(max_workers=workers, mp_context=multiprocessing.get_context("spawn")) as pool:
+        try:
+            batch: list[_Trajectory] = []
+            batch_rows = 0
+            read_error = None
+            while True:
+                try:
+                    trajectory = next(trajectories, None)
+                except (ValueError, OSError, EOFError) as exc:
+                    # Report a read-ahead failure only after validating the preceding rows.
+                    read_error = exc
+                    break
+                if trajectory is None:
+                    break
+                batch.append(trajectory)
+                batch_rows += len(trajectory[1])
+                if batch_rows >= _BATCH_ROWS:
+                    pending.append(pool.submit(_repair_batch, batch, write_output))
+                    batch = []
+                    batch_rows = 0
+                    if len(pending) >= 2 * workers:
+                        yield from consume_first()
+            if batch:
+                pending.append(pool.submit(_repair_batch, batch, write_output))
+            while pending:
+                yield from consume_first()
+            if read_error is not None:
+                raise read_error
+        finally:
+            for future in pending:
+                future.cancel()
+
+
 def process_rl_file(
     input_path: Path,
     *,
     output_path: Path | None = None,
+    workers: int = 1,
+    compresslevel: int = 3,
 ) -> dict[str, Any]:
     """Audit or repair a full `.rl.tsv(.gz)` file in bounded streaming memory."""
+    if workers < 1:
+        raise ValueError("--workers must be >= 1.")
+    if not 1 <= compresslevel <= 9:
+        raise ValueError("--compresslevel must be in 1..9.")
     in_resolved = Path(input_path).resolve()
     if output_path is not None:
         out_resolved = Path(output_path).resolve()
@@ -417,7 +538,6 @@ def process_rl_file(
     # Compact per-UUID state: blake2b_16(uuid) -> (seat_bitmask, final_scores)
     seen_games: dict[bytes, tuple[int, tuple[int, int, int, int]]] = {}
     tmp_path: Path | None = None
-    out_fp = None
     out_compress = bool(output_path is not None and Path(output_path).suffix == ".gz")
     try:
         if output_path is not None:
@@ -430,64 +550,44 @@ def process_rl_file(
             )
             os.close(fd)
             tmp_path = Path(tmp_str)
-            out_fp = _open_text_write(tmp_path, compress=out_compress)
 
-        cur_game: list[str] = []
-        with _open_text_read(Path(input_path)) as in_fp:
-            for line_no, line in enumerate(in_fp, start=1):
-                stripped = line.rstrip("\r\n")
-                if not stripped:
-                    raise ValueError(f"Blank line at {input_path}:{line_no}.")
-                n_tabs = stripped.count("\t")
-                if n_tabs not in (7, 9, 11):
-                    raise ValueError(
-                        f"Expected 8, 10, or 12 columns at {input_path}:{line_no}, got {n_tabs + 1}."
-                    )
-                cur_game.append(line)
-                if len(cur_game) > MAX_ROWS_PER_TRAJECTORY:
-                    raise ValueError(
-                        f"Observer trajectory exceeded {MAX_ROWS_PER_TRAJECTORY} rows without an "
-                        f"8-column terminal row at {input_path}:{line_no}."
-                    )
-                if n_tabs == 7:
-                    repaired, n_rev, uid, seat, fscores = _repair_rl_game_lines_with_meta(
-                        cur_game, ctx=f"{input_path}:traj#{observer_trajectories}"
-                    )
-                    uid_key = hashlib.blake2b(uid.encode("utf-8"), digest_size=16).digest()
-                    seat_bit = 1 << seat
-                    prev_entry = seen_games.get(uid_key)
-                    if prev_entry is None:
-                        seen_games[uid_key] = (seat_bit, fscores)
-                    else:
-                        prev_mask, prev_scores = prev_entry
-                        if prev_mask & seat_bit:
-                            raise ValueError(
-                                f"{input_path}: Duplicate terminal trajectory for (uuid={uid!r}, seat={seat})."
-                            )
-                        if prev_scores != fscores:
-                            raise ValueError(
-                                f"{input_path}: Conflicting final game scores across seats for uuid={uid!r}: "
-                                f"{prev_scores} != {fscores}."
-                            )
-                        seen_games[uid_key] = (prev_mask | seat_bit, prev_scores)
+        with (
+            _open_text_write(tmp_path, compress=out_compress, compresslevel=compresslevel) as out_fp,
+            closing(_iter_trajectories(Path(input_path))) as trajectories,
+            closing(_iter_repaired(trajectories, workers=workers, write_output=out_fp is not None)) as results,
+        ):
+            for repaired, n_rows, n_rev, uid, seat, fscores in results:
+                uid_key = hashlib.blake2b(uid.encode("utf-8"), digest_size=16).digest()
+                seat_bit = 1 << seat
+                prev_entry = seen_games.get(uid_key)
+                if prev_entry is None:
+                    seen_games[uid_key] = (seat_bit, fscores)
+                else:
+                    prev_mask, prev_scores = prev_entry
+                    if prev_mask & seat_bit:
+                        raise ValueError(
+                            f"{input_path}: Duplicate terminal trajectory for (uuid={uid!r}, seat={seat})."
+                        )
+                    if prev_scores != fscores:
+                        raise ValueError(
+                            f"{input_path}: Conflicting final game scores across seats for uuid={uid!r}: "
+                            f"{prev_scores} != {fscores}."
+                        )
+                    seen_games[uid_key] = (prev_mask | seat_bit, prev_scores)
 
-                    observer_trajectories += 1
-                    rows += len(repaired)
-                    if n_rev > 0:
-                        affected_trajectories += 1
-                        reordered_pairs += n_rev
-                    if out_fp is not None:
-                        out_fp.writelines(repaired)
-                    cur_game.clear()
-        if cur_game:
-            raise ValueError(f"Incomplete RL trajectory at EOF of {input_path} ({len(cur_game)} trailing lines).")
+                observer_trajectories += 1
+                rows += n_rows
+                if n_rev > 0:
+                    affected_trajectories += 1
+                    reordered_pairs += n_rev
+                if out_fp is not None:
+                    out_fp.write(repaired)
+
         if observer_trajectories == 0 or rows == 0:
             raise ValueError(f"Empty RL input file (0 observer trajectories): {input_path}.")
 
-        if out_fp is not None:
-            out_fp.close()
-            out_fp = None
-            assert tmp_path is not None and output_path is not None
+        if tmp_path is not None:
+            assert output_path is not None
             if out_compress:
                 with tmp_path.open("rb") as chk_fp:
                     magic = chk_fp.read(2)
@@ -497,8 +597,6 @@ def process_rl_file(
                     )
             tmp_path.replace(output_path)
     except BaseException:
-        if out_fp is not None:
-            out_fp.close()
         if tmp_path is not None:
             tmp_path.unlink(missing_ok=True)
         raise
@@ -527,14 +625,20 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--input", type=Path, required=True, help="Input .rl.tsv or .rl.tsv.gz file.")
     parser.add_argument("--output", type=Path, default=None, help="Output repaired .rl.tsv(.gz) path.")
     parser.add_argument("--check-only", action="store_true", help="Audit only; exit 1 if any reversed ordering is found.")
+    parser.add_argument("--workers", type=int, default=1, help="Trajectory validation/repair processes (default 1).")
+    parser.add_argument("--compresslevel", type=int, choices=range(1, 10), default=3, help="Gzip level (default 3).")
     args = parser.parse_args(argv)
+    if args.workers < 1:
+        parser.error("--workers must be >= 1.")
 
     if args.check_only and args.output is not None:
         raise ValueError("--check-only cannot be combined with --output.")
     if not args.check_only and args.output is None:
         raise ValueError("Pass either --check-only or --output <path>.")
 
-    report = process_rl_file(args.input, output_path=(None if args.check_only else args.output))
+    report = process_rl_file(
+        args.input, output_path=args.output, workers=args.workers, compresslevel=args.compresslevel,
+    )
     print(json.dumps(report, indent=2, sort_keys=True))
     if args.check_only and report["reordered_pairs"] > 0:
         return 1

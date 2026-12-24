@@ -140,6 +140,11 @@ def _parse_int_csv(raw: str, field_name: str, ctx: str) -> list[int]:
     if not raw or not raw.strip():
         raise ValueError(f"{ctx}: Empty {field_name} field.")
     tokens = raw.split(",")
+    try:
+        return list(map(int, tokens))
+    except ValueError:
+        # Retain the original whitespace handling and token-specific diagnostics.
+        pass
     out: list[int] = []
     for tok in tokens:
         t = tok.strip()
@@ -155,9 +160,8 @@ def _parse_int_csv(raw: str, field_name: str, ctx: str) -> list[int]:
 _SCORE_BOUND = 10_000_000
 
 
-def _extract_best_effort_round_ctx(raw_line: str, line_no: int | None) -> str:
+def _extract_best_effort_round_ctx(parts: list[str], line_no: int | None) -> str:
     prefix = f"line {line_no}" if line_no is not None else "BC line"
-    parts = raw_line.rstrip("\r\n").split("\t")
     uuid_s = parts[0].strip() if parts and parts[0].strip() else "<missing>"
     round_s = "<unknown>"
     try:
@@ -193,11 +197,11 @@ def _parse_bc_line_full(
 ]:
     """Parse one source-v3 BC line (8 cols) or 6-col unlabeled row, returning summary metadata."""
     stripped = line.rstrip("\r\n")
-    ctx = _extract_best_effort_round_ctx(line, line_no)
+    parts = stripped.split("\t")
+    ctx = _extract_best_effort_round_ctx(parts, line_no)
     line_prefix = f"line {line_no}" if line_no is not None else "BC line"
     if not stripped:
         raise ValueError(f"{ctx}: Blank line in BC source.")
-    parts = stripped.split("\t")
     if len(parts) not in (6, 8):
         raise ValueError(
             f"{ctx}: Expected 8 columns (source-v3) or 6 columns (unlabeled action-only), got {len(parts)}."
@@ -335,7 +339,8 @@ def _order_and_validate_prefix_steps(
         key=lambda u: (int(pr_lens_arr[u]), -int(left_arr[u]), int(is_own_arr[u]), u),
     )
 
-    ev_lens = feats["v2_event_len"]
+    # Adjacent pairs reuse each length. Avoid two scalar tensor reads per comparison.
+    ev_lens = feats["v2_event_len"].tolist() if check_v2_events else []
     v2_events = feats["v2_events"]
     for pos in range(1, len(order)):
         prev_u = order[pos - 1]
@@ -362,8 +367,8 @@ def _order_and_validate_prefix_steps(
             )
 
         if check_v2_events:
-            prev_ev_len = int(ev_lens[prev_u].item())
-            u_ev_len = int(ev_lens[u].item())
+            prev_ev_len = int(ev_lens[prev_u])
+            u_ev_len = int(ev_lens[u])
             if u_ev_len < prev_ev_len or not torch.equal(
                 v2_events[prev_u, :prev_ev_len], v2_events[u, :prev_ev_len]
             ):
@@ -453,7 +458,6 @@ def _validate_games_completeness(
 
         # Validate trailing decision steps & structural encoding against round_summary
         rs_raw: tuple[int, ...] = info["rs_raw"]
-        seat_actions_at_max: dict[int, set[int]] = info["seat_actions_at_max"]
         if not rs_raw:
             raise ValueError(f"{r_ctx}: Empty round_summary.")
         if rs_raw[0] <= 15:
@@ -485,10 +489,12 @@ def _validate_games_completeness(
                     expected_acts = {543 + rel_loser - 1}
                 else:
                     raise ValueError(f"{r_ctx}: Mixed win and non-win round_summary codes: {rs_raw}.")
-                if not (seat_actions_at_max.get(winner, set()) & expected_acts):
+                # All longest histories equal max_pr after the cross-seat prefix check.
+                winning_actions = seat_pr_actions.get((winner, max_pr), set())
+                if not (winning_actions & expected_acts):
                     raise ValueError(
                         f"{r_ctx}: Incomplete win round (missing winning decision {sorted(expected_acts)} "
-                        f"for seat {winner}, round_summary={rs_raw}, observed={sorted(seat_actions_at_max.get(winner, set()))})."
+                        f"for seat {winner}, round_summary={rs_raw}, observed={sorted(winning_actions)})."
                     )
         elif 16 <= rs_raw[0] <= 27:
             if not (4 <= len(rs_raw) <= 7) or any(not (16 <= c <= 27) for c in rs_raw):
@@ -615,33 +621,17 @@ def _validate_and_stage_bc_lines(
     derive_full_v2: bool = True,
 ) -> tuple[list[Any], bool | None, int]:
     """Parse, isolate by UUID, validate completeness, order steps, and build BC round items."""
-    raw_groups: list[
-        tuple[
-            tuple[Any, ...],
-            list[tuple[list[int], list[int], list[int], list[int], int, int, tuple[int, ...], int]],
-        ]
-    ] = []
-    index_by_key: dict[tuple[Any, ...], int] = {}
+    # Dict insertion order preserves the first appearance of each observer round.
+    raw_groups: dict[
+        tuple[Any, ...],
+        list[tuple[list[int], list[int], list[int], list[int], int, int]],
+    ] = {}
     first_line_by_key: dict[tuple[Any, ...], int] = {}
     scores_by_game: dict[str, tuple[int, int, int, int] | None] = {}
     game_meta: dict[str, tuple[int, int]] = {}
     seen_labeled: bool | None = None
 
     phys_rounds: dict[tuple[str, int, int, int], dict[str, Any]] = {}
-    parsed_rows: list[
-        tuple[
-            tuple[Any, ...],
-            list[int],
-            list[int],
-            list[int],
-            list[int],
-            int,
-            tuple[int, int, int, int] | None,
-            tuple[int, ...] | None,
-            tuple[int, ...] | None,
-            int,
-        ]
-    ] = []
 
     for line_no, line in line_iter:
         uuid, sp, nu, pr, ca, act, final_scores, rs_raw, res_raw, pr_len = _parse_bc_line_full(
@@ -692,7 +682,6 @@ def _validate_and_stage_bc_lines(
                     "all_prs": [],
                     "seat_prs": {},
                     "seat_pr_actions": {},
-                    "seat_actions_at_max": {},
                     "min_left": sp[9] - 82,
                     "init_nu": tuple(nu) if pr_len == 1 else None,
                     "table_sum_ok": step_table_ok,
@@ -722,71 +711,45 @@ def _validate_and_stage_bc_lines(
             pinfo["min_left"] = min(int(pinfo["min_left"]), int(sp[9] - 82))
 
         key = (uuid, sp[SEAT_INDEX], sp[7], sp[8], nu[0])
-        idx = index_by_key.get(key)
-        if idx is None:
-            idx = len(index_by_key)
-            index_by_key[key] = idx
+        steps = raw_groups.get(key)
+        if steps is None:
+            steps = raw_groups[key] = []
             first_line_by_key[key] = int(line_no)
-            raw_groups.append((key, []))
-        parsed_rows.append((key, sp, nu, pr, ca, act, final_scores, rs_raw, res_raw, pr_len))
+        steps.append((sp, nu, pr, ca, act, pr_len))
 
-    if not parsed_rows:
+    if not raw_groups:
         return [], seen_labeled, 0
     if not allow_incomplete and seen_labeled is False:
-        first_ctx = _format_round_key_ctx(parsed_rows[0][0])
+        first_ctx = _format_round_key_ctx(next(iter(raw_groups)))
         raise ValueError(
             f"{first_ctx}: Complete game/round reconstruction requires 8-column source-v3 rows "
             "with round_summary and results."
         )
 
-    if phys_rounds:
-        max_len_by_phys = {
-            pk: max(len(x) for x in pinfo["all_prs"]) for pk, pinfo in phys_rounds.items()
-        }
-        for key, sp, nu, pr, ca, act, _fs, rs_raw, _rr, pr_len in parsed_rows:
-            if rs_raw is None:
-                continue
-            pk = (key[0], sp[7] - 75, sp[8] - 78, nu[0])
-            if pr_len == max_len_by_phys[pk]:
-                seat = sp[SEAT_INDEX] - SEAT_OFFSET
-                phys_rounds[pk]["seat_actions_at_max"].setdefault(seat, set()).add(ca[act])
-
     if not allow_incomplete:
         _validate_games_completeness(game_meta, phys_rounds)
+    phys_rounds.clear()
 
-    labeled_idx = [i for i, r in enumerate(parsed_rows) if r[6] is not None]
-    computed_ranks: dict[int, int] = {}
-    if labeled_idx:
-        scores_t = torch.tensor([parsed_rows[i][6] for i in labeled_idx], dtype=torch.int64)
-        ranks_t = scores_to_ranks(scores_t)
-        seats_t = torch.tensor(
-            [parsed_rows[i][1][SEAT_INDEX] - SEAT_OFFSET for i in labeled_idx],
-            dtype=torch.long,
-        )
-        own_ranks = ranks_t.gather(1, seats_t.unsqueeze(1)).squeeze(1).tolist()
-        for row_idx, rnk in zip(labeled_idx, own_ranks, strict=True):
-            computed_ranks[row_idx] = int(rnk)
-
-    for row_idx, (key, sp, nu, pr, ca, act, _fs, rs_raw, _rr, pr_len) in enumerate(parsed_rows):
-        g_idx = index_by_key[key]
-        final_rank = computed_ranks.get(row_idx, -1)
-        raw_groups[g_idx][1].append((sp, nu, pr, ca, act, final_rank, rs_raw or (), pr_len))
+    # Scores and labeling have already been checked for consistency across all rows.
+    ranks_by_game: dict[str, list[int]] = {}
+    if seen_labeled:
+        scores_t = torch.tensor(list(scores_by_game.values()), dtype=torch.int64)
+        ranks_by_game = dict(zip(scores_by_game, scores_to_ranks(scores_t).tolist(), strict=True))
 
     staged: list[tuple[Any, ...]] = []
     obs_step_totals: dict[tuple[str, int], int] = {}
-    for key, steps in raw_groups:
+    weights = validate_reward_weights(reward_weights)
+    for key, steps in raw_groups.items():
         sp_t = torch.tensor([s[0] for s in steps], dtype=torch.int32)
         nu_t = torch.tensor([s[1] for s in steps], dtype=torch.int32)
         pr_t = torch.tensor([s[2] for s in steps], dtype=torch.int32)
         ca_t = torch.tensor([s[3] for s in steps], dtype=torch.int32)
         act_t = torch.tensor([s[4] for s in steps], dtype=torch.long)
-        rk_vals = [s[5] for s in steps]
-        pr_lens_raw = [s[7] for s in steps]
 
         feats = derive_structured_v2_batch(
             sp_t, nu_t, pr_t, ca_t,
             enable_early_shape_hint=enable_early_shape_hint,
-            reward_weights=validate_reward_weights(reward_weights),
+            reward_weights=weights,
             include_room_level=False,
         )
         order = _order_and_validate_prefix_steps(sp_t, nu_t, pr_t, ca_t, feats, ctx=key)
@@ -794,16 +757,13 @@ def _validate_and_stage_bc_lines(
         ev_lens = feats["v2_event_len"]
         last_i = order[-1]
         l_r = int(ev_lens[last_i].item())
-        rk_sub = [rk_vals[i] for i in order]
-        has_lab = [r >= 0 for r in rk_sub]
-        if any(has_lab) and not all(has_lab):
-            raise ValueError(f"{_format_round_key_ctx(key)}: Round group mixes labeled and unlabeled steps.")
         obs_key = (str(key[0]), int(key[1]))
+        final_rank = ranks_by_game[obs_key[0]][obs_key[1] - SEAT_OFFSET] if seen_labeled else None
         obs_step_totals[obs_key] = obs_step_totals.get(obs_key, 0) + int(sub_idx.numel())
 
         if derive_full_v2:
             r_events = feats["v2_events"][last_i, :l_r].clone()
-            rk_t = torch.tensor(rk_sub, dtype=torch.long) if all(has_lab) else None
+            rk_t = torch.full((len(order),), final_rank, dtype=torch.long) if final_rank is not None else None
             staged.append(
                 (
                     obs_key,
@@ -840,9 +800,9 @@ def _validate_and_stage_bc_lines(
                         "pr_t": pr_t[sub_idx],
                         "ca_t": ca_t[sub_idx],
                         "act_t": act_t[sub_idx],
-                        "pr_lens": [int(pr_lens_raw[i]) for i in order],
+                        "pr_lens": [steps[i][5] for i in order],
                         "num_steps": int(sub_idx.numel()),
-                        "final_rank": int(rk_sub[0]) if all(has_lab) else None,
+                        "final_rank": final_rank,
                         "observer_total_steps": 0,
                         "first_line_no": int(first_line_by_key[key]),
                     },

@@ -193,7 +193,8 @@ def run_joint_v2_iql(
         raise ValueError(
             "v2_joint uses a single shared gradient clip norm; set v_max_gradient_norm == q_max_gradient_norm."
         )
-    if config.num_workers is not None and int(config.num_workers) > 1:
+    num_workers = getattr(config, "num_workers", None)
+    if num_workers is not None and int(num_workers) > 1:
         raise ValueError(
             "v2_joint streaming reader supports num_workers <= 1 (single background thread)."
         )

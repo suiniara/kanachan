@@ -59,6 +59,7 @@ from kanachan.training.core.dataset_fingerprint import (
 )
 from kanachan.training.core.optimizers import adamw_parameter_groups
 from kanachan.training.core.test_env import (
+    harvest_bc_games,
     STRICT_ACCEPTANCE_ENV_VAR,
     VAL_BC_ENV_VAR,
     require_or_skip_real_data,
@@ -1517,17 +1518,7 @@ class TestProductionEntrypointsAndGRPIntegrity(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            # Extract first complete games without truncation
-            by_u: dict[str, list[str]] = {}
-            last_i: dict[str, int] = {}
-            with gzip.open(val_bc, "rt", encoding="utf-8") as fp:
-                for i, line in enumerate(fp):
-                    if i >= 20000:
-                        break
-                    u = line.split("\t", 1)[0]
-                    by_u.setdefault(u, []).append(line)
-                    last_i[u] = i
-            comp_games = [lns for u, lns in by_u.items() if last_i[u] < 15000 and len(lns) >= 60][:12]
+            comp_games = harvest_bc_games(val_bc, max_games=12, min_rows=60)
             self.assertGreaterEqual(len(comp_games), 8)
             comp = [ln for g_lns in comp_games for ln in g_lns]
             bc_sub = root / "real_bc.tsv.gz"

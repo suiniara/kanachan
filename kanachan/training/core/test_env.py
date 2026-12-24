@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import gzip
+from itertools import islice
 import os
 from pathlib import Path
 import unittest
@@ -93,6 +95,31 @@ def require_or_skip_real_data(
     return path
 
 
+def harvest_bc_games(path: Path, *, max_games: int, min_rows: int = 80) -> list[list[str]]:
+    """Sample whole UUID groups from BC files shuffled within variable-size shards."""
+    by_uuid: dict[str, list[str]] = {}
+    last_seen: dict[str, int] = {}
+    # Keep a safety tail until EOF. The consuming tests strictly parse the sample.
+    tail = 5_000
+    with gzip.open(path, "rt", encoding="utf-8") as fp:
+        scanned = 0
+        for frontier in range(tail, 120_001, tail):
+            for line in islice(fp, tail):
+                scanned += 1
+                uuid = line.split("\t", 1)[0]
+                by_uuid.setdefault(uuid, []).append(line)
+                last_seen[uuid] = scanned
+            eof = scanned < frontier
+            cutoff = scanned if eof else scanned - tail
+            games = [
+                rows for uuid, rows in by_uuid.items()
+                if last_seen[uuid] <= cutoff and len(rows) >= min_rows
+            ]
+            if eof or len(games) >= max_games:
+                break
+    return games[:max_games]
+
+
 def require_or_skip_cuda(
     case: unittest.TestCase,
     *,
@@ -135,6 +162,7 @@ __all__ = [
     "STRICT_ACCEPTANCE_ENV_VAR",
     "VAL_BC_ENV_VAR",
     "VAL_RL_ENV_VAR",
+    "harvest_bc_games",
     "is_cuda_skipped",
     "is_distributed_test_enabled",
     "is_strict_acceptance",

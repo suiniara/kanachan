@@ -58,6 +58,7 @@ from kanachan.training.core.bc.data_iterator import DataIterator as CoreBCDataIt
 from kanachan.training.core.optimizers import adamw_parameter_groups
 from kanachan.training.core.ranking import scores_to_ranks
 from kanachan.training.core.test_env import (
+    harvest_bc_games,
     is_cuda_skipped,
     preferred_test_device,
     require_or_skip_cuda,
@@ -339,29 +340,6 @@ def _ddp_numerical_worker(rank: int, store_uri: str, tmp_dir: str) -> None:
         dist.barrier()
     finally:
         dist.destroy_process_group()
-
-
-def _extract_complete_games(val_path: Path, max_games: int = 3, max_scan_lines: int = 20000) -> list[str]:
-    """Extract complete game records from validation.bc.tsv.gz without mid-game truncation."""
-    by_uuid: dict[str, list[str]] = {}
-    last_seen: dict[str, int] = {}
-    with gzip.open(val_path, "rt", encoding="utf-8") as fp:
-        for i, line in enumerate(fp):
-            if i >= max_scan_lines:
-                break
-            u = line.split("\t", 1)[0]
-            by_uuid.setdefault(u, []).append(line)
-            last_seen[u] = i
-    out: list[str] = []
-    picked = 0
-    cutoff = max_scan_lines - 5000
-    for u, lines in by_uuid.items():
-        if last_seen[u] < cutoff and len(lines) >= 80:
-            out.extend(lines)
-            picked += 1
-            if picked >= max_games:
-                break
-    return out
 
 
 class TestPreUpdateNumericalSafety(unittest.TestCase):
@@ -1088,15 +1066,11 @@ class TestCompleteRoundTrajectoryReconstruction(unittest.TestCase):
         val_path = require_or_skip_real_data(
             self, "bc", context="strict complete-game reconstruction & corruption test"
         )
-        lines = _extract_complete_games(val_path, max_games=3, max_scan_lines=25000)
+        games = harvest_bc_games(val_path, max_games=3)
+        lines = [line for game in games for line in game]
         self.assertGreater(len(lines), 150)
-
-        # Parse individual UUID groups so we can isolate 1 complete game cleanly for adversarial edits
-        by_u: dict[str, list[str]] = {}
-        for ln in lines:
-            by_u.setdefault(ln.split("\t", 1)[0], []).append(ln)
-        one_uuid = next(iter(by_u))
-        game_lines = list(by_u[one_uuid])
+        game_lines = games[0]
+        one_uuid = game_lines[0].split("\t", 1)[0]
 
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

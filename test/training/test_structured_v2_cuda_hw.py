@@ -36,6 +36,7 @@ from kanachan.training.bc.trajectory_v2 import (
 )
 from kanachan.training.core.optimizers import adamw_parameter_groups
 from kanachan.training.core.test_env import (
+    harvest_bc_games,
     require_or_skip_cuda,
     require_or_skip_real_data,
 )
@@ -47,27 +48,6 @@ from kanachan.training.iql.joint_v2 import (
     train_joint_iql_batches,
 )
 from kanachan.training.iql.streaming_v2 import StreamingIQLDataset
-
-
-def _extract_complete_games_subset(src: Path, *, max_games: int, max_scan: int = 30000) -> list[str]:
-    by_u: dict[str, list[str]] = {}
-    last_i: dict[str, int] = {}
-    with gzip.open(src, "rt", encoding="utf-8") as fp:
-        for i, line in enumerate(fp):
-            if i >= max_scan:
-                break
-            u = line.split("\t", 1)[0]
-            by_u.setdefault(u, []).append(line)
-            last_i[u] = i
-    out: list[str] = []
-    picked = 0
-    for u, lines in by_u.items():
-        if last_i[u] < max_scan - 4000 and len(lines) >= 60:
-            out.extend(lines)
-            picked += 1
-            if picked >= max_games:
-                break
-    return out
 
 
 class TestStructuredV2CudaHardware(unittest.TestCase):
@@ -244,7 +224,8 @@ class TestStructuredV2CudaHardware(unittest.TestCase):
         val_bc = require_or_skip_real_data(self, "bc", context="CUDA real-data BC streaming")
         val_rl = require_or_skip_real_data(self, "rl", context="CUDA real-data IQL streaming")
 
-        bc_lines = _extract_complete_games_subset(val_bc, max_games=3, max_scan=25000)
+        games = harvest_bc_games(val_bc, max_games=3, min_rows=60)
+        bc_lines = [line for game in games for line in game]
         self.assertGreater(len(bc_lines), 100)
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

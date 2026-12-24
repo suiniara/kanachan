@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import Future, ProcessPoolExecutor
 import contextlib
+from functools import lru_cache, partial
 import gzip
 import hashlib
 import heapq
 import json
 import math
+import multiprocessing
 import operator
 import os
 import queue
@@ -112,6 +115,7 @@ UINT32_MAX: int = 0xFFFF_FFFF  # 4,294,967,295
 MAX_BC_ROUND_ID: int = UINT32_MAX
 MAX_BC_ROUNDS: int = UINT32_MAX
 _SENTINEL = object()
+_SPOOL_MP_MIN_BYTES = 512 * 1024
 
 
 def _validate_bc_round_capacity(count: Any, *, context: str = "num_rounds") -> int:
@@ -208,6 +212,8 @@ def _spool_lines_to_buckets(
     bucket_paths = [bucket_dir / f"{prefix}_d{depth}_b{i:04d}.tmp" for i in range(num_buckets)]
     buffers: list[list[str]] = [[] for _ in range(num_buckets)]
     buf_bytes: list[int] = [0] * num_buckets
+    # Shuffled rows of a shard repeatedly visit the same small set of UUIDs.
+    bucket_for = lru_cache(maxsize=4096)(partial(_uuid_bucket, num_buckets=num_buckets, depth=depth))
 
     for line_no, raw_line in lines_with_ids:
         stripped = raw_line.rstrip("\r\n")
@@ -217,7 +223,7 @@ def _spool_lines_to_buckets(
         uuid = stripped[:tab_pos].strip() if tab_pos != -1 else ""
         if not uuid:
             raise ValueError(f"line {line_no}: Missing or empty game UUID before first tab.")
-        b_idx = _uuid_bucket(uuid, num_buckets, depth=depth)
+        b_idx = bucket_for(uuid)
         entry = f"{line_no}\t{stripped}\n"
         buffers[b_idx].append(entry)
         buf_bytes[b_idx] += len(entry)
@@ -289,23 +295,11 @@ def _pack_round_record(rec: dict[str, Any]) -> bytes:
     full_pr_len = int(pr_lens[-1])
     full_pr = pr_t[-1, :full_pr_len].numpy().astype(np.uint16, copy=False)
 
-    sp_lens: list[int] = []
-    sp_vals: list[np.ndarray] = []
-    ca_lens: list[int] = []
-    ca_vals: list[np.ndarray] = []
-    for t in range(t_steps):
-        sp_row = sp_t[t].numpy()
-        valid_sp = sp_row[sp_row != NUM_TYPES_OF_SPARSE_FEATURES]
-        sp_lens.append(int(valid_sp.shape[0]))
-        sp_vals.append(valid_sp.astype(np.uint16, copy=False))
-
-        ca_row = ca_t[t].numpy()
-        valid_ca = ca_row[ca_row != PAD_ACTION_ID]
-        ca_lens.append(int(valid_ca.shape[0]))
-        ca_vals.append(valid_ca.astype(np.uint16, copy=False))
-
-    sp_concat = np.concatenate(sp_vals) if sp_vals else np.empty((0,), dtype=np.uint16)
-    ca_concat = np.concatenate(ca_vals) if ca_vals else np.empty((0,), dtype=np.uint16)
+    # Boolean indexing flattens in row order, including for non-contiguous views.
+    sp = sp_t.numpy()
+    ca = ca_t.numpy()
+    sp_mask = sp != NUM_TYPES_OF_SPARSE_FEATURES
+    ca_mask = ca != PAD_ACTION_ID
     uuid_bytes = str(rec["uuid"]).encode("utf-8")
 
     hdr = _REC_HDR_STRUCT.pack(
@@ -318,17 +312,66 @@ def _pack_round_record(rec: dict[str, Any]) -> bytes:
     )
     parts = [
         hdr,
-        np.asarray(sp_lens, dtype=np.uint8).tobytes(),
-        sp_concat.tobytes(),
+        sp_mask.sum(axis=1, dtype=np.uint8).tobytes(),
+        sp[sp_mask].astype(np.uint16, copy=False).tobytes(),
         nu_t.numpy().astype(np.int32, copy=False).tobytes(),
         np.asarray(pr_lens, dtype=np.uint16).tobytes(),
         full_pr.tobytes(),
-        np.asarray(ca_lens, dtype=np.uint8).tobytes(),
-        ca_concat.tobytes(),
+        ca_mask.sum(axis=1, dtype=np.uint8).tobytes(),
+        ca[ca_mask].astype(np.uint16, copy=False).tobytes(),
         act_t.numpy().astype(np.uint8, copy=False).tobytes(),
         uuid_bytes,
     ]
     return b"".join(parts)
+
+
+_PackedLeaf = tuple[bytearray, bytearray, bool | None, int]
+
+
+def _init_spool_worker() -> None:
+    # Avoid starting a full intra-op thread pool in each spawned process.
+    torch.set_num_threads(1)
+
+
+def _stage_and_pack_leaf_bucket(
+    leaf_path: Path,
+    *,
+    allow_unlabeled: bool,
+    allow_incomplete: bool,
+    enable_early_shape_hint: bool,
+    reward_weights: Sequence[float],
+) -> _PackedLeaf:
+    """Keep parsed tensors in the worker and encode offsets relative to this leaf."""
+    from kanachan.training.bc.trajectory_v2 import _validate_and_stage_bc_lines
+
+    with leaf_path.open("r", encoding="utf-8") as fp:
+        lines = (line.split("\t", 1) for line in fp)
+        records, labeled, games = _validate_and_stage_bc_lines(
+            ((int(line_no), raw) for line_no, raw in lines),
+            allow_unlabeled=allow_unlabeled,
+            allow_incomplete=allow_incomplete,
+            enable_early_shape_hint=enable_early_shape_hint,
+            reward_weights=reward_weights,
+            derive_full_v2=False,
+        )
+
+    packed = bytearray()
+    index = bytearray()
+    for rec in records:
+        raw_rec = _pack_round_record(rec)
+        index.extend(struct.pack("<Q", int(rec["first_line_no"])))
+        index.extend(_INDEX_STRUCT.pack(
+            len(packed),
+            len(raw_rec),
+            int(rec["round_event_len"]),
+            int(rec["observer_total_steps"]),
+            int(rec["num_steps"]),
+            int(rec["final_rank"]) if rec["final_rank"] is not None else -1,
+            int(rec["observer_seat"]),
+        ))
+        index.extend(hashlib.sha256(raw_rec).digest())
+        packed.extend(raw_rec)
+    return packed, index, labeled, games
 
 
 def _unpack_round_record(
@@ -1770,8 +1813,6 @@ class SpoolingRoundBCDataSource:
             self._set_cache_dir(published)
 
     def _build_disk_cache_files(self) -> None:
-        from kanachan.training.bc.trajectory_v2 import _validate_and_stage_bc_lines
-
         import uuid as _uuid
 
         pid = os.getpid()
@@ -1815,67 +1856,51 @@ class SpoolingRoundBCDataSource:
                     depth=0,
                 )
 
-            def _stage_leaf_bucket(leaf_path: Path) -> tuple[Path, list[Any], bool | None, int]:
-                def _leaf_lines() -> Iterable[tuple[int, str]]:
-                    with leaf_path.open("r", encoding="utf-8") as lfp:
-                        for line in lfp:
-                            tab = line.find("\t")
-                            yield int(line[:tab]), line[tab + 1 :]
+            stage = partial(
+                _stage_and_pack_leaf_bucket,
+                allow_unlabeled=self.allow_unlabeled,
+                allow_incomplete=self.allow_incomplete,
+                enable_early_shape_hint=self.enable_early_shape_hint,
+                reward_weights=self.reward_weights,
+            )
 
-                with contextlib.closing(_leaf_lines()) as leaf_lines_it:
-                    records, bucket_labeled, bucket_games = _validate_and_stage_bc_lines(
-                        leaf_lines_it,
-                        allow_unlabeled=self.allow_unlabeled,
-                        allow_incomplete=self.allow_incomplete,
-                        enable_early_shape_hint=self.enable_early_shape_hint,
-                        reward_weights=self.reward_weights,
-                        derive_full_v2=False,
-                    )
-                return leaf_path, records, bucket_labeled, int(bucket_games)
-
-            def _iter_staged_leaves(leaf_iter: Iterator[Path]) -> Iterator[tuple[Path, list[Any], bool | None, int]]:
-                if self.spool_workers <= 1:
-                    for lp in leaf_iter:
-                        yield _stage_leaf_bucket(lp)
+            def _iter_staged_leaves(leaf_iter: Iterator[Path]) -> Iterator[tuple[Path, _PackedLeaf]]:
+                if self.spool_workers == 1 or sum(p.stat().st_size for p in top_buckets) < _SPOOL_MP_MIN_BYTES:
+                    for path in leaf_iter:
+                        yield path, stage(path)
                     return
-                from collections import deque
-                from concurrent.futures import ThreadPoolExecutor
 
-                max_in_flight = int(self.spool_workers)
-                # Permit one oversized leaf only when the queue is empty.
-                max_in_flight_bytes = self.max_bucket_bytes
-                in_flight: deque[tuple[Any, int]] = deque()
+                in_flight: deque[tuple[Path, int, Future[_PackedLeaf]]] = deque()
                 in_flight_bytes = 0
-                exhausted = False
-                pending_lp: Path | None = None
-                with ThreadPoolExecutor(max_workers=max_in_flight, thread_name_prefix="bc-spool") as pool:
+                # max_bucket_bytes limits one leaf. Allow one normal leaf per worker.
+                max_in_flight_bytes = self.spool_workers * self.max_bucket_bytes
+                with ProcessPoolExecutor(
+                    max_workers=self.spool_workers,
+                    mp_context=multiprocessing.get_context("spawn"),
+                    initializer=_init_spool_worker,
+                ) as pool:
                     try:
-                        while True:
-                            while not exhausted and len(in_flight) < max_in_flight:
-                                nxt_lp = pending_lp if pending_lp is not None else next(leaf_iter, None)
-                                pending_lp = None
-                                if nxt_lp is None:
-                                    exhausted = True
-                                    break
-                                leaf_sz = nxt_lp.stat().st_size if nxt_lp.exists() else 0
-                                if in_flight and (in_flight_bytes + leaf_sz) > max_in_flight_bytes:
-                                    pending_lp = nxt_lp
-                                    break
-                                in_flight.append((pool.submit(_stage_leaf_bucket, nxt_lp), leaf_sz))
-                                in_flight_bytes += leaf_sz
-                            if not in_flight:
-                                break
-                            # Consume strictly in original leaf_iter order for bit-exact determinism.
-                            fut, fsz = in_flight.popleft()
-                            in_flight_bytes -= fsz
-                            yield fut.result()
-                            del fut
+                        for path in leaf_iter:
+                            size = path.stat().st_size
+                            # A leaf exceeding the entire budget must run alone.
+                            while in_flight and (
+                                len(in_flight) >= self.spool_workers
+                                or in_flight_bytes + size > max_in_flight_bytes
+                            ):
+                                first, first_size, future = in_flight.popleft()
+                                in_flight_bytes -= first_size
+                                yield first, future.result()
+                                del future
+                            in_flight.append((path, size, pool.submit(stage, path)))
+                            in_flight_bytes += size
+                        while in_flight:
+                            first, _, future = in_flight.popleft()
+                            yield first, future.result()
+                            del future
                     finally:
-                        for fut, _ in in_flight:
-                            fut.cancel()
+                        for _, _, future in in_flight:
+                            future.cancel()
 
-            unsorted_buf: list[bytes] = []
-            unsorted_bytes = 0
             with (
                 tmp_rounds.open("wb") as r_fp,
                 tmp_unsorted_idx.open("wb") as uidx_fp,
@@ -1886,8 +1911,9 @@ class SpoolingRoundBCDataSource:
                         max_bucket_bytes=self.max_bucket_bytes,
                     )
                 ) as leaf_iter,
+                contextlib.closing(_iter_staged_leaves(leaf_iter)) as leaves,
             ):
-                for leaf_path, records, bucket_labeled, bucket_games in _iter_staged_leaves(leaf_iter):
+                for leaf_path, (packed, index, bucket_labeled, bucket_games) in leaves:
                     leaf_path.unlink(missing_ok=True)
                     if bucket_labeled is not None:
                         if seen_labeled_global is None:
@@ -1898,33 +1924,13 @@ class SpoolingRoundBCDataSource:
                             )
                     num_games_total += int(bucket_games)
 
-                    for rec in records:
-                        raw_rec = _pack_round_record(rec)
-                        rec_len = len(raw_rec)
-                        r_fp.write(raw_rec)
-                        rds_hasher.update(raw_rec)
-                        rec_sha = hashlib.sha256(raw_rec).digest()
-                        idx_entry = _INDEX_STRUCT.pack(
-                            offset,
-                            rec_len,
-                            int(rec["round_event_len"]),
-                            int(rec["observer_total_steps"]),
-                            int(rec.get("num_steps", rec["sp_t"].shape[0])),
-                            int(rec["final_rank"]) if rec["final_rank"] is not None else -1,
-                            int(rec["observer_seat"]),
-                        )
-                        row_bytes = struct.pack("<Q", int(rec["first_line_no"])) + idx_entry + rec_sha
-                        unsorted_buf.append(row_bytes)
-                        unsorted_bytes += len(row_bytes)
-                        if unsorted_bytes >= 128 * 1024:
-                            uidx_fp.writelines(unsorted_buf)
-                            unsorted_buf.clear()
-                            unsorted_bytes = 0
-                        offset += rec_len
-
-                if unsorted_buf:
-                    uidx_fp.writelines(unsorted_buf)
-                    unsorted_buf.clear()
+                    # Rebase just the offset field before the existing first-line sort.
+                    entries = np.frombuffer(index, dtype=_UNSORTED_INDEX_DTYPE)
+                    entries["idx_bytes"].view(_INDEX_DTYPE)["offset"] += offset
+                    uidx_fp.write(index)
+                    r_fp.write(packed)
+                    rds_hasher.update(packed)
+                    offset += len(packed)
 
             # Canonicalize global sample order by source-file appearance (`first_line`) regardless of hash buckets.
             def _write_canonical_index(chunks: Iterator[bytes]) -> None:
