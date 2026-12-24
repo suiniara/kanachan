@@ -34,6 +34,7 @@ from kanachan.nn.structured_dual_decoder import (
     StructuredKVCache,
     StructuredStateHead,
     cached_structured_decision,
+    structured_v2_schema,
 )
 from kanachan.nn.structured_iql import (
     DuelingQHead,
@@ -186,6 +187,7 @@ def _export_actor_file(
                             "include_room_level": False,
                             "rope_base": backbone.rope_base,
                             "checkpointing": False,
+                            "schema": structured_v2_schema(),
                             "device": torch.device("cpu"),
                             "dtype": dtype,
                         },

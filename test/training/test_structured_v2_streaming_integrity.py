@@ -134,6 +134,7 @@ def _make_rl_game_lines(
     seat: int,
     n_transitions: int,
     score_step: int = 1000,
+    uuid: str = "",
 ) -> list[str]:
     """Build a contiguous observer RL game with exact ``n_transitions >= 1`` lines."""
     assert n_transitions >= 1
@@ -158,7 +159,7 @@ def _make_rl_game_lines(
             lines.append(
                 "\t".join(
                     [
-                        "",
+                        uuid,
                         ",".join(map(str, sp_cur)),
                         ",".join(map(str, nu_cur)),
                         ",".join(map(str, pr_cur)),
@@ -189,7 +190,7 @@ def _make_rl_game_lines(
                 lines.append(
                     "\t".join(
                         [
-                            "",
+                            uuid,
                             ",".join(map(str, sp_cur)),
                             ",".join(map(str, nu_cur)),
                             ",".join(map(str, pr_cur)),
@@ -209,7 +210,7 @@ def _make_rl_game_lines(
                 lines.append(
                     "\t".join(
                         [
-                            "",
+                            uuid,
                             ",".join(map(str, sp_cur)),
                             ",".join(map(str, nu_cur)),
                             ",".join(map(str, pr_cur)),
@@ -1280,7 +1281,7 @@ class TestProductionEntrypointsAndGRPIntegrity(unittest.TestCase):
             with gzip.open(bc_file, "wt", encoding="utf-8") as fp:
                 fp.writelines(full_bc_lines)
 
-            rl_lines = [ln for g in range(3) for ln in _make_rl_game_lines(seat=g % 4, n_transitions=3)]  # 9 rows -> bsz=2 -> 5 batches -> accum=3 -> 2 steps!
+            rl_lines = [ln for g in range(3) for ln in _make_rl_game_lines(seat=g % 4, n_transitions=3, uuid=f"cli-rl-{g}")]  # 9 rows -> bsz=2 -> 5 batches -> accum=3 -> 2 steps!
             with gzip.open(rl_file, "wt", encoding="utf-8") as fp:
                 fp.writelines(rl_lines)
 
@@ -1421,7 +1422,8 @@ class TestProductionEntrypointsAndGRPIntegrity(unittest.TestCase):
         # 1. Analytical PBRS telescoping over concatenated 2-game episode including skipped rounds
         gm = PureStateGRP()
         frozen = FrozenGRP(gm, {"top1_ece": 0.01, "classwise_ece": 0.01, "brier": 0.4}, require_gate=True)
-        pbrs = FrozenGRPPBRSReward(frozen)
+        pbrs_strict = FrozenGRPPBRSReward(frozen)
+        pbrs = FrozenGRPPBRSReward(frozen, allow_nonconserved_fallback=True)
 
         sp_rows = torch.tensor(
             [
@@ -1466,6 +1468,9 @@ class TestProductionEntrypointsAndGRPIntegrity(unittest.TestCase):
             },
             batch_size=[5],
         )
+        # Strict default rejects synthetic non-conserved zero EOR results
+        with self.assertRaises(ValueError):
+            pbrs_strict(ep.clone(), contiguous=True)
         pbrs(ep, contiguous=True)
         phi0_g1 = float(frozen.potential(sp[0:1], nu[0:1]).item())
         phi0_g2 = float(frozen.potential(sp[3:4], nu[3:4]).item())

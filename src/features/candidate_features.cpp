@@ -148,7 +148,8 @@ PyMODINIT_FUNC PyInit__candidate_features() {
   if (PyModule_AddStringConstant(result, "SCHEMA_ID", "discard_afterstate_v1") < 0 ||
       PyModule_AddIntConstant(result, "FEATURE_WIDTH", width) < 0 ||
       PyModule_AddStringConstant(result, "STRUCTURED_V2_SCHEMA_ID",
-                                 "kanachan_structured_v2_70_10_48_32_8") < 0) {
+                                 "kanachan_structured_v2_70_10_48_32_8") < 0 ||
+      PyModule_AddIntConstant(result, "STRUCTURED_V2_FEATURE_VERSION", 2) < 0) {
     Py_DECREF(result);
     return nullptr;
   }

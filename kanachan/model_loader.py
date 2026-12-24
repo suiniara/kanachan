@@ -76,6 +76,17 @@ def _load_model(state: Any, map_location: torch.device | None) -> Any:
         # Legacy BC exports used zero to mean an ordinary linear layer.
         kwargs["noise_init_std"] = None
 
+    if (
+        module_name == "kanachan.nn.structured_dual_decoder"
+        and class_name == "StructuredDualDecoder"
+        and kwargs.get("schema") is None
+    ):
+        raise ValueError(
+            "Serialized StructuredDualDecoder export is missing required `schema` "
+            "(including `feature_version`). Re-export or retrain with the current "
+            "structured_v2 schema."
+        )
+
     model: nn.Module = _class(*args, **kwargs)
 
     if "state_dict" in state:

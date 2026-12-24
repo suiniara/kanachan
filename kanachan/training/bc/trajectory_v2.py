@@ -5,6 +5,7 @@ from __future__ import annotations
 import gzip
 import hashlib
 import json
+import logging
 import math
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
@@ -46,6 +47,7 @@ from kanachan.nn.structured_dual_decoder import (
 )
 from kanachan.structured_v2 import (
     ACTION_FAMILY_NAMES,
+    DEFAULT_REWARD_WEIGHTS,
     KANACHAN_ACTION_MANIFEST,
     KANACHAN_ACTION_MANIFEST_SHA256,
     NUM_TYPES_OF_ACTIONS,
@@ -53,7 +55,9 @@ from kanachan.structured_v2 import (
     PERM_TILE37,
     derive_structured_v2_batch,
     permute_structured_batch,
+    validate_reward_weights,
 )
+from kanachan.training.core.dataset_fingerprint import bc_aug_seed_for_cursor
 from kanachan.training.core.features import validate_sparse_prefix
 from kanachan.training.core.optimizers import (
     OptimizerCoverageError,
@@ -558,6 +562,7 @@ def _validate_and_stage_bc_lines(
     allow_unlabeled: bool = False,
     allow_incomplete: bool = False,
     enable_early_shape_hint: bool = False,
+    reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
     max_rounds: int | None = None,
     derive_full_v2: bool = True,
 ) -> tuple[list[Any], bool | None, int]:
@@ -731,6 +736,7 @@ def _validate_and_stage_bc_lines(
         feats = derive_structured_v2_batch(
             sp_t, nu_t, pr_t, ca_t,
             enable_early_shape_hint=enable_early_shape_hint,
+            reward_weights=validate_reward_weights(reward_weights),
             include_room_level=False,
         )
         order = _order_and_validate_prefix_steps(sp_t, nu_t, pr_t, ca_t, feats, ctx=key)
@@ -812,6 +818,7 @@ def parse_bc_rounds(
     max_rounds: int | None = None,
     max_lines: int | None = None,
     enable_early_shape_hint: bool = False,
+    reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
     allow_unlabeled: bool = False,
     allow_incomplete: bool = False,
 ) -> list[RoundTrajectory]:
@@ -828,6 +835,7 @@ def parse_bc_rounds(
             allow_unlabeled=allow_unlabeled,
             allow_incomplete=allow_incomplete,
             enable_early_shape_hint=enable_early_shape_hint,
+            reward_weights=reward_weights,
             max_rounds=max_rounds,
             derive_full_v2=True,
         )
@@ -844,12 +852,14 @@ def build_round_trajectories_from_raw(
     *,
     final_ranks: Tensor | None = None,
     enable_early_shape_hint: bool = False,
+    reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
     observer_group_ids: Sequence[Any] | None = None,
 ) -> list[RoundTrajectory]:
     """Group pre-loaded 4-field tensors into validated single-prefix RoundTrajectory objects."""
     feats = derive_structured_v2_batch(
         sp, nu, pr, ca,
         enable_early_shape_hint=enable_early_shape_hint,
+        reward_weights=validate_reward_weights(reward_weights),
         include_room_level=False,
     )
     grouped: dict[Any, list[int]] = {}
@@ -1062,9 +1072,17 @@ class LengthBucketBatchSampler:
             or bool(state.get("drop_last", False)) != self.drop_last
         ):
             raise ValueError("LengthBucketBatchSampler config mismatch on resume.")
-        self.epoch = int(state["epoch"])
+        target_epoch = int(state["epoch"])
+        if target_epoch < 0:
+            raise ValueError(f"LengthBucketBatchSampler invalid negative epoch={target_epoch} on resume.")
+        self.epoch = target_epoch
         self._build_epoch_batches()
-        self.cursor = int(state["cursor"])
+        target_cursor = int(state["cursor"])
+        if not 0 <= target_cursor <= len(self.batches):
+            raise ValueError(
+                f"LengthBucketBatchSampler cursor={target_cursor} out of bounds [0, {len(self.batches)}] on resume."
+            )
+        self.cursor = target_cursor
 
 
 def _permute_events_only(events: Tensor, perm_idx: int) -> Tensor:
@@ -1092,6 +1110,7 @@ def collate_round_batch(
     t_max = max(int(r.decision_event_len.shape[0]) for r in rounds)
 
     round_events = torch.zeros((bsz_r, l_max, 10), dtype=torch.uint8)
+    round_events[:, :, 1:3] = 4
     round_events[:, :, 3:6] = 37
     round_event_len = torch.zeros((bsz_r,), dtype=torch.int32)
     dec_event_len = torch.ones((bsz_r, t_max), dtype=torch.int32)
@@ -1328,6 +1347,7 @@ class TrajectoryBCModel(nn.Module):
         cand_self_attn: bool = True,
         head_type: str | None = None,
         enable_early_shape_hint: bool = False,
+        reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
         rope_base: float = 10000.0,
         checkpointing: bool = False,
         use_next_event_head: bool = True,
@@ -1353,6 +1373,7 @@ class TrajectoryBCModel(nn.Module):
             cand_self_attn=cand_self_attn,
             head_type=head_type,
             enable_early_shape_hint=enable_early_shape_hint,
+            reward_weights=reward_weights,
             rope_base=rope_base,
             checkpointing=checkpointing,
             device=device,
@@ -1389,44 +1410,19 @@ class TrajectoryBCModel(nn.Module):
                 self.state_head.norm.requires_grad_(True)
                 self.state_head.layers[0].requires_grad_(True)
 
-        inactive_ids = self.static_inactive_param_ids()
-        for p in self.parameters():
-            if id(p) in inactive_ids:
-                p.requires_grad_(False)
+        self.backbone.freeze_static_inactive_params(
+            use_d1_seq=bool(
+                self.next_event_head is not None and self.next_event_weight > 0.0
+            )
+        )
 
     def static_inactive_param_ids(self) -> set[int]:
         """Return parameter IDs statically bypassed by BC preset flags."""
-        inactive: set[int] = set()
-        bb = self.backbone
-        if bb.head_type == "flat546":
-            inactive.update(
-                {
-                    id(bb.decoder2.null_tile_emb),
-                    id(bb.decoder2.null_source_emb),
-                    id(bb.decoder2.action_type_emb.weight),
-                }
+        return self.backbone.static_inactive_param_ids(
+            use_d1_seq=bool(
+                self.next_event_head is not None and self.next_event_weight > 0.0
             )
-        if bb.n_d1_layers == 0:
-            inactive.add(id(bb.decoder1.no_event_seat_emb.weight))
-            if self.next_event_head is None or self.next_event_weight <= 0.0:
-                shared_d2_tile_ids = {
-                    id(p)
-                    for p in (
-                        *bb.tile_emb.suit_emb.parameters(),
-                        *bb.tile_emb.rank_emb.parameters(),
-                    )
-                }
-                active_d1_ids = (
-                    {id(p) for p in bb.decoder1.disabled_d1_mem.parameters()}
-                    if bb.decoder1.disabled_d1_mem is not None
-                    else set()
-                )
-                inactive.add(id(bb.tile_emb.red5_emb.weight))
-                for param in bb.decoder1.parameters():
-                    pid = id(param)
-                    if pid not in active_d1_ids and pid not in shared_d2_tile_ids:
-                        inactive.add(pid)
-        return inactive
+        )
 
     def forward(
         self,
@@ -1434,6 +1430,7 @@ class TrajectoryBCModel(nn.Module):
         *,
         denom_overrides: dict[str, float | Tensor] | None = None,
         ddp_world_size: int = 1,
+        return_metric_stats: bool = False,
     ) -> dict[str, Tensor]:
         out = self.backbone.forward_round_trajectory(
             batch["round_events"],
@@ -1505,16 +1502,33 @@ class TrajectoryBCModel(nn.Module):
                 "num_choice_steps": local_pol_den.detach(),
                 "policy_den": local_pol_den.detach(),
             }
+            bw64 = bw.detach().double()
+            z64 = torch.zeros((), device=encode.device, dtype=torch.float64)
+            nev_k_num = nev_a_num = nev_t_num = local_ev_den = z64
+            nev_td_num = local_td_den = z64
+            fr_num = local_fr_den_stat = z64
 
             if self.next_event_head is not None and self.next_event_weight > 0.0:
-                nev_loss, nev_parts = self.next_event_head(
+                nev_res = self.next_event_head(
                     out["h_ev"],
                     batch["round_events"],
                     batch["round_event_len"],
                     ev_denom=(denom_overrides["ev_den"] if denom_overrides is not None else None),
                     td_denom=(denom_overrides["td_den"] if denom_overrides is not None else None),
                     scale=bw * world_mul,
+                    return_raw_stats=return_metric_stats,
                 )
+                if return_metric_stats:
+                    nev_loss, nev_parts, raw_nev = nev_res  # type: ignore[misc]
+                    k_s, a_s, t_s, ev_c, td_s, td_c = raw_nev
+                    nev_k_num = k_s * bw64
+                    nev_a_num = a_s * bw64
+                    nev_t_num = t_s * bw64
+                    local_ev_den = ev_c * bw64
+                    nev_td_num = td_s * bw64
+                    local_td_den = td_c * bw64
+                else:
+                    nev_loss, nev_parts = nev_res  # type: ignore[misc]
                 loss_total = loss_total + self.next_event_weight * nev_loss
                 metrics["loss_next_event"] = nev_loss.detach()
                 for k, v in nev_parts.items():
@@ -1536,6 +1550,8 @@ class TrajectoryBCModel(nn.Module):
                 )
                 rk_num = (rk_ce * rk_w).sum()
                 local_fr_den = rk_w.sum()
+                fr_num = rk_num.detach().double()
+                local_fr_den_stat = local_fr_den.detach().double()
                 if denom_overrides is not None:
                     fr_den = torch.as_tensor(
                         denom_overrides["fr_den"], device=encode.device, dtype=torch.float32
@@ -1554,6 +1570,21 @@ class TrajectoryBCModel(nn.Module):
                 metrics["final_rank_den"] = local_fr_den.detach()
 
         metrics["loss"] = loss_total
+        if return_metric_stats:
+            metrics["_metric_stats"] = torch.stack(
+                [
+                    policy_num.detach().double(),
+                    local_pol_den.detach().double(),
+                    nev_k_num,
+                    nev_a_num,
+                    nev_t_num,
+                    local_ev_den,
+                    nev_td_num,
+                    local_td_den,
+                    fr_num,
+                    local_fr_den_stat,
+                ]
+            )
         return metrics
 
     def recipe(
@@ -1583,6 +1614,7 @@ class TrajectoryBCModel(nn.Module):
                 "cand_self_attn": self.backbone.cand_self_attn,
                 "head_type": self.backbone.head_type,
                 "enable_early_shape_hint": self.backbone.enable_early_shape_hint,
+                "reward_weights": list(self.backbone.reward_weights),
                 "include_room_level": False,
                 "rope_base": self.backbone.rope_base,
             },
@@ -1643,9 +1675,13 @@ class TrajectoryBCModel(nn.Module):
                                 "cand_self_attn": self.backbone.cand_self_attn,
                                 "head_type": self.backbone.head_type,
                                 "enable_early_shape_hint": self.backbone.enable_early_shape_hint,
+                                "reward_weights": tuple(
+                                    float(x) for x in self.backbone.reward_weights
+                                ),
                                 "include_room_level": False,
                                 "rope_base": self.backbone.rope_base,
                                 "checkpointing": False,
+                                "schema": structured_v2_schema(),
                                 "device": torch.device("cpu"),
                                 "dtype": save_dtype,
                             },
@@ -1713,6 +1749,7 @@ def save_trajectory_bc_checkpoint(
     aug_generator: torch.Generator | None = None,
     numerical_stats: dict[str, int] | None = None,
     stream_state: Any | None = None,
+    export_actor: bool = True,
 ) -> Path:
     raw = model.module if isinstance(model, DistributedDataParallel) else model
     assert isinstance(raw, TrajectoryBCModel)
@@ -1724,7 +1761,8 @@ def save_trajectory_bc_checkpoint(
         # Collective across every rank right before rank 0 reads optimizer.state_dict().
         consolidate_optimizer_state(optimizer)
 
-    local_rng = capture_rng()
+    ckpt_device = next(raw.parameters()).device
+    local_rng = capture_rng(include_cuda=(ckpt_device.type == "cuda"))
     local_sampler = sampler.state_dict()
     local_aug = aug_generator.get_state().cpu().clone() if aug_generator is not None else None
     if is_dist:
@@ -1769,7 +1807,8 @@ def save_trajectory_bc_checkpoint(
                 "stream_state_by_rank": stream_by_rank if any(s is not None for s in stream_by_rank) else None,
             }
             atomic_save(ckpt_path, payload)
-            raw.dump_actor(actor_path)
+            if export_actor:
+                raw.dump_actor(actor_path)
         except BaseException as exc:  # noqa: BLE001
             err_holder[0] = f"{type(exc).__name__}: {exc}"
 
@@ -1812,10 +1851,22 @@ def load_trajectory_bc_checkpoint(
     raw.load_state_dict(payload["model"], strict=True)
     optimizer.load_state_dict(payload["optimizer"])
     move_optimizer_state(optimizer)
-    if scheduler is not None and payload.get("scheduler") is not None:
-        scheduler.load_state_dict(payload["scheduler"])
-    if grad_scaler is not None and grad_scaler.is_enabled() and payload.get("grad_scaler") is not None:
-        grad_scaler.load_state_dict(payload["grad_scaler"])
+    saved_sched = payload.get("scheduler")
+    if (scheduler is not None) != (saved_sched is not None):
+        raise ValueError(
+            "Trajectory BC resume scheduler configuration differs from checkpoint (Fail-Closed)."
+        )
+    if scheduler is not None and saved_sched is not None:
+        scheduler.load_state_dict(saved_sched)
+    saved_scaler = payload.get("grad_scaler")
+    live_scaler_active = bool(grad_scaler is not None and grad_scaler.is_enabled())
+    ckpt_scaler_active = bool(saved_scaler)
+    if live_scaler_active != ckpt_scaler_active:
+        raise ValueError(
+            "Trajectory BC resume GradScaler enabled state differs from checkpoint (Fail-Closed)."
+        )
+    if live_scaler_active and grad_scaler is not None and saved_scaler is not None:
+        grad_scaler.load_state_dict(saved_scaler)
 
     is_dist = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if is_dist else 0
@@ -1951,33 +2002,101 @@ def _sync_bc_microgroup_pull_and_denoms(
     micro_batches: Sequence[dict[str, Tensor]],
     *,
     local_pull_fatal: bool,
+    local_exhausted: bool = False,
     is_dist: bool,
     world_size: int,
     device: torch.device,
-) -> tuple[dict[str, float] | None, bool, int]:
-    """Synchronize BC batch-pull exceptions and microgroup denominators in one DDP collective."""
+) -> tuple[dict[str, float] | None, bool, int, bool, bool]:
+    """Synchronize BC batch-pull exceptions, exhaustion, microgroup length parity, and denominators in one DDP collective."""
     pol_den, fr_den, ev_den, td_den = _local_bc_microgroup_denoms(micro_batches)
-    has_data = 1 if micro_batches else 0
+    n_micro = len(micro_batches)
+    has_data = 1 if n_micro > 0 else 0
     if not (is_dist and world_size > 1):
         den = (
             {"policy_den": pol_den, "fr_den": fr_den, "ev_den": ev_den, "td_den": td_den}
-            if len(micro_batches) > 1
+            if n_micro > 1
             else None
         )
-        return den, bool(local_pull_fatal), has_data
+        return den, bool(local_pull_fatal), has_data, bool(local_exhausted), False
     sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
     vec = torch.tensor(
-        [pol_den, fr_den, ev_den, td_den, 1.0 if local_pull_fatal else 0.0, float(has_data)],
+        [
+            pol_den,
+            fr_den,
+            ev_den,
+            td_den,
+            1.0 if local_pull_fatal else 0.0,
+            float(has_data),
+            1.0 if local_exhausted else 0.0,
+            float(n_micro),
+            float(n_micro * n_micro),
+        ],
         device=sync_dev,
         dtype=torch.float64,
     )
     dist.all_reduce(vec, op=dist.ReduceOp.SUM)
-    g_pol, g_fr, g_ev, g_td, fatal_cnt, active_cnt = vec.cpu().tolist()
+    g_pol, g_fr, g_ev, g_td, fatal_cnt, active_cnt, exhausted_cnt, sum_n, sum_n_sq = (
+        vec.cpu().tolist()
+    )
+    sum_n_i = int(round(sum_n))
+    sum_n_sq_i = int(round(sum_n_sq))
+    micro_len_mismatch = (sum_n_sq_i * int(world_size)) != (sum_n_i * sum_n_i)
     return (
         {"policy_den": g_pol, "fr_den": g_fr, "ev_den": g_ev, "td_den": g_td},
         (int(round(fatal_cnt)) > 0),
         int(round(active_cnt)),
+        (int(round(exhausted_cnt)) >= world_size),
+        micro_len_mismatch,
     )
+
+
+def _metrics_from_bc_step_stats(
+    stats_vals: Sequence[float],
+    *,
+    has_next_event: bool,
+    next_event_weight: float,
+    has_final_rank: bool,
+    final_rank_weight: float,
+) -> dict[str, float]:
+    """Compute exact global optimizer-step BC metrics across microbatches and DDP ranks."""
+    (
+        pol_num,
+        pol_den,
+        nev_k_num,
+        nev_a_num,
+        nev_t_num,
+        ev_den,
+        nev_td_num,
+        td_den,
+        fr_num,
+        fr_den,
+    ) = (float(x) for x in stats_vals)
+    loss_policy = (pol_num / max(1e-8, pol_den)) if pol_den > 0.0 else 0.0
+    loss_total = loss_policy
+    metrics: dict[str, float] = {
+        "loss_policy": loss_policy,
+        "num_choice_steps": pol_den,
+        "policy_den": pol_den,
+    }
+    if has_next_event:
+        k_l = (nev_k_num / max(1e-8, ev_den)) if ev_den > 0.0 else 0.0
+        a_l = (nev_a_num / max(1e-8, ev_den)) if ev_den > 0.0 else 0.0
+        t_l = (nev_t_num / max(1e-8, ev_den)) if ev_den > 0.0 else 0.0
+        td_l = (nev_td_num / max(1e-8, td_den)) if td_den > 0.0 else 0.0
+        loss_nev = 1.0 * k_l + 0.5 * a_l + 1.0 * t_l + 0.5 * td_l
+        loss_total = loss_total + float(next_event_weight) * loss_nev
+        metrics["loss_next_event"] = loss_nev
+        metrics["next_ev_kind"] = k_l
+        metrics["next_ev_actor"] = a_l
+        metrics["next_ev_tile34"] = t_l
+        metrics["next_ev_tedashi"] = td_l
+    if has_final_rank:
+        loss_fr = (fr_num / max(1e-8, fr_den)) if fr_den > 0.0 else 0.0
+        loss_total = loss_total + float(final_rank_weight) * loss_fr
+        metrics["loss_final_rank"] = loss_fr
+        metrics["final_rank_den"] = fr_den
+    metrics["loss"] = loss_total
+    return metrics
 
 
 def train_trajectory_bc_steps(
@@ -2004,6 +2123,8 @@ def train_trajectory_bc_steps(
     log_interval: int = 50,
     check_finite_interval: int = 50,
     max_nonfinite_steps: int | None = None,
+    max_consecutive_nonfinite_steps: int | None = None,
+    require_optimizer_progress: bool = False,
     loss_transform: Callable[[Tensor, int], Tensor] | None = None,
     post_backward_hook: Callable[[nn.Module, torch.optim.Optimizer, int], None] | None = None,
     grad_accum_steps: int = 1,
@@ -2011,6 +2132,8 @@ def train_trajectory_bc_steps(
     prefetch_workers: int = 1,
     bucket_mult: int = 8,
     drop_last: bool = False,
+    summary_writer: Any | None = None,
+    log_prefix: str = "bc_v2",
 ) -> dict[str, Any]:
     """Deterministic distributed round-trajectory BC training loop with pre-update safety."""
     import contextlib
@@ -2019,19 +2142,30 @@ def train_trajectory_bc_steps(
         SpoolingRoundBCDataSource,
     )
     from kanachan.training.core.dataset_fingerprint import (
+        bc_aug_seed_for_cursor,
         combine_dataset_identity,
         compute_bc_preprocess_fingerprint,
     )
     from kanachan.training.iql.joint_v2 import (
         _collect_reachable_autograd_param_ids,
+        _ensure_grad_scaler_unscaled_for_ddp_fatal,
         _grad_scaler_detect_nonfinite,
         _grad_scaler_inject_step_bad,
         _grad_scaler_reset_optimizer_state,
         _optimizer_step_with_grad_scaler,
     )
 
+    from kanachan.training.core.optimizers import attach_cleanup_error_diagnostic
+    import sys
+
     if grad_accum_steps < 1:
         raise ValueError("grad_accum_steps must be >= 1.")
+    if max_nonfinite_steps is not None and int(max_nonfinite_steps) < 0:
+        raise ValueError(f"max_nonfinite_steps must be >= 0, got {max_nonfinite_steps}.")
+    if max_consecutive_nonfinite_steps is not None and int(max_consecutive_nonfinite_steps) < 0:
+        raise ValueError(
+            f"max_consecutive_nonfinite_steps must be >= 0, got {max_consecutive_nonfinite_steps}."
+        )
 
     is_dist = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if is_dist else 0
@@ -2039,13 +2173,25 @@ def train_trajectory_bc_steps(
 
     owns_sampler = sampler is None
     if isinstance(rounds, SpoolingRoundBCDataSource):
+        eff_batch_size = int(sampler.batch_size) if sampler is not None else int(batch_size)
+        eff_sampler_seed = int(sampler.seed) if sampler is not None else int(sampler_seed)
+        eff_bucket_mult = (
+            int(getattr(sampler, "bucket_mult", bucket_mult))
+            if sampler is not None
+            else int(bucket_mult)
+        )
+        eff_drop_last = (
+            bool(getattr(sampler, "drop_last", drop_last))
+            if sampler is not None
+            else bool(drop_last)
+        )
         rounds.bind_preprocess_config(
             suit_augmentation=bool(suit_augmentation),
             aug_seed=int(aug_seed),
-            sampler_seed=int(sampler_seed),
-            batch_size=int(batch_size),
-            bucket_mult=int(bucket_mult),
-            drop_last=bool(drop_last),
+            sampler_seed=eff_sampler_seed,
+            batch_size=eff_batch_size,
+            bucket_mult=eff_bucket_mult,
+            drop_last=eff_drop_last,
         )
         if sampler is None:
             sampler = rounds.create_sampler(
@@ -2069,17 +2215,31 @@ def train_trajectory_bc_steps(
         )
 
     assert sampler is not None
+    ddp_model = isinstance(model, DistributedDataParallel)
+    orig_ddp_broadcast_buffers = getattr(model, "broadcast_buffers", None)
     try:
-        rank_aug_seed = int(aug_seed) + int(rank) * 1_000_003
         aug_gen: torch.Generator | None = None
         if suit_augmentation:
             aug_gen = torch.Generator(device="cpu")
-            aug_gen.manual_seed(rank_aug_seed)
+            aug_gen.manual_seed(
+                bc_aug_seed_for_cursor(
+                    int(aug_seed), int(rank), int(sampler.epoch), int(sampler.cursor)
+                )
+            )
 
         base_lr = float(optimizer.param_groups[0].get("initial_lr", optimizer.param_groups[0]["lr"]))
         base_wd = float(optimizer.param_groups[0].get("weight_decay", 0.0))
         raw = model.module if isinstance(model, DistributedDataParallel) else model
         assert isinstance(raw, TrajectoryBCModel)
+
+        src_rw = getattr(rounds, "reward_weights", None)
+        if src_rw is not None:
+            src_rw_t = validate_reward_weights(src_rw)
+            if src_rw_t != raw.backbone.reward_weights:
+                raise ValueError(
+                    f"BC data source reward_weights={src_rw_t} disagrees with "
+                    f"TrajectoryBCModel backbone reward_weights={raw.backbone.reward_weights} (Fail-Closed)."
+                )
 
         src_sha = str(getattr(rounds, "source_data_sha256", "") or "")
         prep_sha = str(getattr(rounds, "preprocess_recipe_sha256", "") or "")
@@ -2171,12 +2331,18 @@ def train_trajectory_bc_steps(
         )
         one_f32 = torch.ones((), device=device, dtype=torch.float32)
         zero_f32 = torch.zeros((), device=device, dtype=torch.float32)
+        zero_i64 = torch.zeros((), device=device, dtype=torch.int64)
         zero_b = torch.zeros((), device=device, dtype=torch.bool)
         one_b = torch.ones((), device=device, dtype=torch.bool)
         clip_f32 = torch.full((), float(grad_clip), device=device, dtype=torch.float32)
 
+        start_optimizer_steps = int(stats_restored.get("optimizer_steps", 0))
+        init_consec = int(stats_restored.get("consecutive_nonfinite_steps", 0))
+        init_peak_consec = int(
+            stats_restored.get("peak_consecutive_nonfinite_steps", init_consec)
+        )
         optimizer_steps_t = torch.full(
-            (), int(stats_restored.get("optimizer_steps", 0)), device=device, dtype=torch.int64
+            (), start_optimizer_steps, device=device, dtype=torch.int64
         )
         skipped_steps_t = torch.full(
             (), int(stats_restored.get("skipped_steps", 0)), device=device, dtype=torch.int64
@@ -2187,54 +2353,144 @@ def train_trajectory_bc_steps(
         nonfinite_grad_steps_t = torch.full(
             (), int(stats_restored.get("nonfinite_grad_steps", 0)), device=device, dtype=torch.int64
         )
+        consecutive_bad_t = torch.full((), init_consec, device=device, dtype=torch.int64)
+        peak_consecutive_bad_t = torch.full(
+            (), max(init_consec, init_peak_consec), device=device, dtype=torch.int64
+        )
         fatal_steps_t = torch.zeros((), device=device, dtype=torch.int64)
 
         model.train()
         step = start_step
         last_metrics: dict[str, float] = {}
         last_stats: dict[str, int] = {
-            "optimizer_steps": int(stats_restored.get("optimizer_steps", 0)),
+            "optimizer_steps": start_optimizer_steps,
             "skipped_steps": int(stats_restored.get("skipped_steps", 0)),
             "nonfinite_loss_steps": int(stats_restored.get("nonfinite_loss_steps", 0)),
             "nonfinite_grad_steps": int(stats_restored.get("nonfinite_grad_steps", 0)),
+            "consecutive_nonfinite_steps": init_consec,
+            "peak_consecutive_nonfinite_steps": max(init_consec, init_peak_consec),
         }
-        last_out: dict[str, Tensor] | None = None
+        last_step_stats: Tensor | None = None
+        last_flushed_step: int = start_step
+        last_saved_ckpt_step: int | None = None
+        zero_stats_f64 = torch.zeros((10,), device=device, dtype=torch.float64)
         last_fatal_msg = ""
+        last_fatal_exc: BaseException | None = None
 
-        def _flush_metrics(out_map: dict[str, Tensor]) -> tuple[dict[str, float], dict[str, int]]:
-            keys = list(out_map.keys())
-            packed = torch.stack(
+        def _flush_metrics(stats_t: Tensor) -> tuple[dict[str, float], dict[str, int]]:
+            header_t = torch.stack(
                 [
                     optimizer_steps_t.double(),
                     skipped_steps_t.double(),
                     nonfinite_loss_steps_t.double(),
                     nonfinite_grad_steps_t.double(),
                     fatal_steps_t.double(),
+                    consecutive_bad_t.double(),
+                    peak_consecutive_bad_t.double(),
                 ]
-                + [out_map[k].detach().double() for k in keys]
-            ).cpu().tolist()
-            if int(round(packed[4])) > 0:
-                raise RuntimeError(
+            )
+            stats_dev = stats_t.detach().to(device=device, dtype=torch.float64)
+            if is_dist and world_size > 1:
+                if dist.get_backend() == "gloo":
+                    agg_cpu = stats_dev.to(device="cpu").clone()
+                    dist.all_reduce(agg_cpu, op=dist.ReduceOp.SUM)
+                    header_vals = header_t.cpu().tolist()
+                    agg_vals = agg_cpu.tolist()
+                else:
+                    agg_dev = stats_dev.clone()
+                    dist.all_reduce(agg_dev, op=dist.ReduceOp.SUM)
+                    packed = torch.cat([header_t, agg_dev]).cpu().tolist()
+                    header_vals = packed[:7]
+                    agg_vals = packed[7:]
+            else:
+                packed = torch.cat([header_t, stats_dev]).cpu().tolist()
+                header_vals = packed[:7]
+                agg_vals = packed[7:]
+            if int(round(header_vals[4])) > 0:
+                msg = (
                     last_fatal_msg
                     or "Fatal BC autograd/disconnected-graph error synchronized across DDP ranks."
                 )
+                if last_fatal_exc is not None:
+                    raise RuntimeError(msg) from last_fatal_exc
+                raise RuntimeError(msg)
             stats = {
-                "optimizer_steps": int(round(packed[0])),
-                "skipped_steps": int(round(packed[1])),
-                "nonfinite_loss_steps": int(round(packed[2])),
-                "nonfinite_grad_steps": int(round(packed[3])),
+                "optimizer_steps": int(round(header_vals[0])),
+                "skipped_steps": int(round(header_vals[1])),
+                "nonfinite_loss_steps": int(round(header_vals[2])),
+                "nonfinite_grad_steps": int(round(header_vals[3])),
+                "consecutive_nonfinite_steps": int(round(header_vals[5])),
+                "peak_consecutive_nonfinite_steps": int(round(header_vals[6])),
             }
-            metrics_f = {k: float(v) for k, v in zip(keys, packed[5:], strict=True)}
             if max_nonfinite_steps is not None and stats["skipped_steps"] > int(max_nonfinite_steps):
                 raise RuntimeError(
                     f"Exceeded max_nonfinite_steps={max_nonfinite_steps}: skipped={stats['skipped_steps']} "
                     f"(nonfinite_loss={stats['nonfinite_loss_steps']}, "
                     f"nonfinite_grad={stats['nonfinite_grad_steps']})."
                 )
+            if (
+                max_consecutive_nonfinite_steps is not None
+                and stats["peak_consecutive_nonfinite_steps"] > int(max_consecutive_nonfinite_steps)
+            ):
+                raise RuntimeError(
+                    f"Exceeded max_consecutive_nonfinite_steps={max_consecutive_nonfinite_steps}: "
+                    f"peak_consecutive={stats['peak_consecutive_nonfinite_steps']}, "
+                    f"current_consecutive={stats['consecutive_nonfinite_steps']} "
+                    f"(skipped={stats['skipped_steps']})."
+                )
+            metrics_f = _metrics_from_bc_step_stats(
+                agg_vals,
+                has_next_event=(raw.next_event_head is not None and raw.next_event_weight > 0.0),
+                next_event_weight=raw.next_event_weight,
+                has_final_rank=(raw.state_head is not None and raw.final_rank_weight > 0.0),
+                final_rank_weight=raw.final_rank_weight,
+            )
             return metrics_f, stats
 
+        tb_disabled = False
+
+        def _emit_step_telemetry(
+            metrics_f: dict[str, float], stats_d: dict[str, int], cur_step: int
+        ) -> None:
+            nonlocal tb_disabled
+            if rank != 0:
+                return
+            lr = float(optimizer.param_groups[0]["lr"]) if optimizer.param_groups else 0.0
+            if summary_writer is not None and not tb_disabled:
+                try:
+                    for k, v in metrics_f.items():
+                        if math.isfinite(float(v)):
+                            summary_writer.add_scalar(
+                                f"{log_prefix}/{k}", float(v), int(cur_step)
+                            )
+                    summary_writer.add_scalar(f"{log_prefix}/lr", lr, int(cur_step))
+                    for k, v in stats_d.items():
+                        summary_writer.add_scalar(
+                            f"{log_prefix}/{k}", float(v), int(cur_step)
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    tb_disabled = True
+                    logging.warning(
+                        "%s: Disabling Rank-0 TensorBoard logging after write error at step=%d: %s",
+                        log_prefix,
+                        int(cur_step),
+                        exc,
+                    )
+            logging.info(
+                "%s step=%d loss=%.6f loss_policy=%.6f opt_steps=%d skipped=%d lr=%.3e",
+                log_prefix,
+                int(cur_step),
+                float(metrics_f.get("loss", 0.0)),
+                float(metrics_f.get("loss_policy", 0.0)),
+                int(stats_d.get("optimizer_steps", 0)),
+                int(stats_d.get("skipped_steps", 0)),
+                lr,
+            )
+
         use_batched_fetch = hasattr(rounds, "get_rounds")
-        ddp_model = isinstance(model, DistributedDataParallel)
+        has_bn_buffers = any(isinstance(m, nn.modules.batchnorm._BatchNorm) for m in raw.modules())
+        if ddp_model and orig_ddp_broadcast_buffers and not has_bn_buffers:
+            model.broadcast_buffers = False
 
         while max_steps is None or step < max_steps:
             if sampler.cursor >= len(sampler):
@@ -2257,8 +2513,9 @@ def train_trajectory_bc_steps(
                         rounds,
                         pending_iter,
                         max_prefetch=int(prefetch_batches),
-                        suit_perm_seed=(rank_aug_seed if suit_augmentation else None),
+                        suit_perm_seed=(int(aug_seed) if suit_augmentation else None),
                         epoch=sampler.epoch,
+                        rank=rank,
                         num_workers=max(1, int(prefetch_workers)),
                         sampler=sampler,
                     )
@@ -2273,11 +2530,12 @@ def train_trajectory_bc_steps(
                                 else [rounds[i] for i in idxs]
                             )
                             if aug_gen is not None:
-                                seed_i = (
-                                    rank_aug_seed
-                                    + int(sampler.epoch) * 1_000_003
-                                    + int(cursor_pos) * 10_007
-                                ) & 0x7FFF_FFFF_FFFF_FFFF
+                                seed_i = bc_aug_seed_for_cursor(
+                                    int(aug_seed),
+                                    int(rank),
+                                    int(sampler.epoch),
+                                    int(cursor_pos),
+                                )
                                 aug_gen.manual_seed(seed_i)
                             yield cursor_pos, collate_round_batch(
                                 batch_rounds,
@@ -2305,18 +2563,25 @@ def train_trajectory_bc_steps(
                             raise step_pull_exc
                         if not micro_group:
                             break
+                        all_exhausted = bool(max_steps is None and sampler.cursor >= len(sampler))
                         denom_overrides = _compute_microgroup_denoms(
                             micro_group, is_dist=False, world_size=1, device=device
                         )
                     else:
-                        denom_overrides, any_pull_fatal, active_ranks = (
-                            _sync_bc_microgroup_pull_and_denoms(
-                                micro_group,
-                                local_pull_fatal=(step_pull_exc is not None),
-                                is_dist=True,
-                                world_size=world_size,
-                                device=device,
-                            )
+                        local_exhausted = bool(max_steps is None and sampler.cursor >= len(sampler))
+                        (
+                            denom_overrides,
+                            any_pull_fatal,
+                            active_ranks,
+                            all_exhausted,
+                            micro_len_mismatch,
+                        ) = _sync_bc_microgroup_pull_and_denoms(
+                            micro_group,
+                            local_pull_fatal=(step_pull_exc is not None),
+                            local_exhausted=local_exhausted,
+                            is_dist=True,
+                            world_size=world_size,
+                            device=device,
                         )
                         if any_pull_fatal:
                             if step_pull_exc is not None:
@@ -2326,9 +2591,10 @@ def train_trajectory_bc_steps(
                             break
                         if active_ranks == 0:
                             break
-                        if active_ranks != world_size:
+                        if active_ranks != world_size or micro_len_mismatch:
                             epoch_body_exc = RuntimeError(
-                                f"BC DDP rank batch exhaustion mismatch: active_ranks={active_ranks} != world_size={world_size}."
+                                f"BC DDP rank batch exhaustion mismatch: active_ranks={active_ranks} != world_size={world_size}, "
+                                f"micro_len_mismatch={micro_len_mismatch}."
                             )
                             break
 
@@ -2337,88 +2603,111 @@ def train_trajectory_bc_steps(
                     local_fatal = False
                     skipped_forward = bool(last_fatal_msg)
                     last_forward_armed_reducer = False
+                    backward_started_on_last_micro = False
                     local_fatal_msg = last_fatal_msg
+                    local_fatal_exc: BaseException | None = None
                     loss_bad = zero_b
-                    out: dict[str, Tensor] = last_out if last_out is not None else {}
+                    step_stats = zero_stats_f64
 
                     if skipped_forward:
                         local_fatal = True
                     else:
                         for m_idx, batch_cpu in enumerate(micro_group):
-                            batch_dev = {
-                                k: v.to(device=device, non_blocking=True)
-                                for k, v in batch_cpu.items()
-                            }
-                            is_last_micro = m_idx == len(micro_group) - 1
-                            sync_ctx = (
-                                model.no_sync()
-                                if (ddp_model and not is_last_micro)
-                                else contextlib.nullcontext()
-                            )
-                            with sync_ctx:
-                                with torch.autocast(
-                                    device_type=device.type,
-                                    dtype=amp_dtype or torch.float32,
-                                    enabled=bool(is_amp),
-                                    cache_enabled=False,
-                                ):
-                                    out = model(
-                                        batch_dev,
-                                        denom_overrides=denom_overrides,
-                                        ddp_world_size=world_size,
-                                    )
-                                if ddp_model and is_last_micro:
-                                    last_forward_armed_reducer = True
-                                loss = out["loss"]
-                                if loss_transform is not None:
-                                    loss = loss_transform(loss, step)
+                            try:
+                                batch_dev = {
+                                    k: v.to(device=device, non_blocking=True)
+                                    for k, v in batch_cpu.items()
+                                }
+                                is_last_micro = m_idx == len(micro_group) - 1
+                                sync_ctx = (
+                                    model.no_sync()
+                                    if (ddp_model and not is_last_micro)
+                                    else contextlib.nullcontext()
+                                )
+                                with sync_ctx:
+                                    with torch.autocast(
+                                        device_type=device.type,
+                                        dtype=amp_dtype or torch.float32,
+                                        enabled=bool(is_amp),
+                                        cache_enabled=False,
+                                    ):
+                                        out = model(
+                                            batch_dev,
+                                            denom_overrides=denom_overrides,
+                                            ddp_world_size=world_size,
+                                            return_metric_stats=True,
+                                        )
+                                    if ddp_model and is_last_micro:
+                                        last_forward_armed_reducer = True
+                                    mb_stats = out["_metric_stats"]
+                                    if m_idx == 0:
+                                        step_stats = mb_stats.clone()
+                                    else:
+                                        step_stats.add_(mb_stats)
+                                    loss = out["loss"]
+                                    if loss_transform is not None:
+                                        loss = loss_transform(loss, step)
 
-                                if (
-                                    not isinstance(loss, Tensor)
-                                    or loss.numel() != 1
-                                    or not loss.requires_grad
-                                    or loss.grad_fn is None
-                                ):
-                                    local_fatal = True
-                                    local_fatal_msg = (
-                                        "BC training loss has no autograd graph (requires_grad=False or grad_fn is None); "
-                                        "aborting before backward/optimizer update."
-                                    )
-                                    break
-
-                                reachable_ids, has_reentrant_ckpt = _collect_reachable_autograd_param_ids(loss)
-                                opt_reach = any(id(p) in reachable_ids for _, p in expected_active_named)
-                                if not opt_reach:
-                                    local_fatal = True
-                                    local_fatal_msg = (
-                                        "Disconnected BC computation graph detected before backward: trainable parameters "
-                                        "not connected to loss (<no optimizer parameters connected to loss>)."
-                                    )
-                                    break
-                                if not has_reentrant_ckpt:
-                                    pre_disc = [
-                                        n for n, p in expected_active_named if id(p) not in reachable_ids
-                                    ]
-                                    if pre_disc:
+                                    if (
+                                        not isinstance(loss, Tensor)
+                                        or loss.numel() != 1
+                                        or not loss.requires_grad
+                                        or loss.grad_fn is None
+                                    ):
                                         local_fatal = True
                                         local_fatal_msg = (
-                                            "Disconnected BC computation graph detected before backward: trainable parameters "
-                                            f"not connected to loss ({pre_disc[:8]}{'...' if len(pre_disc) > 8 else ''})."
+                                            "BC training loss has no autograd graph (requires_grad=False or grad_fn is None); "
+                                            "aborting before backward/optimizer update."
                                         )
                                         break
 
-                                loss_bad = loss_bad | (~torch.isfinite(loss.detach())).reshape(())
-                                scaler.scale(loss).backward()
+                                    reachable_ids, has_reentrant_ckpt = _collect_reachable_autograd_param_ids(loss)
+                                    opt_reach = any(id(p) in reachable_ids for _, p in expected_active_named)
+                                    if not opt_reach:
+                                        local_fatal = True
+                                        local_fatal_msg = (
+                                            "Disconnected BC computation graph detected before backward: trainable parameters "
+                                            "not connected to loss (<no optimizer parameters connected to loss>)."
+                                        )
+                                        break
+                                    if not has_reentrant_ckpt:
+                                        pre_disc = [
+                                            n for n, p in expected_active_named if id(p) not in reachable_ids
+                                        ]
+                                        if pre_disc:
+                                            local_fatal = True
+                                            local_fatal_msg = (
+                                                "Disconnected BC computation graph detected before backward: trainable parameters "
+                                                f"not connected to loss ({pre_disc[:8]}{'...' if len(pre_disc) > 8 else ''})."
+                                            )
+                                            break
+
+                                    loss_bad = loss_bad | (~torch.isfinite(loss.detach())).reshape(())
+                                    if ddp_model and is_last_micro:
+                                        backward_started_on_last_micro = True
+                                    scaler.scale(loss).backward()
+                            except BaseException as exc:  # noqa: BLE001
+                                if not (is_dist and world_size > 1) or backward_started_on_last_micro:
+                                    raise
+                                local_fatal = True
+                                local_fatal_exc = exc
+                                local_fatal_msg = f"{type(exc).__name__}: {exc}"
+                                break
 
                     if local_fatal:
                         last_fatal_msg = local_fatal_msg
+                        if last_fatal_exc is None and local_fatal_exc is not None:
+                            last_fatal_exc = local_fatal_exc
                         optimizer.zero_grad(set_to_none=True)
                         if not (is_dist and world_size > 1):
                             _grad_scaler_reset_optimizer_state(scaler, optimizer)
+                            if local_fatal_exc is not None:
+                                raise RuntimeError(local_fatal_msg) from local_fatal_exc
                             raise RuntimeError(local_fatal_msg)
                         dummy_ddp_zero_loss(
                             model, device, prepare_reducer=(ddp_model and not last_forward_armed_reducer)
                         ).backward()
+                        _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
                         loss_bad = zero_b
                         grad_bad = zero_b
                         grad_norm = zero_f32
@@ -2432,36 +2721,54 @@ def train_trajectory_bc_steps(
                                 f"no gradients ({post_disc[:8]}{'...' if len(post_disc) > 8 else ''})."
                             )
                             last_fatal_msg = local_fatal_msg
+                            optimizer.zero_grad(set_to_none=True)
                             if not (is_dist and world_size > 1):
-                                optimizer.zero_grad(set_to_none=True)
                                 _grad_scaler_reset_optimizer_state(scaler, optimizer)
                                 raise RuntimeError(local_fatal_msg)
+                            _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
                             loss_bad = zero_b
                             grad_bad = zero_b
                             grad_norm = zero_f32
                             params_with_grad = []
                         else:
                             if post_backward_hook is not None:
-                                post_backward_hook(model, optimizer, step)
-                            if scaler.is_enabled():
-                                scaler.unscale_(optimizer)
+                                try:
+                                    post_backward_hook(model, optimizer, step)
+                                except BaseException as exc:  # noqa: BLE001
+                                    if not (is_dist and world_size > 1):
+                                        raise
+                                    local_fatal = True
+                                    local_fatal_exc = exc
+                                    local_fatal_msg = f"{type(exc).__name__}: {exc}"
+                                    last_fatal_msg = local_fatal_msg
+                                    if last_fatal_exc is None:
+                                        last_fatal_exc = exc
+                                    optimizer.zero_grad(set_to_none=True)
+                                    _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
+                                    loss_bad = zero_b
+                                    grad_bad = zero_b
+                                    grad_norm = zero_f32
+                                    params_with_grad = []
+                            if not local_fatal:
+                                if scaler.is_enabled():
+                                    scaler.unscale_(optimizer)
 
-                            params_with_grad = []
-                            grads: list[Tensor] = []
-                            for group in optimizer.param_groups:
-                                for p in group["params"]:
-                                    if p.grad is not None:
-                                        params_with_grad.append(p)
-                                        grads.append(p.grad)
+                                params_with_grad = []
+                                grads: list[Tensor] = []
+                                for group in optimizer.param_groups:
+                                    for p in group["params"]:
+                                        if p.grad is not None:
+                                            params_with_grad.append(p)
+                                            grads.append(p.grad)
 
-                            grad_norm, grad_bad = _compute_bc_grad_norm_and_nonfinite(
-                                grads, device=device
-                            )
-                            if scaler.is_enabled():
-                                scaler_bad = _grad_scaler_detect_nonfinite(
-                                    scaler, optimizer, device=device, zero_f32=zero_f32
+                                grad_norm, grad_bad = _compute_bc_grad_norm_and_nonfinite(
+                                    grads, device=device
                                 )
-                                grad_bad = grad_bad | scaler_bad
+                                if scaler.is_enabled():
+                                    scaler_bad = _grad_scaler_detect_nonfinite(
+                                        scaler, optimizer, device=device, zero_f32=zero_f32
+                                    )
+                                    grad_bad = grad_bad | scaler_bad
 
                     fatal_any, loss_bad, grad_bad = sync_ddp_step_status(
                         one_b if local_fatal else zero_b,
@@ -2483,9 +2790,10 @@ def train_trajectory_bc_steps(
                                 if (is_dist and world_size > 1 and not local_fatal)
                                 else ""
                             )
-                            raise RuntimeError(
-                                (last_fatal_msg or "Fatal BC autograd/disconnected-graph error") + suffix
-                            )
+                            err_msg = (last_fatal_msg or "Fatal BC autograd/disconnected-graph error") + suffix
+                            if last_fatal_exc is not None:
+                                raise RuntimeError(err_msg) from last_fatal_exc
+                            raise RuntimeError(err_msg)
                         if params_with_grad and grad_clip > 0.0:
                             safe_norm = torch.where(step_bad, clip_f32, grad_norm)
                             torch.nn.utils.clip_grads_with_norm_(
@@ -2534,15 +2842,26 @@ def train_trajectory_bc_steps(
                     optimizer.zero_grad(set_to_none=True)
 
                     step += 1
-                    last_out = out
+                    last_step_stats = step_stats
                     step_bad_i = count_bad.to(dtype=torch.int64)
                     skipped_steps_t.add_(step_bad_i)
                     optimizer_steps_t.add_(1 - step_bad_i)
                     nonfinite_loss_steps_t.add_(loss_bad.to(dtype=torch.int64))
                     nonfinite_grad_steps_t.add_(grad_bad.to(dtype=torch.int64))
+                    consecutive_bad_t.copy_(
+                        torch.where(count_bad, consecutive_bad_t + 1, zero_i64)
+                    )
+                    peak_consecutive_bad_t.copy_(
+                        torch.maximum(peak_consecutive_bad_t, consecutive_bad_t)
+                    )
 
                     at_end = (max_steps is not None and step >= max_steps) or (
-                        max_steps is None and sampler.cursor >= len(sampler)
+                        max_steps is None
+                        and (
+                            all_exhausted
+                            if (is_dist and world_size > 1)
+                            else sampler.cursor >= len(sampler)
+                        )
                     )
                     need_ckpt = (
                         ckpt_dir is not None and checkpoint_every > 0 and step % checkpoint_every == 0
@@ -2555,15 +2874,18 @@ def train_trajectory_bc_steps(
                         or (log_interval > 0 and step % log_interval == 0)
                     )
                     if need_sync:
-                        last_metrics, last_stats = _flush_metrics(out)
+                        last_metrics, last_stats = _flush_metrics(step_stats)
+                        last_flushed_step = step
+                        _emit_step_telemetry(last_metrics, last_stats, step)
                     if need_ckpt:
                         assert ckpt_dir is not None
                         if aug_gen is not None:
-                            sync_seed = (
-                                rank_aug_seed
-                                + int(sampler.epoch) * 1_000_003
-                                + int(sampler.cursor) * 10_007
-                            ) & 0x7FFF_FFFF_FFFF_FFFF
+                            sync_seed = bc_aug_seed_for_cursor(
+                                int(aug_seed),
+                                int(rank),
+                                int(sampler.epoch),
+                                int(sampler.cursor),
+                            )
                             aug_gen.manual_seed(sync_seed)
                         save_trajectory_bc_checkpoint(
                             ckpt_dir,
@@ -2576,7 +2898,12 @@ def train_trajectory_bc_steps(
                             grad_scaler=scaler,
                             aug_generator=aug_gen,
                             numerical_stats=last_stats,
+                            export_actor=(
+                                not require_optimizer_progress
+                                or last_stats["optimizer_steps"] > 0
+                            ),
                         )
+                        last_saved_ckpt_step = step
             except BaseException as exc:  # noqa: BLE001
                 epoch_body_exc = exc
             finally:
@@ -2604,21 +2931,51 @@ def train_trajectory_bc_steps(
                 if len(sampler) == 0:
                     break
 
-        if last_out is not None and not last_metrics:
-            last_metrics, last_stats = _flush_metrics(last_out)
+        if last_step_stats is not None and last_flushed_step != step:
+            last_metrics, last_stats = _flush_metrics(last_step_stats)
+            last_flushed_step = step
+            _emit_step_telemetry(last_metrics, last_stats, step)
+
+        had_training_work = (max_steps is None) or (start_step < int(max_steps))
+        if require_optimizer_progress and had_training_work:
+            delta_opt_steps = int(last_stats["optimizer_steps"]) - start_optimizer_steps
+            if delta_opt_steps <= 0:
+                raise RuntimeError(
+                    "Trajectory BC completed with zero effective optimizer updates "
+                    f"(delta_optimizer_steps=0, step={start_step}->{step}, "
+                    f"skipped_steps={last_stats['skipped_steps']}, "
+                    f"nonfinite_loss={last_stats['nonfinite_loss_steps']}, "
+                    f"nonfinite_grad={last_stats['nonfinite_grad_steps']}). "
+                    "Check dataset size, drop_last, and numerical stability."
+                )
 
         return {
             "step": step,
+            "last_flushed_step": last_flushed_step,
+            "last_saved_ckpt_step": last_saved_ckpt_step,
             "optimizer_steps": last_stats["optimizer_steps"],
             "skipped_steps": last_stats["skipped_steps"],
             "nonfinite_loss_steps": last_stats["nonfinite_loss_steps"],
             "nonfinite_grad_steps": last_stats["nonfinite_grad_steps"],
+            "consecutive_nonfinite_steps": last_stats["consecutive_nonfinite_steps"],
+            "peak_consecutive_nonfinite_steps": last_stats["peak_consecutive_nonfinite_steps"],
             "sampler_state": sampler.state_dict(),
             "metrics": last_metrics,
         }
     finally:
+        outer_exc = sys.exc_info()[1]
+        if ddp_model and orig_ddp_broadcast_buffers is not None:
+            model.broadcast_buffers = orig_ddp_broadcast_buffers
         if owns_sampler and hasattr(sampler, "close"):
-            sampler.close()
+            try:
+                sampler.close()
+            except Exception as close_exc:  # noqa: BLE001
+                if outer_exc is not None:
+                    attach_cleanup_error_diagnostic(
+                        outer_exc, close_exc, context="bc_sampler_close"
+                    )
+                else:
+                    raise
 
 
 __all__ = [
@@ -2626,6 +2983,7 @@ __all__ = [
     "LengthBucketBatchSampler",
     "RoundTrajectory",
     "TrajectoryBCModel",
+    "bc_aug_seed_for_cursor",
     "build_round_trajectories_from_raw",
     "classify_action_id",
     "collate_round_batch",

@@ -15,6 +15,7 @@ from kanachan.nn.structured_dual_decoder import (
     structured_v2_schema,
 )
 from kanachan.nn.structured_iql import V2_OBS_KEYS
+from kanachan.structured_v2 import DEFAULT_REWARD_WEIGHTS, validate_reward_weights
 
 
 OBSERVATION_KEYS = ["sparse", "numeric", "progression", "candidates"]
@@ -39,6 +40,9 @@ def backbone_kwargs(config, *, checkpointing, dtype):
             "cand_self_attn": getattr(config, "cand_self_attn", True),
             "head_type": getattr(config, "head_type", "factorized"),
             "enable_early_shape_hint": getattr(config, "enable_early_shape_hint", False),
+            "reward_weights": validate_reward_weights(
+                getattr(config, "reward_weights", DEFAULT_REWARD_WEIGHTS)
+            ),
             "include_room_level": bool(getattr(config, "include_room_level", False)),
             "rope_base": config.rope_base,
             "checkpointing": checkpointing,
@@ -255,7 +259,7 @@ def network_description(network, config, *, dtype, state=False, final_rank=False
     )
     modules = [
         (encoder_tdm, backbone_kwargs(
-            config.encoder, checkpointing=config.checkpointing, dtype=dtype
+            config.encoder, checkpointing=False, dtype=dtype
         ), enc_in_keys),
         (head_tdm, head_args, list(head_tdm.in_keys)),
     ]

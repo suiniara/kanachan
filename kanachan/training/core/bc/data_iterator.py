@@ -218,6 +218,8 @@ class DataIterator(object):
         return self.parse_line(self.next_line())
 
     def next_line(self) -> str:
+        if self.__fp is None or self.__fp.closed:
+            raise StopIteration
         worker_info = get_worker_info()
         try:
             line = next(self.__fp)

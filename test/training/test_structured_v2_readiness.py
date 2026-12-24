@@ -6,6 +6,7 @@ import gzip
 import json
 import os
 import random
+import re
 import socket
 import subprocess
 import sys
@@ -56,7 +57,9 @@ from kanachan.training.core.optimizers import (
 )
 from kanachan.training.core.rl.rewards import configured_reward
 from kanachan.training.core.test_env import (
+    is_distributed_test_enabled,
     require_or_skip_cuda,
+    require_or_skip_distributed,
     require_or_skip_real_data,
 )
 from kanachan.training.grp import (
@@ -187,6 +190,7 @@ def _make_complete_tonpuusen_bc_lines(
 def _make_complete_rl_game_lines(
     *,
     seat: int = 0,
+    uuid: str = "",
     scores_list: tuple[tuple[int, int, int, int], ...] = (
         (25000, 25000, 25000, 25000),
         (28000, 24000, 24000, 24000),
@@ -204,7 +208,7 @@ def _make_complete_rl_game_lines(
     lines.append(
         "\t".join(
             [
-                "",
+                uuid,
                 ",".join(map(str, sp0)),
                 ",".join(map(str, nu0)),
                 "0",
@@ -226,7 +230,7 @@ def _make_complete_rl_game_lines(
     lines.append(
         "\t".join(
             [
-                "",
+                uuid,
                 ",".join(map(str, sp1)),
                 ",".join(map(str, nu1)),
                 f"0,{5 + seat * 148}",
@@ -248,7 +252,7 @@ def _make_complete_rl_game_lines(
     lines.append(
         "\t".join(
             [
-                "",
+                uuid,
                 ",".join(map(str, sp2)),
                 ",".join(map(str, nu2)),
                 "0",
@@ -306,6 +310,34 @@ def _train_passing_test_grp(path: Path, *, num_games: int = 24) -> Path:
     return path
 
 
+def _resolve_windows_gloo_ifname() -> str | None:
+    if os.environ.get("GLOO_SOCKET_IFNAME"):
+        return os.environ["GLOO_SOCKET_IFNAME"]
+    if os.name != "nt":
+        return None
+    try:
+        ip_proc = subprocess.run(
+            ["ipconfig"],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=5,
+        )
+    except Exception:
+        return None
+    cur_if: str | None = None
+    host_ip = socket.gethostbyname(socket.gethostname())
+    for line in ip_proc.stdout.splitlines():
+        s = line.strip()
+        if line and not line[0].isspace() and s.endswith(":"):
+            m = re.search(r"(?:adapter|适配器)\s+(.+):$", s, flags=re.IGNORECASE)
+            cur_if = m.group(1).strip() if m else s[:-1].strip()
+        elif host_ip in s and cur_if:
+            return cur_if
+    return None
+
+
 def _ddp_env(rank: int, world_size: int, port: int) -> dict[str, str]:
     env = dict(os.environ)
     env.update(
@@ -316,7 +348,6 @@ def _ddp_env(rank: int, world_size: int, port: int) -> dict[str, str]:
             "MKL_NUM_THREADS": "1",
             "USE_LIBUV": "0",
             "KANACHAN_TEST_DISTRIBUTED": "1",
-            "GLOO_SOCKET_IFNAME": env.get("GLOO_SOCKET_IFNAME", "singbox_tun"),
             "MASTER_ADDR": "127.0.0.1",
             "MASTER_PORT": str(port),
             "WORLD_SIZE": str(world_size),
@@ -324,6 +355,9 @@ def _ddp_env(rank: int, world_size: int, port: int) -> dict[str, str]:
             "LOCAL_RANK": str(rank),
         }
     )
+    ifname = _resolve_windows_gloo_ifname()
+    if ifname:
+        env["GLOO_SOCKET_IFNAME"] = ifname
     return env
 
 
@@ -532,7 +566,7 @@ class TestStructuredV2Readiness(unittest.TestCase):
 
             rl_lines: list[str] = []
             for g in range(4):
-                rl_lines.extend(_make_complete_rl_game_lines(seat=g % 4))
+                rl_lines.extend(_make_complete_rl_game_lines(seat=g % 4, uuid=f"rl-g-{g}"))
             with gzip.open(rl_file, "wt", encoding="utf-8") as fp:
                 fp.writelines(rl_lines)
 
@@ -734,6 +768,7 @@ class TestStructuredV2Readiness(unittest.TestCase):
         # Exactly 1 ghost batch (weight 0.0) appended on rank 2 so 2+2+1+ghost = 2+2+2
         self.assertEqual(sum(1 for s in samplers for w in s.batch_weights if w == 0.0), 1)
 
+        require_or_skip_distributed(self, context="2-rank BC/IQL DDP resume")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bc_p = root / "ddp.bc.tsv.gz"
@@ -874,6 +909,7 @@ class TestStructuredV2Readiness(unittest.TestCase):
         self.assertFalse(hasattr(joint_v2_mod, "_sync_ddp_fatal_code"))
         self.assertFalse(hasattr(tv2_mod, "_sync_ddp_fatal_code"))
 
+        require_or_skip_distributed(self, context="2-rank DDP fatal sync check")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bc_p = root / "fatal.bc.tsv"
@@ -1132,14 +1168,15 @@ class TestStructuredV2Readiness(unittest.TestCase):
                 torch.testing.assert_close(p.grad, g_single[n], atol=1e-6, rtol=1e-5)
 
         # 2-rank DDP gradient equivalence with uneven split (rank0=[r0], rank1=[r1, r2])
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            rds_p = root / "rounds.pt"
-            torch.save(all_rds, rds_p)
-            _spawn_2rank("--ddp-fr-grad-worker", str(root), str(rds_p))
-            g_ddp = torch.load(root / "ddp_grads.pt", weights_only=True)
-            for n in g_single:
-                torch.testing.assert_close(g_ddp[n], g_single[n], atol=1e-6, rtol=1e-5)
+        if is_distributed_test_enabled():
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                rds_p = root / "rounds.pt"
+                torch.save(all_rds, rds_p)
+                _spawn_2rank("--ddp-fr-grad-worker", str(root), str(rds_p))
+                g_ddp = torch.load(root / "ddp_grads.pt", weights_only=True)
+                for n in g_single:
+                    torch.testing.assert_close(g_ddp[n], g_single[n], atol=1e-6, rtol=1e-5)
 
     # ------------------------------------------------------------------
     # §8: Corrected Audit Coverage Semantics (PAD vs 1..6 + 3 Furiten + 6 Kan)

@@ -178,3 +178,37 @@ def dump(decoder_config: Any, prefix: str = "") -> None:
             prefix,
             decoder_config.dueling_network,
         )
+
+
+def validate_structured_v2_decoder(decoder_config: Any, encoder_dimension: int) -> None:
+    """Validate decoder overrides for Structured V2 modes (single defaults or global_actions)."""
+    validate(decoder_config, int(encoder_dimension))
+    is_single_defaults = (
+        int(decoder_config.num_layers) == 1
+        and getattr(decoder_config, "activation_function", None) is None
+        and getattr(decoder_config, "dropout", None) is None
+        and not bool(getattr(decoder_config, "layer_normalization", False))
+        and getattr(decoder_config, "dimension", None) is None
+    )
+    is_global_actions = (
+        int(decoder_config.num_layers) == 2
+        and getattr(decoder_config, "activation_function", None) == "silu"
+        and getattr(decoder_config, "dropout", None) == 0.0
+        and not bool(getattr(decoder_config, "layer_normalization", False))
+        and getattr(decoder_config, "dimension", None) in (None, int(encoder_dimension))
+    )
+    if not (is_single_defaults or is_global_actions):
+        raise ValueError(
+            "structured_dual_v2 requires decoder=single (defaults) or decoder=global_actions "
+            f"(num_layers=2, activation_function='silu', dropout=0.0, layer_normalization=False), got "
+            f"num_layers={decoder_config.num_layers!r}, "
+            f"activation_function={getattr(decoder_config, 'activation_function', None)!r}, "
+            f"dropout={getattr(decoder_config, 'dropout', None)!r}, "
+            f"layer_normalization={getattr(decoder_config, 'layer_normalization', False)!r}, "
+            f"dimension={getattr(decoder_config, 'dimension', None)!r}."
+        )
+    if getattr(decoder_config, "candidate_features", "none") not in ("none", "structured_v2"):
+        raise ValueError(
+            f"structured_dual_v2 does not support decoder.candidate_features="
+            f"{decoder_config.candidate_features!r}."
+        )

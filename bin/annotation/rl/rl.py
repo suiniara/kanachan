@@ -11,17 +11,18 @@ import bz2
 import gzip
 
 
-_AnnotationKey: TypeAlias = tuple[str, int, int, int, int, int, int]
+_AnnotationKey: TypeAlias = tuple[str, int, int, int, int, int, int, int]
 _GameKey: TypeAlias = tuple[str, int]
 _RoundKey: TypeAlias = tuple[str, int, int, int, int]
 
 
 def _get_annotation_key(
-    uuid: str, sparse: str, numeric: str, progression: str
+    uuid: str, sparse: str, numeric: str, progression: str, candidates: str
 ) -> _AnnotationKey:
     sparse_fields = [int(x) for x in sparse.split(",")]
     numeric_fields = [int(x) for x in numeric.split(",")]
     progression_fields = [int(x) for x in progression.split(",")]
+    candidate_fields = [int(x) for x in candidates.split(",")]
 
     seat = sparse_fields[6] - 71
     assert 0 <= seat and seat < 4
@@ -29,15 +30,17 @@ def _get_annotation_key(
     assert 0 <= chang and chang < 3
     ju = sparse_fields[8] - 78  # pylint: disable=invalid-name
     assert 0 <= ju and ju < 4
-    num_drawn_tiles = sparse_fields[9] - 82
-    assert 0 <= num_drawn_tiles and num_drawn_tiles <= 69
+    # sparse[9] - 82 is remaining wall tile count (counts DOWN as tiles are drawn).
+    left_tiles = sparse_fields[9] - 82
+    assert 0 <= left_tiles and left_tiles <= 69
 
     ben = numeric_fields[0]
     assert ben >= 0
 
     turn = len(progression_fields)
+    is_own_turn = 1 if any(0 <= c < 221 for c in candidate_fields) else 0
 
-    return uuid, seat, chang, ju, ben, turn, num_drawn_tiles
+    return uuid, seat, chang, ju, ben, turn, -left_tiles, is_own_turn
 
 
 def _get_keys(
@@ -69,7 +72,7 @@ def _parse(
         columns = line.split("\t")
         if len(columns) != 8:
             raise RuntimeError(f"An invalid line: {line}")
-        uuid, sparse, numeric, progression, _, _, _, results = columns
+        uuid, sparse, numeric, progression, candidates, _, _, results = columns
 
         sparse_fields = [int(x) for x in sparse.split(",")]
         room = sparse_fields[0]
@@ -84,7 +87,7 @@ def _parse(
             continue
 
         annotation_key = _get_annotation_key(
-            uuid, sparse, numeric, progression
+            uuid, sparse, numeric, progression, candidates
         )
 
         annotation = (annotation_key, line)

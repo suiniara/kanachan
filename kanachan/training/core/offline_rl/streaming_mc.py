@@ -134,6 +134,8 @@ class StreamingMCPrefetch:
                 arguments["rewrite_grades"],
             ),
         }
+        if feature_mode == "structured_v2":
+            self.identity["enable_early_shape_hint"] = bool(enable_early_shape_hint)
         self.arguments = dict(arguments, pin_memory=False)
         self.seed, self.capacity, self.threads = seed, batches, threads
         self.pin_memory = pin_memory

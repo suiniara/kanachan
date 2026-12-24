@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import datetime
+from contextlib import ExitStack
 import logging
 import math
 import os
@@ -125,7 +126,9 @@ def _training(
         "dtype": amp_dtype,
         "enabled": is_amp_enabled,
     }
-    grad_scaler = GradScaler("cuda", enabled=is_amp_enabled)
+    grad_scaler = GradScaler(
+        "cuda", enabled=(is_amp_enabled and amp_dtype == torch.float16)
+    )
     if initial_grad_scaler_state is not None and grad_scaler.is_enabled():
         grad_scaler.load_state_dict(initial_grad_scaler_state)
 
@@ -265,7 +268,7 @@ def _training(
             rescale_gradients(policy_model, normalization)
             pending_samples = 0
             grad_scaler.unscale_(optimizer)
-            is_grad_nonfinite = is_gradient_nonfinite(policy_model)
+            is_grad_nonfinite = is_gradient_nonfinite(policy_model).to(dtype=torch.int32)
             if world_size >= 2:
                 all_reduce(is_grad_nonfinite)
             if is_grad_nonfinite.item() >= 1:
@@ -535,7 +538,7 @@ def _main(config: DictConfig) -> None:
         scheduler_snapshot_path = Path(
             config.initial_model_prefix / f"scheduler{infix}.pth"
         )
-        if optimizer_snapshot_path is None:
+        if not scheduler_snapshot_path.is_file() or optimizer_snapshot_path is None:
             scheduler_snapshot_path = None
 
     if not config.q_model.exists():
@@ -579,10 +582,10 @@ def _main(config: DictConfig) -> None:
         )
         raise RuntimeError(errmsg)
 
-    if config.max_gradient_norm <= 0.0:
+    if not math.isfinite(config.max_gradient_norm) or config.max_gradient_norm <= 0.0:
         errmsg = (
             f"{config.max_gradient_norm}: "
-            "`max_gradient_norm` must be a positive real value."
+            "`max_gradient_norm` must be a finite positive real value."
         )
         raise RuntimeError(errmsg)
 
@@ -762,7 +765,12 @@ def _main(config: DictConfig) -> None:
         encoder_tdm, decoder_tdm, decode_converter_tdm, argmax_tdm
     )
 
+    from kanachan.nn.structured_dual_decoder import StructuredDualDecoder
+
     network_tdm.requires_grad_(True)
+    for _mod in network_tdm.modules():
+        if isinstance(_mod, StructuredDualDecoder):
+            _mod.freeze_static_inactive_params(use_d1_seq=False)
     network_tdm.train()
     network_tdm = network_tdm.to(device=device, dtype=dtype)
     if world_size >= 2:
@@ -771,6 +779,9 @@ def _main(config: DictConfig) -> None:
         assert isinstance(network_tdm, nn.Module)
 
     network_tdm_to_save.requires_grad_(True)
+    for _mod in network_tdm_to_save.modules():
+        if isinstance(_mod, StructuredDualDecoder):
+            _mod.freeze_static_inactive_params(use_d1_seq=False)
     network_tdm_to_save.train()
     network_tdm_to_save = network_tdm_to_save.to(device=device, dtype=dtype)
 
@@ -801,27 +812,27 @@ def _main(config: DictConfig) -> None:
         assert decoder_snapshot_path is not None
 
         encoder_state_dict = torch.load(
-            encoder_snapshot_path, map_location="cpu"
+            encoder_snapshot_path, map_location="cpu", weights_only=True
         )
         encoder.load_state_dict(encoder_state_dict)
         encoder.to(device=device, dtype=dtype)
 
         decoder_state_dict = torch.load(
-            decoder_snapshot_path, map_location="cpu"
+            decoder_snapshot_path, map_location="cpu", weights_only=True
         )
         decoder.load_state_dict(decoder_state_dict)
         decoder.to(device=device, dtype=dtype)
 
         if optimizer_snapshot_path is not None:
             optimizer_state_dict = torch.load(
-                optimizer_snapshot_path, map_location="cpu"
+                optimizer_snapshot_path, map_location="cpu", weights_only=True
             )
             optimizer.load_state_dict(optimizer_state_dict)
 
         if scheduler_snapshot_path is not None and scheduler is not None:
             assert scheduler_snapshot_path is not None
             scheduler_state_dict = torch.load(
-                scheduler_snapshot_path, map_location="cpu"
+                scheduler_snapshot_path, map_location="cpu", weights_only=True
             )
             scheduler.load_state_dict(scheduler_state_dict)
 
@@ -863,7 +874,7 @@ def _main(config: DictConfig) -> None:
                         dump_object(
                             encoder,
                             [],
-                            backbone_kwargs(config.encoder, checkpointing=config.checkpointing, dtype=dtype),
+                            backbone_kwargs(config.encoder, checkpointing=False, dtype=dtype),
                         ),
                     ],
                     {
@@ -914,7 +925,9 @@ def _main(config: DictConfig) -> None:
             ],
             {},
         )
-        torch.save(state, snapshots_path / f"model{infix}.kanachan")
+        from kanachan.training.online.state import cpu_state
+
+        torch.save(cpu_state(state), snapshots_path / f"model{infix}.kanachan")
 
         cursor = (
             resume_num_samples
@@ -932,12 +945,19 @@ def _main(config: DictConfig) -> None:
                 grad_scaler_state,
             ),
         )
-        decision_checkpoint.save(snapshots_path, infix, decision_recipe, algorithm="awr")
+        decision_checkpoint.save(
+            snapshots_path,
+            infix,
+            decision_recipe,
+            algorithm="awr",
+            include_cuda=(device.type == "cuda"),
+        )
 
     tensorboard_path = output_prefix / "tensorboard"
-    tensorboard_path.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        tensorboard_path.mkdir(parents=True, exist_ok=True)
 
-    with SummaryWriter(log_dir=tensorboard_path) as summary_writer:
+    with (SummaryWriter(log_dir=tensorboard_path) if rank == 0 else ExitStack()) as summary_writer:
         _training(
             device=device,
             dtype=dtype,

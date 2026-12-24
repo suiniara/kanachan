@@ -49,7 +49,12 @@ from kanachan.training.bc.trajectory_v2 import (
     train_trajectory_bc_steps,
 )
 from kanachan.training.core.optimizers import adamw_parameter_groups
-from kanachan.training.core.test_env import require_or_skip_distributed
+from kanachan.training.core.test_env import (
+    is_cuda_skipped,
+    is_strict_acceptance,
+    require_or_skip_cuda,
+    require_or_skip_distributed,
+)
 from kanachan.training.iql.joint_v2 import (
     attach_structured_v2_transition_features,
     build_joint_iql_optimizer,
@@ -134,9 +139,10 @@ def _run_2rank_workers(
     for rank in (0, 1):
         init_err_p = out_dir / f"{case_name}_init_err_r{rank}.txt"
         if init_err_p.is_file():
-            raise unittest.SkipTest(
-                f"Gloo environment initialization failed on rank {rank}: {init_err_p.read_text(encoding='utf-8')}"
-            )
+            msg = f"Gloo environment initialization failed on rank {rank}: {init_err_p.read_text(encoding='utf-8')}"
+            if is_strict_acceptance():
+                raise AssertionError(msg)
+            raise unittest.SkipTest(msg)
 
     for rank, (rc, out, err) in enumerate(outputs):
         if rc != 0:
@@ -1020,10 +1026,11 @@ class TestStructuredV2FollowupFixes(unittest.TestCase):
         self.assertEqual(res_gg["metrics"]["awr_ess_ratio"], 1.0)
 
         # Single-GPU CUDA zero-sync + multi-microbatch metric flush parity when CUDA is available
-        if torch.cuda.is_available():
+        run_cuda = (not is_cuda_skipped() and torch.cuda.is_available()) or is_strict_acceptance()
+        if run_cuda:
+            cuda_dev = require_or_skip_cuda(self, context="Joint IQL zero-sync CUDA metric test")
             import warnings
 
-            cuda_dev = torch.device("cuda:0")
             mod_cu = _build_iql_model(cuda_dev, use_cql=True)
             opt_cu = torch.optim.AdamW(
                 mod_cu.parameter_groups(base_lr=1e-3, weight_decay=0.01),
@@ -1241,11 +1248,12 @@ class TestStructuredV2FollowupFixes(unittest.TestCase):
                             self.assertEqual(len(sup), 1)
                             self.assertIsInstance(sup[0], RuntimeError)
                             self.assertIn("worker close boom (both_body_and_close_fail)", str(sup[0]))
-                            notes = getattr(exc, "__notes__", [])
-                            self.assertTrue(
-                                any("worker close boom (both_body_and_close_fail)" in n for n in notes),
-                                notes,
-                            )
+                            if hasattr(exc, "add_note"):
+                                notes = getattr(exc, "__notes__", [])
+                                self.assertTrue(
+                                    any("worker close boom (both_body_and_close_fail)" in n for n in notes),
+                                    notes,
+                                )
                         else:
                             raise ValueError(case)
 

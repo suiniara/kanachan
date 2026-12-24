@@ -10,8 +10,10 @@
 #include <cmath>
 #include <cstdint>
 #include <cstring>
+#include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace Kanachan::StructuredV2 {
@@ -20,8 +22,249 @@ namespace {
 constexpr float LN61 = 4.110873864173311f;
 constexpr float LN64001 = 11.066653989166727f;
 
-inline int calc_shanten_raw(std::array<int, 34> const& h34) {
-  return static_cast<int>(Nyanten::calculateReplacementNumber(h34)) - 1;
+using GroupDP = std::array<std::array<std::uint8_t, 2>, 5>;
+constexpr std::uint8_t DP_INF = 99;
+
+inline int group_of_tile34(int const t) noexcept {
+  return (t < 27) ? (t / 9) : 3;
+}
+
+inline bool has_no_melds(std::array<int, 34> const& m34) noexcept {
+  for (int i = 0; i < 34; ++i) {
+    if (m34[i] != 0) return false;
+  }
+  return true;
+}
+
+inline void calc_suit_dp(
+    int const* h,
+    int const* cap,
+    int const k_max,
+    GroupDP& out) noexcept {
+  alignas(64) std::uint8_t buf0[5][2][5][5];
+  alignas(64) std::uint8_t buf1[5][2][5][5];
+  std::uint8_t (*dp)[2][5][5] = buf0;
+  std::uint8_t (*ndp)[2][5][5] = buf1;
+  std::size_t const active_bytes = static_cast<std::size_t>(k_max + 1) * sizeof(buf0[0]);
+  std::memset(dp, DP_INF, active_bytes);
+  dp[0][0][0][0] = 0;
+
+  for (int i = 0; i < 9; ++i) {
+    std::memset(ndp, DP_INF, active_bytes);
+    int const hi = h[i];
+    int const ci = cap[i];
+    int const max_snew = (i <= 6) ? ci : 0;
+    int const m_lim = (i == 0) ? 0 : k_max;
+    int const p_lim = (i == 0) ? 0 : 1;
+    int const b_hi = (i == 0 || i == 8) ? 0 : ci;
+
+    for (int m = 0; m <= m_lim; ++m) {
+      int const max_tc = (m < k_max) ? 1 : 0;
+      int const a_cap = (i >= 2) ? std::min(m, ci) : 0;
+      for (int p = 0; p <= p_lim; ++p) {
+        int const max_pc = (p == 0) ? 1 : 0;
+        for (int a = 0; a <= a_cap; ++a) {
+          int const b_cap = std::min(b_hi, std::min(m - a, ci - a));
+          for (int b = 0; b <= b_cap; ++b) {
+            int const cur = static_cast<int>(dp[m][p][a][b]);
+            if (cur >= static_cast<int>(DP_INF)) continue;
+            int const ab = a + b;
+            for (int t_cnt = 0; t_cnt <= max_tc; ++t_cnt) {
+              for (int p_cnt = 0; p_cnt <= max_pc; ++p_cnt) {
+                int const base_w = ab + 3 * t_cnt + 2 * p_cnt;
+                if (base_w > ci) continue;
+                int const lim_s = std::min(max_snew, std::min(ci - base_w, k_max - m - t_cnt));
+                int const nm_base = m + t_cnt;
+                int const np_ = p + p_cnt;
+                for (int s_new = 0; s_new <= lim_s; ++s_new) {
+                  int const w = base_w + s_new;
+                  int const cost = cur + (w > hi ? w - hi : 0);
+                  std::uint8_t& dst = ndp[nm_base + s_new][np_][b][s_new];
+                  if (cost < static_cast<int>(dst)) {
+                    dst = static_cast<std::uint8_t>(cost);
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    std::swap(dp, ndp);
+  }
+  for (int m = 0; m <= 4; ++m) {
+    if (m <= k_max) {
+      out[m][0] = dp[m][0][0][0];
+      out[m][1] = dp[m][1][0][0];
+    } else {
+      out[m][0] = DP_INF;
+      out[m][1] = DP_INF;
+    }
+  }
+}
+
+inline void calc_honor_dp(
+    int const* h,
+    int const* cap,
+    int const k_max,
+    GroupDP& out) noexcept {
+  std::uint8_t buf0[5][2];
+  std::uint8_t buf1[5][2];
+  std::uint8_t (*dp)[2] = buf0;
+  std::uint8_t (*ndp)[2] = buf1;
+  std::size_t const active_bytes = static_cast<std::size_t>(k_max + 1) * sizeof(buf0[0]);
+  std::memset(dp, DP_INF, active_bytes);
+  dp[0][0] = 0;
+
+  for (int i = 0; i < 7; ++i) {
+    std::memset(ndp, DP_INF, active_bytes);
+    int const hi = h[i];
+    int const ci = cap[i];
+    int const m_lim = (i == 0) ? 0 : k_max;
+    int const p_lim = (i == 0) ? 0 : 1;
+    for (int m = 0; m <= m_lim; ++m) {
+      int const max_tc = (m < k_max) ? 1 : 0;
+      for (int p = 0; p <= p_lim; ++p) {
+        int const cur = static_cast<int>(dp[m][p]);
+        if (cur >= static_cast<int>(DP_INF)) continue;
+        int const max_pc = (p == 0) ? 1 : 0;
+        for (int t_cnt = 0; t_cnt <= max_tc; ++t_cnt) {
+          for (int p_cnt = 0; p_cnt <= max_pc; ++p_cnt) {
+            int const w = 3 * t_cnt + 2 * p_cnt;
+            if (w > ci) continue;
+            int const cost = cur + (w > hi ? w - hi : 0);
+            std::uint8_t& dst = ndp[m + t_cnt][p + p_cnt];
+            if (cost < static_cast<int>(dst)) {
+              dst = static_cast<std::uint8_t>(cost);
+            }
+          }
+        }
+      }
+    }
+    std::swap(dp, ndp);
+  }
+  for (int m = 0; m <= 4; ++m) {
+    if (m <= k_max) {
+      out[m][0] = dp[m][0];
+      out[m][1] = dp[m][1];
+    } else {
+      out[m][0] = DP_INF;
+      out[m][1] = DP_INF;
+    }
+  }
+}
+
+inline void calc_group_dp(
+    int const* h34,
+    int const* cap34,
+    int const g,
+    int const k_max,
+    GroupDP& out) noexcept {
+  if (g < 3) {
+    calc_suit_dp(h34 + g * 9, cap34 + g * 9, k_max, out);
+  } else {
+    calc_honor_dp(h34 + 27, cap34 + 27, k_max, out);
+  }
+}
+
+inline void conv_group_dp(
+    GroupDP const& a,
+    GroupDP const& b,
+    int const k_max,
+    GroupDP& out) noexcept {
+  for (int m = 0; m <= 4; ++m) {
+    out[m][0] = DP_INF;
+    out[m][1] = DP_INF;
+  }
+  for (int ma = 0; ma <= k_max; ++ma) {
+    int const va0 = static_cast<int>(a[ma][0]);
+    int const va1 = static_cast<int>(a[ma][1]);
+    if (va0 < static_cast<int>(DP_INF)) {
+      for (int mb = 0; mb <= k_max - ma; ++mb) {
+        int const vb0 = static_cast<int>(b[mb][0]);
+        int const vb1 = static_cast<int>(b[mb][1]);
+        if (vb0 < static_cast<int>(DP_INF) && va0 + vb0 < static_cast<int>(out[ma + mb][0])) {
+          out[ma + mb][0] = static_cast<std::uint8_t>(va0 + vb0);
+        }
+        if (vb1 < static_cast<int>(DP_INF) && va0 + vb1 < static_cast<int>(out[ma + mb][1])) {
+          out[ma + mb][1] = static_cast<std::uint8_t>(va0 + vb1);
+        }
+      }
+    }
+    if (va1 < static_cast<int>(DP_INF)) {
+      for (int mb = 0; mb <= k_max - ma; ++mb) {
+        int const vb0 = static_cast<int>(b[mb][0]);
+        if (vb0 < static_cast<int>(DP_INF) && va1 + vb0 < static_cast<int>(out[ma + mb][1])) {
+          out[ma + mb][1] = static_cast<std::uint8_t>(va1 + vb0);
+        }
+      }
+    }
+  }
+}
+
+inline int combine_target(
+    GroupDP const& a,
+    GroupDP const& b,
+    int const k_max) noexcept {
+  int best = static_cast<int>(DP_INF);
+  for (int ma = 0; ma <= k_max; ++ma) {
+    int const mb = k_max - ma;
+    int const va0 = static_cast<int>(a[ma][0]);
+    int const vb1 = static_cast<int>(b[mb][1]);
+    if (va0 < static_cast<int>(DP_INF) && vb1 < static_cast<int>(DP_INF)) {
+      int const c01 = va0 + vb1;
+      if (c01 < best) best = c01;
+    }
+    int const va1 = static_cast<int>(a[ma][1]);
+    int const vb0 = static_cast<int>(b[mb][0]);
+    if (va1 < static_cast<int>(DP_INF) && vb0 < static_cast<int>(DP_INF)) {
+      int const c10 = va1 + vb0;
+      if (c10 < best) best = c10;
+    }
+  }
+  return best;
+}
+
+inline void build_leave_one_out(
+    GroupDP const* const g[4],
+    int const k_max,
+    GroupDP (&without)[4]) noexcept {
+  GroupDP mp, sh;
+  conv_group_dp(*g[0], *g[1], k_max, mp);
+  conv_group_dp(*g[2], *g[3], k_max, sh);
+  conv_group_dp(*g[1], sh, k_max, without[0]);
+  conv_group_dp(*g[0], sh, k_max, without[1]);
+  conv_group_dp(mp, *g[3], k_max, without[2]);
+  conv_group_dp(mp, *g[2], k_max, without[3]);
+}
+
+inline int calc_physical_rep(
+    std::array<int, 34> const& h34,
+    std::array<int, 34> const& m34) {
+  if (has_no_melds(m34)) {
+    return static_cast<int>(Nyanten::calculateReplacementNumber(h34));
+  }
+  int total = 0;
+  std::array<int, 34> cap{};
+  for (int i = 0; i < 34; ++i) {
+    total += h34[i];
+    cap[i] = std::max(0, 4 - m34[i]);
+  }
+  int const k_max = std::min(4, total / 3);
+  GroupDP g0, g1, g2, g3, mp, sh;
+  calc_group_dp(h34.data(), cap.data(), 0, k_max, g0);
+  calc_group_dp(h34.data(), cap.data(), 1, k_max, g1);
+  calc_group_dp(h34.data(), cap.data(), 2, k_max, g2);
+  calc_group_dp(h34.data(), cap.data(), 3, k_max, g3);
+  conv_group_dp(g0, g1, k_max, mp);
+  conv_group_dp(g2, g3, k_max, sh);
+  return combine_target(mp, sh, k_max);
+}
+
+inline int calc_shanten_raw(
+    std::array<int, 34> const& h34,
+    std::array<int, 34> const& m34) {
+  return calc_physical_rep(h34, m34) - 1;
 }
 
 inline std::vector<int> calc_waits_34(
@@ -29,13 +272,53 @@ inline std::vector<int> calc_waits_34(
     std::array<int, 34> const& m_self34) {
   std::vector<int> waits;
   auto tmp = h_closed34;
+  if (has_no_melds(m_self34)) {
+    for (int w = 0; w < 34; ++w) {
+      if (tmp[w] >= 4) continue;
+      ++tmp[w];
+      if (static_cast<int>(Nyanten::calculateReplacementNumber(tmp)) == 0) {
+        waits.push_back(w);
+      }
+      --tmp[w];
+    }
+    return waits;
+  }
+
+  int total = 0;
+  std::array<int, 34> cap{};
+  for (int i = 0; i < 34; ++i) {
+    total += tmp[i];
+    cap[i] = std::max(0, 4 - m_self34[i]);
+  }
+  int const k_base = std::min(4, total / 3);
+  int const k_plus = std::min(4, (total + 1) / 3);
+  if (k_base != k_plus) {
+    for (int w = 0; w < 34; ++w) {
+      if (tmp[w] + m_self34[w] >= 4) continue;
+      ++tmp[w];
+      if (calc_physical_rep(tmp, m_self34) == 0) waits.push_back(w);
+      --tmp[w];
+    }
+    return waits;
+  }
+
+  GroupDP base_g[4], without[4];
+  for (int g = 0; g < 4; ++g) {
+    calc_group_dp(tmp.data(), cap.data(), g, k_base, base_g[g]);
+  }
+  GroupDP const* gp[4] = {&base_g[0], &base_g[1], &base_g[2], &base_g[3]};
+  build_leave_one_out(gp, k_base, without);
+
   for (int w = 0; w < 34; ++w) {
     if (tmp[w] + m_self34[w] >= 4) continue;
+    int const gt = group_of_tile34(w);
     ++tmp[w];
-    if (Nyanten::calculateReplacementNumber(tmp) == 0u) {
+    GroupDP mod_g;
+    calc_group_dp(tmp.data(), cap.data(), gt, k_base, mod_g);
+    --tmp[w];
+    if (combine_target(mod_g, without[gt], k_base) == 0) {
       waits.push_back(w);
     }
-    --tmp[w];
   }
   return waits;
 }
@@ -49,29 +332,159 @@ inline void calc_effective_3k1(
   out_waits.clear();
   out_eff.clear();
   auto tmp = h_closed34;
-  std::uint_fast8_t const raw_rep = Nyanten::calculateReplacementNumber(tmp);
-  int const raw_s = static_cast<int>(raw_rep) - 1;
-  out_waits = calc_waits_34(tmp, m_self34);
+  if (has_no_melds(m_self34)) {
+    int const raw_rep = static_cast<int>(Nyanten::calculateReplacementNumber(tmp));
+    int const raw_s = raw_rep - 1;
+    out_shanten = raw_s;
+    for (int t = 0; t < 34; ++t) {
+      if (tmp[t] >= 4) continue;
+      ++tmp[t];
+      int const next_rep = static_cast<int>(Nyanten::calculateReplacementNumber(tmp));
+      --tmp[t];
+      if (next_rep == 0) out_waits.push_back(t);
+      if (raw_s != 0 && next_rep < raw_rep) out_eff.push_back(t);
+    }
+    if (raw_s == 0) out_eff = out_waits;
+    return;
+  }
 
-  if (raw_s == 0 && out_waits.empty()) {
-    // Pure fake 5th-tile tenpai: not tenpai in Mahjong Soul / Kanachan rules.
-    out_shanten = 1;
+  int total = 0;
+  std::array<int, 34> cap{};
+  for (int i = 0; i < 34; ++i) {
+    total += tmp[i];
+    cap[i] = std::max(0, 4 - m_self34[i]);
+  }
+  int const k_base = std::min(4, total / 3);
+  int const k_plus = std::min(4, (total + 1) / 3);
+  if (k_base != k_plus) {
+    int const raw_rep = calc_physical_rep(tmp, m_self34);
+    int const raw_s = raw_rep - 1;
+    out_shanten = raw_s;
+    for (int t = 0; t < 34; ++t) {
+      if (tmp[t] + m_self34[t] >= 4) continue;
+      ++tmp[t];
+      int const next_rep = calc_physical_rep(tmp, m_self34);
+      --tmp[t];
+      if (next_rep == 0) out_waits.push_back(t);
+      if (raw_s != 0 && next_rep < raw_rep) out_eff.push_back(t);
+    }
+    if (raw_s == 0) out_eff = out_waits;
     return;
   }
+
+  GroupDP base_g[4], without[4];
+  for (int g = 0; g < 4; ++g) {
+    calc_group_dp(tmp.data(), cap.data(), g, k_base, base_g[g]);
+  }
+  GroupDP const* gp[4] = {&base_g[0], &base_g[1], &base_g[2], &base_g[3]};
+  build_leave_one_out(gp, k_base, without);
+  int const raw_rep = combine_target(base_g[0], without[0], k_base);
+  int const raw_s = raw_rep - 1;
   out_shanten = raw_s;
-  if (raw_s == 0) {
-    out_eff = out_waits;
-    return;
-  }
   for (int t = 0; t < 34; ++t) {
     if (tmp[t] + m_self34[t] >= 4) continue;
+    int const gt = group_of_tile34(t);
     ++tmp[t];
-    if (Nyanten::calculateReplacementNumber(tmp) < raw_rep) {
-      out_eff.push_back(t);
-    }
+    GroupDP mod_g;
+    calc_group_dp(tmp.data(), cap.data(), gt, k_base, mod_g);
     --tmp[t];
+    int const next_rep = combine_target(mod_g, without[gt], k_base);
+    if (next_rep == 0) out_waits.push_back(t);
+    if (raw_s != 0 && next_rep < raw_rep) out_eff.push_back(t);
   }
+  if (raw_s == 0) out_eff = out_waits;
 }
+
+struct OpenDiscardEvaluator {
+  std::array<int, 34> H;
+  std::array<int, 34> scratch_h;
+  std::array<int, 34> m34;
+  std::array<int, 34> cap{};
+  bool no_melds = true;
+  bool fast_ok = false;
+  int k_max = 0;
+  GroupDP base_g[4]{};
+  std::array<GroupDP, 34> plus_g{};
+  std::array<bool, 34> plus_valid{};
+
+  OpenDiscardEvaluator(
+      std::array<int, 34> const& h_init,
+      std::array<int, 34> const& m_init)
+      : H(h_init), scratch_h(h_init), m34(m_init), no_melds(has_no_melds(m_init)) {
+    if (!no_melds) {
+      int total_H = 0;
+      for (int i = 0; i < 34; ++i) {
+        total_H += H[i];
+        cap[i] = std::max(0, 4 - m34[i]);
+      }
+      int const k_after = (total_H >= 1) ? std::min(4, (total_H - 1) / 3) : 0;
+      int const k_plus = std::min(4, total_H / 3);
+      fast_ok = (total_H >= 2) && (k_after == k_plus);
+      k_max = k_after;
+      if (fast_ok) {
+        for (int g = 0; g < 4; ++g) {
+          calc_group_dp(H.data(), cap.data(), g, k_max, base_g[g]);
+        }
+        plus_valid.fill(false);
+      }
+    }
+  }
+
+  void eval_after_discard(
+      int const b,
+      int& out_shanten,
+      std::vector<int>& out_waits,
+      std::vector<int>& out_eff) {
+    if (no_melds || !fast_ok) {
+      --scratch_h[b];
+      calc_effective_3k1(scratch_h, m34, out_shanten, out_waits, out_eff);
+      ++scratch_h[b];
+      return;
+    }
+
+    out_waits.clear();
+    out_eff.clear();
+    int const gb = group_of_tile34(b);
+    --scratch_h[b];
+    GroupDP minus_gb;
+    calc_group_dp(scratch_h.data(), cap.data(), gb, k_max, minus_gb);
+    GroupDP const* ag[4] = {&base_g[0], &base_g[1], &base_g[2], &base_g[3]};
+    ag[gb] = &minus_gb;
+    GroupDP without[4];
+    build_leave_one_out(ag, k_max, without);
+
+    int const raw_rep = combine_target(minus_gb, without[gb], k_max);
+    int const raw_s = raw_rep - 1;
+    out_shanten = raw_s;
+
+    for (int t = 0; t < 34; ++t) {
+      if (scratch_h[t] + m34[t] >= 4) continue;
+      int const gt = group_of_tile34(t);
+      int next_rep = 0;
+      if (t == b) {
+        next_rep = combine_target(base_g[gb], without[gb], k_max);
+      } else if (gt != gb) {
+        if (!plus_valid[t]) {
+          ++H[t];
+          calc_group_dp(H.data(), cap.data(), gt, k_max, plus_g[t]);
+          --H[t];
+          plus_valid[t] = true;
+        }
+        next_rep = combine_target(plus_g[t], without[gt], k_max);
+      } else {
+        ++scratch_h[t];
+        GroupDP mod_g;
+        calc_group_dp(scratch_h.data(), cap.data(), gb, k_max, mod_g);
+        --scratch_h[t];
+        next_rep = combine_target(mod_g, without[gb], k_max);
+      }
+      if (next_rep == 0) out_waits.push_back(t);
+      if (raw_s != 0 && next_rep < raw_rep) out_eff.push_back(t);
+    }
+    ++scratch_h[b];
+    if (raw_s == 0) out_eff = out_waits;
+  }
+};
 
 struct ParsedEvent {
   std::uint8_t type = 0; // 3=DAHAI, 5=CHI, 6=PON, 7=DMK, 8=ANKAN, 9=KAKAN
@@ -93,6 +506,27 @@ struct DiscardEvalInfo {
   bool post_tenpai = false;
   bool post_furiten = false;
 };
+
+inline bool is_kokushi_tenpai_3k1(
+    std::array<int, 34> const& h_closed34,
+    std::array<int, 34> const& m_self34) {
+  for (int b = 0; b < 34; ++b) {
+    if (m_self34[b] != 0) return false;
+  }
+  constexpr std::array<int, 13> kokushi{0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33};
+  std::array<bool, 34> is_k{};
+  for (int b : kokushi) is_k[b] = true;
+  int distinct_k = 0;
+  int sum = 0;
+  for (int b = 0; b < 34; ++b) {
+    if (h_closed34[b] > 0) {
+      if (!is_k[b]) return false;
+      ++distinct_k;
+      sum += h_closed34[b];
+    }
+  }
+  return (sum == 13 && distinct_k >= 12);
+}
 
 inline bool has_dama_yaku(
     std::array<int, 34> const& after_closed34,
@@ -131,14 +565,18 @@ void encode_single_sample(
   out.cand_dyn.fill(0.f);
 
   bool const is_tonpuusen = (sparse[1] == 5);
-  int const seat = sparse[6] - 71;
-  int const chang = sparse[7] - 75;
-  int const ju = sparse[8] - 78;
-  int const left_tile_count = sparse[9] - 82;
-  if (seat < 0 || seat >= 4 || chang < 0 || chang >= 3 || ju < 0 || ju >= 4 ||
-      left_tile_count < 0 || left_tile_count > 69) {
+  int64_t const seat64 = static_cast<int64_t>(sparse[6]) - 71LL;
+  int64_t const chang64 = static_cast<int64_t>(sparse[7]) - 75LL;
+  int64_t const ju64 = static_cast<int64_t>(sparse[8]) - 78LL;
+  int64_t const left64 = static_cast<int64_t>(sparse[9]) - 82LL;
+  if (seat64 < 0 || seat64 >= 4 || chang64 < 0 || chang64 >= 3 || ju64 < 0 || ju64 >= 4 ||
+      left64 < 0 || left64 > 69) {
     throw std::invalid_argument("Invalid sparse header values.");
   }
+  int const seat = static_cast<int>(seat64);
+  int const chang = static_cast<int>(chang64);
+  int const ju = static_cast<int>(ju64);
+  int const left_tile_count = static_cast<int>(left64);
 
   std::array<int, 5> dora_indicators{};
   int n_dora_ind = 0;
@@ -292,6 +730,13 @@ void encode_single_sample(
 
   // Phase determination
   bool const has_own_act = (valid_cands[0] < 221);
+  if (has_own_act) {
+    for (int i = 0; i < n_cands; ++i) {
+      if (valid_cands[i] >= 221) {
+        throw std::invalid_argument("Response action found alongside own-act candidate.");
+      }
+    }
+  }
   int phase = 0;
   int trigger_actor_rel = -1;
   int trigger_tile37 = TILE37_NONE;
@@ -491,6 +936,7 @@ void encode_single_sample(
   // Physical deduplication invariants
   std::array<int, 34> h_closed34{};
   std::array<int, 34> v_public34{};
+  int total_closed = 0;
   for (int t37 = 0; t37 < 37; ++t37) {
     int const tot = hand37[t37] + public37[t37];
     if (tot > max_copies_tile37(t37)) {
@@ -499,6 +945,10 @@ void encode_single_sample(
     int const b = tile34(t37);
     h_closed34[b] += hand37[t37];
     v_public34[b] += public37[t37];
+    total_closed += hand37[t37];
+  }
+  if (total_closed > 14) {
+    throw std::invalid_argument("Closed hand exceeds 14 tiles.");
   }
   std::array<int, 34> u34{};
   for (int b = 0; b < 34; ++b) {
@@ -528,12 +978,13 @@ void encode_single_sample(
     }
   }
 
+  int const ippatsu_end = (phase >= 2) ? l_landed : lp;
   std::array<bool, 4> ippatsu_active{};
   for (int s = 0; s < 4; ++s) {
     int const re = riichi_ev_idx[s];
     if (re < 0 || (phase != 0 && re == lp - 1)) continue;
     bool broken = false;
-    for (int step = re + 1; step < lp; ++step) {
+    for (int step = re + 1; step < ippatsu_end; ++step) {
       auto const& pev = parsed_evs[step - 1];
       if (pev.type != 3 || pev.seat == s) {
         broken = true;
@@ -551,7 +1002,7 @@ void encode_single_sample(
       for (int step = re + 1; step < l_landed; ++step) {
         auto const& pev = parsed_evs[step - 1];
         if (pev.type == 3) post_riichi_table[s][pev.b34] = true;
-        else if (pev.type == 8 || pev.type == 9) post_riichi_table[s][tile34(pev.t37)] = true;
+        else if (pev.type == 9 && pev.seat != s) post_riichi_table[s][tile34(pev.t37)] = true;
       }
     }
     int const ld = last_disc_step[s];
@@ -559,7 +1010,7 @@ void encode_single_sample(
       for (int step = ld + 1; step < l_landed; ++step) {
         auto const& pev = parsed_evs[step - 1];
         if (pev.type == 3) same_turn_table[s][pev.b34] = true;
-        else if (pev.type == 8 || pev.type == 9) same_turn_table[s][tile34(pev.t37)] = true;
+        else if (pev.type == 9 && pev.seat != s) same_turn_table[s][tile34(pev.t37)] = true;
       }
     }
   }
@@ -574,22 +1025,27 @@ void encode_single_sample(
   bool temp_furiten = false;
   bool perm_furiten = false;
   if (phase == 0) {
-    cur_shanten = calc_shanten_raw(h_closed34);
+    cur_shanten = calc_shanten_raw(h_closed34, meld34[seat]);
     if (riichi_declared[seat] && zimo_tile37 != TILE37_NONE) {
       auto base_h = h_closed34;
       --base_h[tile34(zimo_tile37)];
       cur_waits = calc_waits_34(base_h, meld34[seat]);
+      bool const is_kokushi = is_kokushi_tenpai_3k1(base_h, meld34[seat]);
       std::array<bool, 34> wmask{};
       for (int w : cur_waits) wmask[w] = true;
       for (int step = riichi_ev_idx[seat] + 1; step < l_landed; ++step) {
         auto const& pev = parsed_evs[step - 1];
-        int tb = (pev.type == 3) ? pev.b34 : ((pev.type == 8 || pev.type == 9) ? tile34(pev.t37) : -1);
+        int tb = -1;
+        if (pev.type == 3) tb = pev.b34;
+        else if (pev.type == 9 && pev.seat != seat) tb = tile34(pev.t37);
+        else if (is_kokushi && pev.type == 8 && pev.seat != seat) tb = pev.b34;
         if (tb >= 0 && wmask[tb]) { riichi_furiten = true; break; }
       }
     }
   } else {
     calc_effective_3k1(h_closed34, meld34[seat], cur_shanten, cur_waits, cur_eff);
     if (!cur_waits.empty()) {
+      bool const is_kokushi = is_kokushi_tenpai_3k1(h_closed34, meld34[seat]);
       std::array<bool, 34> wmask{};
       for (int w : cur_waits) {
         wmask[w] = true;
@@ -598,13 +1054,19 @@ void encode_single_sample(
       if (riichi_declared[seat]) {
         for (int step = riichi_ev_idx[seat] + 1; step < l_landed; ++step) {
           auto const& pev = parsed_evs[step - 1];
-          int tb = (pev.type == 3) ? pev.b34 : ((pev.type == 8 || pev.type == 9) ? tile34(pev.t37) : -1);
+          int tb = -1;
+          if (pev.type == 3) tb = pev.b34;
+          else if (pev.type == 9 && pev.seat != seat) tb = tile34(pev.t37);
+          else if (is_kokushi && pev.type == 8 && pev.seat != seat) tb = pev.b34;
           if (tb >= 0 && wmask[tb]) { riichi_furiten = true; break; }
         }
       } else {
         for (int step = last_actor_step[seat] + 1; step < l_landed; ++step) {
           auto const& pev = parsed_evs[step - 1];
-          int tb = (pev.type == 3) ? pev.b34 : ((pev.type == 8 || pev.type == 9) ? tile34(pev.t37) : -1);
+          int tb = -1;
+          if (pev.type == 3) tb = pev.b34;
+          else if (pev.type == 9 && pev.seat != seat) tb = tile34(pev.t37);
+          else if (is_kokushi && pev.type == 8 && pev.seat != seat) tb = pev.b34;
           if (tb >= 0 && wmask[tb]) { temp_furiten = true; break; }
         }
       }
@@ -671,16 +1133,18 @@ void encode_single_sample(
   int best_disc_s = 999;
   int best_disc_u = 0;
   if (phase == 0) {
+    OpenDiscardEvaluator disc_eval_ctx(h_closed34, meld34[seat]);
     for (int i = 0; i < n_cands; ++i) {
       int const c = valid_cands[i];
       if (c >= 148) break;
       int const b = tile34(c / 4);
       if (disc_eval[b].legal) continue;
+      if (h_closed34[b] <= 0) {
+        throw std::invalid_argument("Discard candidate tile not present in closed hand.");
+      }
       disc_eval[b].legal = true;
-      auto after = h_closed34;
-      --after[b];
       std::vector<int> eff;
-      calc_effective_3k1(after, meld34[seat], disc_eval[b].s_post, disc_waits[b], eff);
+      disc_eval_ctx.eval_after_discard(b, disc_eval[b].s_post, disc_waits[b], eff);
       int u_sum = 0;
       for (int t : eff) u_sum += u34[t];
       disc_eval[b].u_post = u_sum;
@@ -890,16 +1354,20 @@ void encode_single_sample(
     pf[rel] = 1.f;
     pf[4 + (abs_p + 4 - ju) % 4] = 1.f;
     pf[8] = (abs_p == ju) ? 1.f : 0.f;
-    pf[9] = std::clamp(static_cast<float>(scores[abs_p] - 25000) / 25000.f, -3.f, 3.f);
-    pf[10] = std::clamp(static_cast<float>(scores[abs_p] - scores[seat]) / 25000.f, -3.f, 3.f);
+    int64_t const sc_p = static_cast<int64_t>(scores[abs_p]);
+    int64_t const sc_self = static_cast<int64_t>(scores[seat]);
+    pf[9] = std::clamp(static_cast<float>(static_cast<double>(sc_p - 25000LL) / 25000.0), -3.f, 3.f);
+    pf[10] = std::clamp(static_cast<float>(static_cast<double>(sc_p - sc_self) / 25000.0), -3.f, 3.f);
     int const rk = ranks[abs_p];
     if (rk > 0) {
       int const hi = sorted_by_rank[rk - 1];
-      pf[11] = std::clamp(static_cast<float>(scores[hi] - scores[abs_p]) / 25000.f, 0.f, 3.f);
+      int64_t const diff_hi = static_cast<int64_t>(scores[hi]) - sc_p;
+      pf[11] = std::clamp(static_cast<float>(static_cast<double>(diff_hi) / 25000.0), 0.f, 3.f);
     }
     if (rk < 3) {
       int const lo = sorted_by_rank[rk + 1];
-      pf[12] = std::clamp(static_cast<float>(scores[abs_p] - scores[lo]) / 25000.f, 0.f, 3.f);
+      int64_t const diff_lo = sc_p - static_cast<int64_t>(scores[lo]);
+      pf[12] = std::clamp(static_cast<float>(static_cast<double>(diff_lo) / 25000.0), 0.f, 3.f);
     }
     pf[13] = static_cast<float>(rk) / 3.f;
     pf[14] = riichi_declared[abs_p] ? 1.f : 0.f;
@@ -969,8 +1437,9 @@ void encode_single_sample(
       if (aid < 312) {
         int const code = aid - 222;
         int const c0 = CHI_ENCODE[code][0], c1 = CHI_ENCODE[code][1], called = CHI_ENCODE[code][2];
-        --after34[tile34(c0)];
-        --after34[tile34(c1)];
+        if (--after34[tile34(c0)] < 0 || --after34[tile34(c1)] < 0) {
+          throw std::invalid_argument("CHI consumed tiles not present in closed hand.");
+        }
         std::array<std::uint8_t, 3> mt{
           static_cast<std::uint8_t>(tile34(c0)),
           static_cast<std::uint8_t>(tile34(c1)),
@@ -985,8 +1454,9 @@ void encode_single_sample(
       } else {
         int const code = (aid - 312) % 40;
         int const c0 = PENG_ENCODE[code][0], c1 = PENG_ENCODE[code][1], called = PENG_ENCODE[code][2];
-        --after34[tile34(c0)];
-        --after34[tile34(c1)];
+        if (--after34[tile34(c0)] < 0 || --after34[tile34(c1)] < 0) {
+          throw std::invalid_argument("PON consumed tiles not present in closed hand.");
+        }
         std::uint8_t const tb = static_cast<std::uint8_t>(tile34(called));
         m_all.push_back(MjsoulEval::MeldSpec{MjsoulEval::MeldKind::PON, true, {tb, tb, tb}});
         m34_s[tb] += 3;
@@ -996,13 +1466,12 @@ void encode_single_sample(
       struct OptExit { int db; int sb; int ub; std::vector<int> wb; };
       std::vector<OptExit> exits;
       int s_opt = 999;
+      OpenDiscardEvaluator meld_eval_ctx(after34, m34_s);
       for (int db = 0; db < 34; ++db) {
         if (after34[db] == 0 || forbid[db]) continue;
-        --after34[db];
         int sb = 8;
         std::vector<int> wb, eb;
-        calc_effective_3k1(after34, m34_s, sb, wb, eb);
-        ++after34[db];
+        meld_eval_ctx.eval_after_discard(db, sb, wb, eb);
         int ub = 0;
         for (int t : eb) ub += u34[t];
         if (sb < s_opt) s_opt = sb;
@@ -1047,8 +1516,8 @@ void encode_single_sample(
         int const called = (aid - 432) % 37;
         post_d += dora34[tile34(called)] + (is_red5_tile37(called) ? 1 : 0);
       }
-      int const s_kan = (phase == 0) ? calc_shanten_raw(h_closed34) : cur_shanten;
-      bool const tenp = (phase == 0) ? (s_kan == 0) : (!cur_waits.empty());
+      int const s_kan = (phase == 0) ? calc_shanten_raw(h_closed34, meld34[seat]) : cur_shanten;
+      bool const tenp = (phase == 0) ? (s_kan <= 0) : (!cur_waits.empty());
       cd[0] = std::min(1.f, static_cast<float>(std::max(0, s_kan)) / 8.f);
       cd[4] = tenp ? 1.f : 0.f;
       cd[5] = (aid >= 432) ? 0.f : 1.f;
@@ -1082,11 +1551,16 @@ void encode_single_sample(
         }
       }
       if (!is_tsumo) {
+        if (phase == 0 || trigger_tile37 < 0 || trigger_tile37 >= 37) {
+          throw std::invalid_argument("RON candidate invalid without response trigger tile.");
+        }
         win_t37 = trigger_tile37;
         ++eval34[tile34(win_t37)];
         loser_abs = (seat + 1 + (aid - 543)) % 4;
         win_dora += dora34[tile34(win_t37)];
         if (is_red5_tile37(win_t37)) ++win_red5;
+      } else if (win_t37 < 0 || win_t37 >= 37) {
+        throw std::invalid_argument("TSUMO candidate invalid without zimo tile.");
       }
 
       MjsoulEval::EvalConfig cfg;
@@ -1122,7 +1596,7 @@ void encode_single_sample(
       cd[5] = sres.would_end_game ? 1.f : 0.f;
       cd[6] = riichi_declared[seat] ? 1.f : 0.f;
     } else if (cm == 6) { // KYUSHU_DRAW_EVAL
-      int const sk = calc_shanten_raw(h_closed34);
+      int const sk = calc_shanten_raw(h_closed34, meld34[seat]);
       cd[0] = std::min(1.f, static_cast<float>(std::max(0, sk)) / 8.f);
       cd[1] = static_cast<float>(distinct_yaochuu) / 13.f;
       cd[2] = std::min(2.f, static_cast<float>(cur_dora) / 8.f);
@@ -1145,25 +1619,85 @@ Int32MatrixView extract_int32_2d(PyObject* obj, char const* name) {
   Int32MatrixView view;
   PyBufferProcs* bp = Py_TYPE(obj)->tp_as_buffer;
   Py_buffer pb;
-  if (bp != nullptr && PyObject_GetBuffer(obj, &pb, PyBUF_ND | PyBUF_STRIDES) == 0) {
-    bool const fmt_ok = (pb.format == nullptr ||
-                         std::strcmp(pb.format, "i") == 0 ||
-                         std::strcmp(pb.format, "<i") == 0 ||
-                         std::strcmp(pb.format, "=i") == 0 ||
-                         std::strcmp(pb.format, "l") == 0 ||
-                         std::strcmp(pb.format, "<l") == 0 ||
-                         std::strcmp(pb.format, "=l") == 0);
-    if (pb.ndim == 2 && pb.itemsize == 4 && fmt_ok &&
-        pb.strides[1] == 4 && pb.strides[0] == pb.shape[1] * 4) {
-      view.rows = static_cast<int>(pb.shape[0]);
-      view.cols = static_cast<int>(pb.shape[1]);
-      view.owned.resize(static_cast<std::size_t>(view.rows) * view.cols);
-      std::memcpy(view.owned.data(), pb.buf, view.owned.size() * sizeof(int32_t));
-      view.ptr = view.owned.data();
+  if (bp != nullptr) {
+    if (PyObject_GetBuffer(obj, &pb, PyBUF_ND | PyBUF_STRIDES | PyBUF_FORMAT) == 0) {
+      if (pb.ndim != 2) {
+        PyBuffer_Release(&pb);
+        throw std::invalid_argument(std::string(name) + ": expected 2D buffer or sequence.");
+      }
+      char const* const fmt = (pb.format != nullptr) ? pb.format : "";
+      bool const is_native_i32 = (
+          std::strcmp(fmt, "i") == 0 ||
+          std::strcmp(fmt, "<i") == 0 ||
+          std::strcmp(fmt, "=i") == 0 ||
+          (sizeof(long) == 4 && (
+              std::strcmp(fmt, "l") == 0 ||
+              std::strcmp(fmt, "<l") == 0 ||
+              std::strcmp(fmt, "=l") == 0)));
+      bool const is_native_i64 = (
+          std::strcmp(fmt, "q") == 0 ||
+          std::strcmp(fmt, "<q") == 0 ||
+          std::strcmp(fmt, "=q") == 0 ||
+          (sizeof(long) == 8 && (
+              std::strcmp(fmt, "l") == 0 ||
+              std::strcmp(fmt, "<l") == 0 ||
+              std::strcmp(fmt, "=l") == 0)));
+      if (!is_native_i32 && !is_native_i64) {
+        std::string fmt_str(fmt);
+        PyBuffer_Release(&pb);
+        throw std::invalid_argument(
+            std::string(name) + ": expected signed int32/int64 buffer, got format '" + fmt_str + "'.");
+      }
+      bool const c_contig_i32 = is_native_i32 && pb.itemsize == 4 &&
+          (pb.shape[0] == 0 || (pb.strides != nullptr && pb.strides[1] == 4 &&
+                                (pb.shape[0] == 1 || pb.strides[0] == pb.shape[1] * 4)));
+      if (c_contig_i32) {
+        view.rows = static_cast<int>(pb.shape[0]);
+        view.cols = static_cast<int>(pb.shape[1]);
+        std::size_t const total = static_cast<std::size_t>(view.rows) * view.cols;
+        view.owned.resize(total);
+        if (total > 0) {
+          std::memcpy(view.owned.data(), pb.buf, total * sizeof(int32_t));
+        }
+        view.ptr = view.owned.data();
+        PyBuffer_Release(&pb);
+        return view;
+      }
+      bool const c_contig_i64 = is_native_i64 && pb.itemsize == 8 &&
+          (pb.shape[0] == 0 || (pb.strides != nullptr && pb.strides[1] == 8 &&
+                                (pb.shape[0] == 1 || pb.strides[0] == pb.shape[1] * 8)));
+      if (c_contig_i64) {
+        view.rows = static_cast<int>(pb.shape[0]);
+        view.cols = static_cast<int>(pb.shape[1]);
+        std::size_t const total = static_cast<std::size_t>(view.rows) * view.cols;
+        view.owned.resize(total);
+        if (total > 0) {
+          auto const* src = static_cast<int64_t const*>(pb.buf);
+          constexpr int64_t i32_min = std::numeric_limits<int32_t>::min();
+          constexpr int64_t i32_max = std::numeric_limits<int32_t>::max();
+          for (std::size_t idx = 0; idx < total; ++idx) {
+            int64_t const val = src[idx];
+            if (val < i32_min || val > i32_max) {
+              PyBuffer_Release(&pb);
+              throw std::invalid_argument("Integer entry out of int32 range.");
+            }
+            view.owned[idx] = static_cast<int32_t>(val);
+          }
+        }
+        view.ptr = view.owned.data();
+        PyBuffer_Release(&pb);
+        return view;
+      }
+      if (is_native_i64 && pb.shape[0] == 0) {
+        view.rows = 0;
+        view.cols = static_cast<int>(pb.shape[1]);
+        PyBuffer_Release(&pb);
+        return view;
+      }
       PyBuffer_Release(&pb);
-      return view;
+    } else {
+      PyErr_Clear();
     }
-    PyBuffer_Release(&pb);
   }
 
   PyObject* outer = PySequence_Fast(obj, "Expected 2D integer sequence.");
@@ -1183,11 +1717,20 @@ Int32MatrixView extract_int32_2d(PyObject* obj, char const* name) {
         throw std::invalid_argument("Jagged 2D sequence.");
       }
       for (int j = 0; j < view.cols; ++j) {
-        long const val = PyLong_AsLong(PySequence_Fast_GET_ITEM(row, j));
+        long long const val = PyLong_AsLongLong(PySequence_Fast_GET_ITEM(row, j));
         if (PyErr_Occurred()) {
           Py_DECREF(row);
           Py_DECREF(outer);
+          if (PyErr_ExceptionMatches(PyExc_OverflowError)) {
+            PyErr_Clear();
+            throw std::invalid_argument("Integer entry out of int32 range.");
+          }
           throw std::invalid_argument("Expected integer entries.");
+        }
+        if (val < std::numeric_limits<int32_t>::min() || val > std::numeric_limits<int32_t>::max()) {
+          Py_DECREF(row);
+          Py_DECREF(outer);
+          throw std::invalid_argument("Integer entry out of int32 range.");
         }
         view.owned[static_cast<std::size_t>(i) * view.cols + j] = static_cast<int32_t>(val);
       }
@@ -1320,6 +1863,15 @@ PyObject* py_encode_structured_v2_batch(PyObject*, PyObject* args) {
           std::memcpy(p1 + static_cast<std::size_t>(b) * l_max * EVENT_BYTES,
                       s.events.data(), static_cast<std::size_t>(s.event_len) * EVENT_BYTES);
         }
+        for (int t = s.event_len; t < l_max; ++t) {
+          auto* pad_row = reinterpret_cast<std::uint8_t*>(
+              p1 + (static_cast<std::size_t>(b) * l_max + t) * EVENT_BYTES);
+          pad_row[1] = static_cast<std::uint8_t>(NULL_SOURCE_IDX);
+          pad_row[2] = static_cast<std::uint8_t>(NULL_SOURCE_IDX);
+          pad_row[3] = static_cast<std::uint8_t>(TILE37_NONE);
+          pad_row[4] = static_cast<std::uint8_t>(TILE37_NONE);
+          pad_row[5] = static_cast<std::uint8_t>(TILE37_NONE);
+        }
         int32_t const evl = static_cast<int32_t>(s.event_len);
         std::memcpy(p2 + static_cast<std::size_t>(b) * sizeof(int32_t),
                     &evl, sizeof(int32_t));
@@ -1360,14 +1912,31 @@ PyObject* py_eval_mjsoul_hand(PyObject*, PyObject* args) {
       throw std::invalid_argument("closed34 must have length 34.");
     }
     std::array<int, 34> closed34{};
+    int total_closed = 0;
     for (int i = 0; i < 34; ++i) {
-      closed34[i] = static_cast<int>(PyLong_AsLong(PySequence_Fast_GET_ITEM(cseq, i)));
+      long const v = PyLong_AsLong(PySequence_Fast_GET_ITEM(cseq, i));
+      if (PyErr_Occurred() || v < 0 || v > 4) {
+        Py_DECREF(cseq);
+        throw std::invalid_argument("closed34 entries must be integers in [0, 4].");
+      }
+      closed34[i] = static_cast<int>(v);
+      total_closed += closed34[i];
     }
     Py_DECREF(cseq);
+    if (win_t34 < 0 || win_t34 >= 34) {
+      throw std::invalid_argument("win_t34 must be in [0, 33].");
+    }
+    if (total_closed > 14) {
+      throw std::invalid_argument("closed34 sum exceeds 14.");
+    }
 
     PyObject* mseq = PySequence_Fast(melds_obj, "melds must be a sequence.");
     if (!mseq) throw std::invalid_argument("melds must be a sequence.");
     Py_ssize_t const nm = PySequence_Fast_GET_SIZE(mseq);
+    if (nm > 4) {
+      Py_DECREF(mseq);
+      throw std::invalid_argument("Meld count exceeds 4.");
+    }
     std::vector<MjsoulEval::MeldSpec> melds;
     melds.reserve(nm);
     for (Py_ssize_t i = 0; i < nm; ++i) {
@@ -1377,9 +1946,19 @@ PyObject* py_eval_mjsoul_hand(PyObject*, PyObject* args) {
         Py_DECREF(mseq);
         throw std::invalid_argument("Each meld must be (kind, tiles34, opened).");
       }
-      int const kind_i = static_cast<int>(PyLong_AsLong(PySequence_Fast_GET_ITEM(item, 0)));
+      long const kind_l = PyLong_AsLong(PySequence_Fast_GET_ITEM(item, 0));
+      if (PyErr_Occurred() || kind_l < 0 || kind_l > 2) {
+        Py_DECREF(item);
+        Py_DECREF(mseq);
+        throw std::invalid_argument("Meld kind must be integer in {0, 1, 2}.");
+      }
+      long const opened_l = PyLong_AsLong(PySequence_Fast_GET_ITEM(item, 2));
+      if (PyErr_Occurred()) {
+        Py_DECREF(item);
+        Py_DECREF(mseq);
+        throw std::invalid_argument("Meld opened flag must be integer/bool.");
+      }
       PyObject* tseq = PySequence_Fast(PySequence_Fast_GET_ITEM(item, 1), "Expected 3 tiles34.");
-      int const opened_i = static_cast<int>(PyLong_AsLong(PySequence_Fast_GET_ITEM(item, 2)));
       if (!tseq || PySequence_Fast_GET_SIZE(tseq) < 3) {
         Py_XDECREF(tseq);
         Py_DECREF(item);
@@ -1387,10 +1966,20 @@ PyObject* py_eval_mjsoul_hand(PyObject*, PyObject* args) {
         throw std::invalid_argument("Meld tiles34 must have >= 3 elements.");
       }
       MjsoulEval::MeldSpec ms;
-      ms.kind = static_cast<MjsoulEval::MeldKind>(kind_i);
-      ms.opened = (opened_i != 0);
+      ms.kind = static_cast<MjsoulEval::MeldKind>(kind_l);
+      ms.opened = (opened_l != 0);
       for (int j = 0; j < 3; ++j) {
-        ms.tiles34[j] = static_cast<std::uint8_t>(PyLong_AsLong(PySequence_Fast_GET_ITEM(tseq, j)));
+        long const t_val = PyLong_AsLong(PySequence_Fast_GET_ITEM(tseq, j));
+        if (PyErr_Occurred() || t_val < 0 || t_val >= 34) {
+          Py_DECREF(tseq);
+          Py_DECREF(item);
+          Py_DECREF(mseq);
+          throw std::invalid_argument("Meld tile34 must be integer in [0, 33].");
+        }
+        ms.tiles34[j] = static_cast<std::uint8_t>(t_val);
+      }
+      if (ms.kind == MjsoulEval::MeldKind::CHI) {
+        std::sort(ms.tiles34.begin(), ms.tiles34.end());
       }
       melds.push_back(ms);
       Py_DECREF(tseq);
@@ -1436,9 +2025,28 @@ PyObject* py_eval_win_settlement(PyObject*, PyObject* args) {
     }
     std::array<int32_t, 4> pre_scores{};
     for (int i = 0; i < 4; ++i) {
-      pre_scores[i] = static_cast<int32_t>(PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, i)));
+      long const v = PyLong_AsLong(PySequence_Fast_GET_ITEM(seq, i));
+      if (PyErr_Occurred()) {
+        Py_DECREF(seq);
+        throw std::invalid_argument("pre_scores entries must be integers.");
+      }
+      if (v < std::numeric_limits<int32_t>::min() || v > std::numeric_limits<int32_t>::max()) {
+        Py_DECREF(seq);
+        throw std::invalid_argument("pre_scores entry out of int32 range.");
+      }
+      pre_scores[i] = static_cast<int32_t>(v);
     }
     Py_DECREF(seq);
+    if (han < 0 || fu < 0) {
+      throw std::invalid_argument("han and fu must be non-negative.");
+    }
+    if (winner < 0 || winner >= 4 || ju < 0 || ju >= 4 || chang < 0 || chang >= 4 ||
+        ben < 0 || liqibang < 0 || pao_ds < -1 || pao_ds >= 4 || pao_dw < -1 || pao_dw >= 4) {
+      throw std::invalid_argument("Invalid seat, round, or pao index in eval_win_settlement.");
+    }
+    if (is_tsumo ? (loser < -1 || loser >= 4) : (loser < 0 || loser >= 4 || loser == winner)) {
+      throw std::invalid_argument("Invalid loser seat in eval_win_settlement.");
+    }
 
     MjsoulEval::HandEvalResult hr{true, han, fu, is_yk != 0};
     auto const res = MjsoulEval::eval_win_settlement(

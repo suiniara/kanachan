@@ -26,12 +26,77 @@ from kanachan.constants import (
     SEAT_INDEX,
     SEAT_OFFSET,
 )
+from kanachan.structured_v2 import DEFAULT_REWARD_WEIGHTS, validate_reward_weights
+from kanachan.training.core.dataset_fingerprint import (
+    SOURCE_V3_BC_FORMAT_VERSION,
+    compute_source_data_fingerprint,
+    resolve_dataset_source_with_manifest,
+)
 from kanachan.training.core.ranking import scores_to_ranks
 from kanachan.training.online.state import atomic_save
 
 
-DEFAULT_RANK_PAYOFFS: tuple[float, float, float, float] = (1.5, 0.5, -0.5, -1.5)
+DEFAULT_RANK_PAYOFFS: tuple[float, float, float, float] = DEFAULT_REWARD_WEIGHTS
 GRP_INPUT_DIM = 20
+
+
+def _canonicalize_rank_payoffs(
+    rank_payoffs: Sequence[float] | Tensor,
+) -> tuple[float, float, float, float]:
+    """Validate and FP32-canonicalize 4-player rank payoffs so save/reload hashes match bit-for-bit."""
+    raw = rank_payoffs.detach().cpu().tolist() if isinstance(rank_payoffs, Tensor) else rank_payoffs
+    validated = validate_reward_weights(raw)
+    return (
+        float(np.float32(validated[0])),
+        float(np.float32(validated[1])),
+        float(np.float32(validated[2])),
+        float(np.float32(validated[3])),
+    )
+
+
+def _try_reconstruct_round_start_numeric_ints(
+    ben: int,
+    results_row: Sequence[int] | None,
+) -> list[int] | None:
+    """Reconstruct exact physical round-start numeric ``[ben, liqibang, s0..s3]`` from EOR results if conserved."""
+    if results_row is not None and len(results_row) >= 10:
+        d0, d1, d2, d3 = (
+            int(results_row[0]),
+            int(results_row[1]),
+            int(results_row[2]),
+            int(results_row[3]),
+        )
+        next_liq = int(results_row[5])
+        p0, p1, p2, p3 = (
+            int(results_row[6]),
+            int(results_row[7]),
+            int(results_row[8]),
+            int(results_row[9]),
+        )
+        if (p0 + p1 + p2 + p3 + 1000 * next_liq) == 100000:
+            s0, s1, s2, s3 = p0 - d0, p1 - d1, p2 - d2, p3 - d3
+            rem = 100000 - (s0 + s1 + s2 + s3)
+            if rem >= 0 and rem % 1000 == 0 and (rem // 1000) < 255:
+                return [int(ben), int(rem // 1000), s0, s1, s2, s3]
+    return None
+
+
+def _reconstruct_round_start_numeric_ints(
+    ben: int,
+    fallback_nu: Sequence[int],
+    results_row: Sequence[int] | None,
+    *,
+    allow_fallback: bool = True,
+) -> list[int]:
+    """Reconstruct exact physical round-start numeric ``[ben, liqibang, s0..s3]`` from EOR results if conserved."""
+    rec = _try_reconstruct_round_start_numeric_ints(ben, results_row)
+    if rec is not None:
+        return rec
+    if not allow_fallback:
+        raise ValueError(
+            f"Cannot reconstruct conserved physical round-start state from results={results_row!r}."
+        )
+    return [int(x) for x in fallback_nu]
 
 
 def canonicalize_grp_state(
@@ -95,6 +160,7 @@ class PureStateGRP(nn.Module):
 
     def __init__(self, *, rank_payoffs: Sequence[float] = DEFAULT_RANK_PAYOFFS) -> None:
         super().__init__()
+        canon_payoffs = _canonicalize_rank_payoffs(rank_payoffs)
         self.net = nn.Sequential(
             nn.Linear(GRP_INPUT_DIM, 128),
             nn.SiLU(),
@@ -104,10 +170,10 @@ class PureStateGRP(nn.Module):
         )
         self.register_buffer(
             "rank_payoffs",
-            torch.tensor(rank_payoffs, dtype=torch.float32),
+            torch.tensor(canon_payoffs, dtype=torch.float32),
         )
         self.ruleset_sha256: str = hashlib.sha256(
-            json.dumps([float(x) for x in rank_payoffs]).encode("utf-8")
+            json.dumps(list(canon_payoffs)).encode("utf-8")
         ).hexdigest()
 
     def forward(self, features: Tensor) -> Tensor:
@@ -126,10 +192,9 @@ class PureStateGRP(nn.Module):
         logits = self.forward(feats)
         probs = torch.softmax(logits, dim=-1)
         payoffs = torch.as_tensor(rw, dtype=torch.float32, device=probs.device)
-        if payoffs.ndim == 1:
-            potential = (probs * payoffs.unsqueeze(0)).sum(dim=-1)
-        else:
-            potential = (probs * payoffs).sum(dim=-1)
+        if probs.ndim == 1 and payoffs.ndim == 2 and payoffs.shape[0] == 1:
+            payoffs = payoffs.squeeze(0)
+        potential = (probs * payoffs).sum(dim=-1)
         return probs, potential
 
 
@@ -255,6 +320,7 @@ class FrozenGRP(nn.Module):
             report = {
                 "gated": False,
                 "passed_gate": False,
+                "calibrated": False,
                 "grp_sha256": self.grp_sha256,
                 "ruleset_sha256": self.ruleset_sha256,
                 "rank_payoffs": list(self.rank_payoffs),
@@ -318,6 +384,7 @@ class FrozenGRP(nn.Module):
                     report[str(k)] = v
             report["gated"] = bool(require_gate)
             report["passed_gate"] = bool(gate_ok)
+            report["calibrated"] = True
             report["grp_sha256"] = self.grp_sha256
             report["ruleset_sha256"] = self.ruleset_sha256
             report["rank_payoffs"] = list(self.rank_payoffs)
@@ -333,10 +400,16 @@ class FrozenGRP(nn.Module):
 class FrozenGRPPBRSReward:
     """Offline RL PBRS reward using verified 20-dim FrozenGRP + terminal payoffs (§4.3.3)."""
 
-    def __init__(self, frozen_grp: FrozenGRP) -> None:
+    def __init__(
+        self,
+        frozen_grp: FrozenGRP,
+        *,
+        allow_nonconserved_fallback: bool = False,
+    ) -> None:
         if not isinstance(frozen_grp, FrozenGRP):
             raise TypeError(f"Expected FrozenGRP instance, got {type(frozen_grp)}.")
         self.frozen_grp = frozen_grp
+        self.allow_nonconserved_fallback = bool(allow_nonconserved_fallback)
         self.payoffs = torch.tensor(frozen_grp.rank_payoffs, dtype=torch.float32)
 
     def grp_metadata(self) -> dict[str, Any]:
@@ -383,6 +456,12 @@ class FrozenGRPPBRSReward:
         payoffs_dev = self.payoffs.to(device=device)
         reward = torch.zeros(count, dtype=torch.float32, device=device)
 
+        has_results = "results" in episode["next"].keys()
+        if not has_results:
+            raise ValueError(
+                "FrozenGRPPBRSReward requires episode['next', 'results'] for terminal ranks and round-start reconstruction."
+            )
+
         if terminal.any():
             final_scores = episode["next", "results"][terminal, 10:14]
             ranks = scores_to_ranks(final_scores)
@@ -390,10 +469,32 @@ class FrozenGRPPBRSReward:
             reward[terminal] = payoffs_dev[own_rank]
 
         indices = starts.nonzero().flatten()
+        end_indices = boundary.nonzero().flatten()
         grp_dev = next(self.frozen_grp.parameters()).device
+        nu_starts = episode["numeric"][indices].clone()
+        if int(end_indices.numel()) == int(indices.numel()):
+            res_ends = episode["next", "results"][end_indices]
+            for seg_i in range(int(indices.numel())):
+                st_idx = int(indices[seg_i].item())
+                ed_idx = int(end_indices[seg_i].item())
+                if ed_idx < st_idx:
+                    continue
+                fb_nu = [int(x) for x in nu_starts[seg_i].tolist()]
+                rec_nu = _reconstruct_round_start_numeric_ints(
+                    fb_nu[0],
+                    fb_nu,
+                    [int(x) for x in res_ends[seg_i].tolist()],
+                    allow_fallback=self.allow_nonconserved_fallback,
+                )
+                nu_starts[seg_i] = torch.tensor(rec_nu, dtype=nu_starts.dtype, device=nu_starts.device)
+        elif not self.allow_nonconserved_fallback:
+            raise ValueError(
+                f"FrozenGRPPBRSReward segment/boundary mismatch ({int(indices.numel())} starts vs "
+                f"{int(end_indices.numel())} EOR boundaries); cannot reconstruct physical round-start states."
+            )
         phi_rounds = self.frozen_grp.potential(
             episode["sparse"][indices].to(device=grp_dev),
-            episode["numeric"][indices].to(device=grp_dev),
+            nu_starts.to(device=grp_dev),
         )
         segment = starts.long().cumsum(0) - 1
         potential = phi_rounds.to(device=device, dtype=torch.float32)[segment]
@@ -448,7 +549,13 @@ class GRPRoundDataset:
 
 
 def grp_samples_from_rounds(rounds: Sequence[Any]) -> GRPRoundDataset:
-    """Build a GRPRoundDataset from parsed RoundTrajectory objects."""
+    """Build a GRPRoundDataset from parsed RoundTrajectory objects (uses each observer's first step).
+
+    Note: ``RoundTrajectory`` objects do not retain EOR ``results``, so this helper uses
+    each trajectory's first available decision step. For production GRP training from
+    shuffled source-v3 BC files (with exact physical round-start score/riichi reconstruction),
+    use :func:`extract_grp_samples_from_source`.
+    """
     if not rounds:
         raise ValueError("Cannot build GRPRoundDataset from empty rounds sequence.")
     sp_list: list[Tensor] = []
@@ -456,16 +563,76 @@ def grp_samples_from_rounds(rounds: Sequence[Any]) -> GRPRoundDataset:
     rk_list: list[int] = []
     uid_list: list[str] = []
     for r in rounds:
+        uid_s = str(getattr(r, "uuid", ""))
+        obs_seat = int(getattr(r, "observer_seat", 0))
         if r.final_rank is None:
             raise ValueError(
-                f"Round uuid={r.uuid!r} seat={r.observer_seat} has final_rank=None (unlabeled)."
+                f"Round uuid={uid_s!r} seat={obs_seat} has final_rank=None (unlabeled)."
             )
-        if r.sparse.shape[0] == 0 or r.sparse.shape[1] < 9 or r.numeric.shape[1] < 6:
-            raise ValueError(f"Invalid round feature shape for uuid={r.uuid!r}.")
-        sp_list.append(r.sparse[0, :9].to(dtype=torch.int32, device="cpu"))
-        nu_list.append(r.numeric[0, :6].to(dtype=torch.float32, device="cpu"))
-        rk_list.append(int(r.final_rank))
-        uid_list.append(str(r.uuid))
+        if isinstance(r.final_rank, Tensor):
+            rk_flat = r.final_rank.reshape(-1)
+            if rk_flat.numel() == 0:
+                raise ValueError(f"Empty final_rank tensor for uuid={uid_s!r}.")
+            rk = int(rk_flat[0].item())
+            if bool((rk_flat != rk).any().item()):
+                raise ValueError(f"Inconsistent final_rank within round uuid={uid_s!r}.")
+        else:
+            rk = int(r.final_rank)
+        if not 0 <= rk < 4:
+            raise ValueError(
+                f"Round uuid={uid_s!r} seat={obs_seat} has unlabeled/invalid final_rank={rk}."
+            )
+
+        if hasattr(r, "sparse") and hasattr(r, "numeric"):
+            if r.sparse.shape[0] == 0 or r.sparse.shape[1] < 9 or r.numeric.shape[1] < 6:
+                raise ValueError(f"Invalid round feature shape for uuid={uid_s!r}.")
+            sp_list.append(r.sparse[0, :9].to(dtype=torch.int32, device="cpu"))
+            nu_list.append(r.numeric[0, :6].to(dtype=torch.float32, device="cpu"))
+        elif hasattr(r, "v2_global_feats") and hasattr(r, "v2_player_feats"):
+            gf = r.v2_global_feats
+            pf = r.v2_player_feats
+            if (
+                gf.ndim < 2
+                or gf.shape[0] == 0
+                or gf.shape[1] < 38
+                or pf.ndim < 3
+                or pf.shape[0] == 0
+                or pf.shape[1] != 4
+                or pf.shape[2] < 10
+                or not 0 <= obs_seat < 4
+            ):
+                raise ValueError(f"Invalid V2 round feature shape for uuid={uid_s!r}.")
+            gf0 = gf[0]
+            pf0 = pf[0]
+            chang = int(gf0[0:3].argmax().item())
+            ju = int(gf0[3:7].argmax().item())
+            ben = int(round(float(gf0[7].item()) * 8.0))
+            liqibang = int(round(float(gf0[8].item()) * 8.0))
+            is_tonpuusen = float(gf0[37].item()) > 0.5
+
+            sp9 = torch.zeros((9,), dtype=torch.int32)
+            sp9[1] = 5 if is_tonpuusen else 1
+            sp9[SEAT_INDEX] = SEAT_OFFSET + obs_seat
+            sp9[7] = 75 + chang
+            sp9[8] = 78 + ju
+
+            nu6 = torch.zeros((6,), dtype=torch.float32)
+            nu6[0] = float(ben)
+            nu6[1] = float(liqibang)
+            for rel in range(4):
+                abs_p = (obs_seat + rel) % 4
+                nu6[2 + abs_p] = float(
+                    round(float(pf0[rel, 9].item()) * 25000.0 + 25000.0)
+                )
+
+            sp_list.append(sp9)
+            nu_list.append(nu6)
+        else:
+            raise ValueError(
+                f"Round object {type(r).__name__} lacks both (.sparse/.numeric) and (.v2_global_feats/.v2_player_feats)."
+            )
+        rk_list.append(rk)
+        uid_list.append(uid_s)
     return GRPRoundDataset(
         sparse=torch.stack(sp_list, dim=0),
         numeric=torch.stack(nu_list, dim=0),
@@ -480,18 +647,17 @@ def _open_grp_source(path: Path):
     return path.open("rt", encoding="utf-8")
 
 
-def _iter_grp_source_files(source: Path) -> list[Path]:
-    if source.is_file():
-        return [source]
-    if source.is_dir():
-        files = sorted(
-            p for p in source.iterdir()
-            if p.is_file() and (p.name.endswith(".tsv") or p.name.endswith(".tsv.gz"))
+def _iter_grp_source_files(source: Path, *, split: str = "train") -> list[Path]:
+    files, manifest_entries = resolve_dataset_source_with_manifest(
+        Path(source), kind="bc", split=split
+    )
+    if manifest_entries is not None:
+        compute_source_data_fingerprint(
+            files,
+            source_format=SOURCE_V3_BC_FORMAT_VERSION,
+            expected_manifest_entries=manifest_entries,
         )
-        if not files:
-            raise FileNotFoundError(f"No .tsv/.tsv.gz files found in {source}.")
-        return files
-    raise FileNotFoundError(f"GRP source path does not exist: {source}")
+    return files
 
 
 def extract_grp_samples_from_source(
@@ -499,11 +665,18 @@ def extract_grp_samples_from_source(
     *,
     max_games: int | None = None,
     allow_unlabeled: bool = False,
+    allow_nonconserved_fallback: bool = False,
+    split: str = "train",
 ) -> GRPRoundDataset:
-    """Extract unique round-start 4 fields -> final_rank samples directly from source-v3 files."""
-    files = _iter_grp_source_files(Path(source))
-    # Map (uuid, seat, chang, ju, ben) -> (prog_len, sp9, nu6, seat)
-    rounds_map: dict[tuple[str, int, int, int, int], tuple[int, list[int], list[int], int]] = {}
+    """Extract unique physical round-start 4 fields -> final_rank samples directly from source-v3 files."""
+    files = _iter_grp_source_files(Path(source), split=split)
+    # Map (uuid, seat, chang, ju, ben) -> (step_key, sp9, nu6, seat)
+    rounds_map: dict[
+        tuple[str, int, int, int, int],
+        tuple[tuple[int, int, int], list[int], list[int], int],
+    ] = {}
+    phys_bos_numeric: dict[tuple[str, int, int, int], list[int]] = {}
+    phys_reconstructed_numeric: dict[tuple[str, int, int, int], list[int]] = {}
     final_scores_by_uuid: dict[str, tuple[int, int, int, int]] = {}
     selected_uuids: set[str] | None = set() if max_games is not None else None
 
@@ -521,17 +694,16 @@ def extract_grp_samples_from_source(
                 uuid = parts[0].strip()
                 if not uuid:
                     raise ValueError(f"{fpath}:{line_no}: Empty uuid.")
-                if selected_uuids is not None and uuid not in selected_uuids:
-                    if max_games is not None and len(selected_uuids) >= int(max_games):
-                        continue
-                    selected_uuids.add(uuid)
-
                 if len(parts) == 6:
                     if allow_unlabeled:
                         continue
                     raise ValueError(
                         f"{fpath}:{line_no}: Missing results column for uuid={uuid!r} (allow_unlabeled=False)."
                     )
+                if selected_uuids is not None and uuid not in selected_uuids:
+                    if max_games is not None and len(selected_uuids) >= int(max_games):
+                        continue
+                    selected_uuids.add(uuid)
 
                 sp_raw = [int(tok) for tok in parts[1].split(",") if tok != ""]
                 if len(sp_raw) < 9 or len(sp_raw) > MAX_NUM_ACTIVE_SPARSE_FEATURES:
@@ -574,20 +746,58 @@ def extract_grp_samples_from_source(
                         f"{prev_scores} != {fscores}."
                     )
 
-                prog_len = 0 if not parts[3].strip() else (parts[3].count(",") + 1)
+                prog_str = parts[3].strip()
+                prog_len = 0 if not prog_str else (prog_str.count(",") + 1)
+                left_tiles = (sp_raw[9] - 82) if len(sp_raw) > 9 else 0
+                ca_raw = [int(tok) for tok in parts[4].split(",") if tok != ""]
+                is_own_turn = 1 if any(0 <= c < 221 for c in ca_raw) else 0
+                step_key = (prog_len, -left_tiles, is_own_turn)
                 rkey = (uuid, seat, chang, ju, ben)
+                phys_key = (uuid, chang, ju, ben)
+                if prog_len == 1 and seat == ju and prog_str == "0":
+                    prev_bos = phys_bos_numeric.get(phys_key)
+                    if prev_bos is None:
+                        phys_bos_numeric[phys_key] = list(nu_raw)
+                    elif prev_bos != nu_raw:
+                        raise ValueError(
+                            f"{fpath}:{line_no}: Conflicting dealer BOS numeric for {phys_key!r}: "
+                            f"{prev_bos} != {nu_raw}."
+                        )
+                rec_nu = _try_reconstruct_round_start_numeric_ints(ben, res_raw)
+                if rec_nu is not None:
+                    prev_rec = phys_reconstructed_numeric.get(phys_key)
+                    if prev_rec is None:
+                        phys_reconstructed_numeric[phys_key] = rec_nu
+                    elif prev_rec != rec_nu:
+                        raise ValueError(
+                            f"{fpath}:{line_no}: Conflicting EOR-reconstructed round-start numeric for {phys_key!r}: "
+                            f"{prev_rec} != {rec_nu}."
+                        )
+                elif not allow_nonconserved_fallback:
+                    raise ValueError(
+                        f"{fpath}:{line_no}: Non-conserved EOR results for {phys_key!r}; "
+                        "cannot reconstruct physical round-start numeric (allow_nonconserved_fallback=False)."
+                    )
                 existing = rounds_map.get(rkey)
-                if existing is None or prog_len < existing[0]:
-                    rounds_map[rkey] = (prog_len, sp_raw[:9], nu_raw, seat)
-                elif prog_len == existing[0] and (
+                if existing is None or step_key < existing[0]:
+                    rounds_map[rkey] = (step_key, sp_raw[:9], nu_raw, seat)
+                elif step_key == existing[0] and (
                     existing[1] != sp_raw[:9] or existing[2] != nu_raw
                 ):
                     raise ValueError(
-                        f"{fpath}:{line_no}: Conflicting initial state at same prog_len for {rkey!r}."
+                        f"{fpath}:{line_no}: Conflicting initial state at same step_key={step_key!r} for {rkey!r}."
                     )
 
     if not rounds_map:
         raise ValueError(f"No labeled round samples extracted from {source}.")
+
+    for phys_key, bos_nu in phys_bos_numeric.items():
+        rec_nu = phys_reconstructed_numeric.get(phys_key)
+        if rec_nu is not None and rec_nu != bos_nu:
+            raise ValueError(
+                f"Dealer BOS numeric {bos_nu} disagrees with EOR-reconstructed round-start numeric "
+                f"{rec_nu} for {phys_key!r}."
+            )
 
     sorted_keys = sorted(rounds_map.keys())
     uuids_unique = sorted({k[0] for k in sorted_keys})
@@ -607,8 +817,10 @@ def extract_grp_samples_from_source(
     for k in sorted_keys:
         uid = k[0]
         _, sp9, nu6, seat = rounds_map[k]
+        phys_key = (uid, k[2], k[3], k[4])
+        nu_init = phys_bos_numeric.get(phys_key) or phys_reconstructed_numeric.get(phys_key) or nu6
         sp_rows.append(sp9)
-        nu_rows.append(nu6)
+        nu_rows.append(nu_init)
         rk_rows.append(ranks_by_uuid[uid][seat])
         uid_rows.append(uid)
 
@@ -787,13 +999,18 @@ def save_frozen_grp(output_path: Path, frozen_grp: FrozenGRP) -> Path:
         k: v.detach().cpu().clone()
         for k, v in frozen_grp.model.state_dict().items()
     }
+    is_calibrated = bool(
+        frozen_grp.calibration_report.get(
+            "calibrated", "top1_ece" in frozen_grp.calibration_report
+        )
+    )
     payload = {
         "format": "kanachan_frozen_grp_v1",
         "model_state_dict": cpu_sd,
         "rank_payoffs": list(frozen_grp.rank_payoffs),
         "ruleset_sha256": frozen_grp.ruleset_sha256,
         "grp_sha256": frozen_grp.grp_sha256,
-        "calibration_report": dict(frozen_grp.calibration_report),
+        "calibration_report": dict(frozen_grp.calibration_report) if is_calibrated else None,
     }
     atomic_save(out, payload)
     return out
@@ -838,21 +1055,35 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--weight-decay", type=float, default=1e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-games", type=int, default=None)
+    parser.add_argument(
+        "--rank-payoffs",
+        type=float,
+        nargs=4,
+        default=None,
+        metavar=("W1", "W2", "W3", "W4"),
+        help="4-player terminal rank payoffs (defaults to 1.5 0.5 -0.5 -1.5).",
+    )
     parser.add_argument("--no-calibrate", action="store_true")
     parser.add_argument("--allow-ungated", action="store_true")
     parser.add_argument("--device", type=str, default=None)
     args = parser.parse_args(list(argv) if argv is not None else None)
 
+    payoffs = (
+        _canonicalize_rank_payoffs(args.rank_payoffs)
+        if args.rank_payoffs is not None
+        else DEFAULT_RANK_PAYOFFS
+    )
     if args.val_source is not None:
-        train_ds = extract_grp_samples_from_source(args.source, max_games=args.max_games)
-        val_ds = extract_grp_samples_from_source(args.val_source, max_games=args.max_games)
+        train_ds = extract_grp_samples_from_source(args.source, max_games=args.max_games, split="train")
+        val_ds = extract_grp_samples_from_source(args.val_source, max_games=args.max_games, split="validation")
     else:
-        full_ds = extract_grp_samples_from_source(args.source, max_games=args.max_games)
+        full_ds = extract_grp_samples_from_source(args.source, max_games=args.max_games, split="train")
         train_ds, val_ds = full_ds.split_by_uuid(val_fraction=args.val_fraction, seed=args.seed)
 
     frozen, report = train_pure_state_grp(
         train_ds,
         val_ds,
+        rank_payoffs=payoffs,
         epochs=args.epochs,
         batch_size=args.batch_size,
         lr=args.lr,

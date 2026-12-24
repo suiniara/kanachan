@@ -63,13 +63,12 @@ def export_model(template, model):
     return result
 
 
-def capture_rng():
+def capture_rng(*, include_cuda: bool | None = None):
+    use_cuda = torch.cuda.is_available() if include_cuda is None else bool(include_cuda and torch.cuda.is_available())
     result = {
         "python": random.getstate(),
         "torch": torch.get_rng_state(),
-        "cuda": torch.cuda.get_rng_state_all()
-        if torch.cuda.is_available()
-        else [],
+        "cuda": torch.cuda.get_rng_state_all() if use_cuda else [],
     }
     # NumPy is optional; store its MT state as tensors/primitives so the
     # checkpoint remains loadable with weights_only=True.

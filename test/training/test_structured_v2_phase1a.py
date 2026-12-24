@@ -20,6 +20,7 @@ from kanachan.structured_v2 import (
     OFFSETS_136,
     PAD_ACTION_ID,
     PON_ENCODE_MAP,
+    STRUCTURED_V2_FEATURE_VERSION,
     STRUCTURED_V2_SCHEMA_ID,
     base34_to_tile37,
     decode_action_tuple,
@@ -144,6 +145,10 @@ class TestStructuredV2Phase1A(unittest.TestCase):
         self.assertEqual(_candidate_features.FEATURE_WIDTH, 46)
         self.assertEqual(
             _candidate_features.STRUCTURED_V2_SCHEMA_ID, STRUCTURED_V2_SCHEMA_ID
+        )
+        self.assertEqual(
+            _candidate_features.STRUCTURED_V2_FEATURE_VERSION,
+            STRUCTURED_V2_FEATURE_VERSION,
         )
         # Smoke test discard_features v1 unchanged
         hand37 = [0] * 37

@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <array>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <vector>
 
@@ -228,33 +229,61 @@ inline HandEvalResult eval_mjsoul_hand(
     int const total_red5,
     EvalConfig const& cfg) {
   using namespace detail;
-  if (win_tile34 < 0 || win_tile34 >= 34 || closed34[win_tile34] <= 0) {
+  if (win_tile34 < 0 || win_tile34 >= 34 || closed34[win_tile34] <= 0 || melds.size() > 4 ||
+      total_dora < 0 || total_dora > 1000 || total_red5 < 0 || total_red5 > 1000) {
     return {};
   }
 
   std::array<int, 34> tiles34 = closed34;
+  std::array<int, 34> phys34 = closed34;
   bool is_open_hand = false;
   int total_closed = 0;
-  for (int i = 0; i < 34; ++i) total_closed += closed34[i];
+  for (int i = 0; i < 34; ++i) {
+    if (closed34[i] < 0 || closed34[i] > 4) {
+      return {};
+    }
+    total_closed += closed34[i];
+  }
   if (total_closed + static_cast<int>(melds.size()) * 3 != 14) {
     return {};
   }
   for (auto const& m : melds) {
     if (m.opened) is_open_hand = true;
     for (int j = 0; j < 3; ++j) {
+      if (m.tiles34[j] >= 34) {
+        return {};
+      }
       ++tiles34[m.tiles34[j]];
+      ++phys34[m.tiles34[j]];
+    }
+    if (m.kind == MeldKind::KAN) {
+      if (m.tiles34[0] >= 34 || m.tiles34[0] != m.tiles34[1] || m.tiles34[0] != m.tiles34[2]) {
+        return {};
+      }
+      ++phys34[m.tiles34[0]];
+    }
+  }
+  for (int i = 0; i < 34; ++i) {
+    if (tiles34[i] > 4 || phys34[i] > 4) {
+      return {};
     }
   }
 
   if (cfg.is_riichi && is_open_hand) return {};
   if (cfg.is_daburu_riichi && is_open_hand) return {};
   if (cfg.is_ippatsu && (is_open_hand || (!cfg.is_riichi && !cfg.is_daburu_riichi))) return {};
+  if (cfg.is_tenhou && (!cfg.is_tsumo || cfg.player_wind != EAST || !melds.empty())) return {};
+  if (cfg.is_chiihou && (!cfg.is_tsumo || cfg.player_wind == EAST || !melds.empty())) return {};
+  if (cfg.is_haitei && (!cfg.is_tsumo || cfg.is_rinshan)) return {};
+  if (cfg.is_rinshan && !cfg.is_tsumo) return {};
+  if (cfg.is_houtei && cfg.is_tsumo) return {};
+  if (cfg.is_chankan && cfg.is_tsumo) return {};
 
   HandEvalResult best{};
   auto consider = [&](int const raw_han, int const fu, bool const is_yakuman) {
     int final_han = raw_han;
-    if (!is_yakuman && final_han >= 13 && final_han < 26) {
-      final_han = 13; // kanachan Tool.py clamps 13..25 non-yakuman to 13
+    if (!is_yakuman && final_han >= 13) {
+      final_han = 13; // Kazoe yakuman caps all non-yakuman >=13 han hands at 13 han
     }
     if (!best.valid || final_han > best.han || (final_han == best.han && fu > best.fu)) {
       best.valid = true;
@@ -733,7 +762,6 @@ inline HandEvalResult eval_mjsoul_hand(
         // Sanankou (matches sanankou.py verbatim)
         {
           int closed_chis_with_win = 0;
-          std::vector<Group> orem = open_meld_groups;
           // wait: sanankou.py checks `x not in open_sets` (which includes chi melds too!)
           for (auto const& cs : chi_sets) {
             bool is_o = false;
@@ -796,8 +824,10 @@ inline HandEvalResult eval_mjsoul_hand(
       }
 
       if (han == 0) continue; // Dora / Aka-dora CANNOT satisfy yaku requirement!
-      han += total_dora + total_red5;
-      consider(han, fu, false);
+      int64_t const total_han =
+          static_cast<int64_t>(han) + static_cast<int64_t>(total_dora) + static_cast<int64_t>(total_red5);
+      int const capped_han = static_cast<int>(std::min<int64_t>(total_han, 1000LL));
+      consider(capped_han, fu, false);
     }
   }
 
@@ -818,7 +848,10 @@ inline std::array<int, 4> compute_ranks(std::array<int32_t, 4> const& scores) no
 }
 
 inline int compute_base_points(int const han, int const fu, bool const is_yakuman) noexcept {
-  if (!is_yakuman && han >= 13 && han < 26) {
+  if (han <= 0 || (!is_yakuman && han < 5 && fu <= 0)) {
+    return 0;
+  }
+  if (!is_yakuman && han >= 13) {
     return 8000;
   }
   if (han >= 5) {
@@ -833,8 +866,8 @@ inline int compute_base_points(int const han, int const fu, bool const is_yakuma
     if (han >= 6) return 3000;
     return 2000;
   }
-  int const bp = fu * (1 << (2 + han));
-  return bp > 2000 ? 2000 : bp;
+  int64_t const bp = static_cast<int64_t>(fu) * (int64_t{1} << (2 + han));
+  return bp > 2000 ? 2000 : static_cast<int>(bp);
 }
 
 inline int ceil100(int const v) noexcept { return ((v + 99) / 100) * 100; }
@@ -859,87 +892,116 @@ inline SettlementResult eval_win_settlement(
     std::array<int32_t, 4> const& pre_scores,
     int const pao_daisangen_payer = -1,
     int const pao_daisuushii_payer = -1) {
+  if (winner_abs < 0 || winner_abs >= 4 || ju < 0 || ju >= 4 || chang < 0 || chang >= 4 ||
+      ben < 0 || liqibang < 0 ||
+      pao_daisangen_payer < -1 || pao_daisangen_payer >= 4 ||
+      pao_daisuushii_payer < -1 || pao_daisuushii_payer >= 4) {
+    throw std::invalid_argument("Invalid seat or round parameter in eval_win_settlement.");
+  }
+  if (!is_tsumo && (loser_abs < 0 || loser_abs >= 4 || loser_abs == winner_abs)) {
+    throw std::invalid_argument("Invalid loser_abs for ron in eval_win_settlement.");
+  }
   SettlementResult out{};
   out.post_scores = pre_scores;
   if (!hand_eval.valid) return out;
 
-  int const base = compute_base_points(hand_eval.han, hand_eval.fu, hand_eval.is_yakuman);
+  int64_t const base = compute_base_points(hand_eval.han, hand_eval.fu, hand_eval.is_yakuman);
+  int64_t const ben64 = static_cast<int64_t>(ben);
+  int64_t const liqi64 = static_cast<int64_t>(liqibang);
+  if (ben64 > (std::numeric_limits<int64_t>::max() / 1000LL) ||
+      liqi64 > (std::numeric_limits<int64_t>::max() / 1000LL)) {
+    throw std::overflow_error("Integer overflow in eval_win_settlement honba/riichi sticks.");
+  }
   bool const is_dealer = (winner_abs == ju);
-  int32_t winner_delta = 0;
+  std::array<int64_t, 4> post64{
+      pre_scores[0], pre_scores[1], pre_scores[2], pre_scores[3]
+  };
+  int64_t winner_delta = 0;
 
   if (is_tsumo) {
     if (is_dealer) {
-      int const pay = (hand_eval.han >= 5) ? (base * 2) : ceil100(base * 2);
-      int32_t const w = pay * 3 + 300 * ben + 1000 * liqibang;
-      out.post_scores[winner_abs] += w;
+      int64_t const pay = (hand_eval.han >= 5) ? (base * 2) : ceil100(static_cast<int>(base * 2));
+      int64_t const w = pay * 3 + 300LL * ben64 + 1000LL * liqi64;
+      post64[winner_abs] += w;
       winner_delta += w;
       for (int i = 0; i < 4; ++i) {
-        if (i != winner_abs) out.post_scores[i] -= (pay + 100 * ben);
+        if (i != winner_abs) post64[i] -= (pay + 100LL * ben64);
       }
       if (pao_daisangen_payer >= 0 && pao_daisangen_payer != winner_abs) {
         for (int i = 0; i < 4; ++i) {
-          if (i == pao_daisangen_payer) out.post_scores[i] -= (32000 + 200 * ben);
-          else if (i != winner_abs) out.post_scores[i] += (16000 + 100 * ben);
+          if (i == pao_daisangen_payer) post64[i] -= (32000LL + 200LL * ben64);
+          else if (i != winner_abs) post64[i] += (16000LL + 100LL * ben64);
         }
       }
       if (pao_daisuushii_payer >= 0 && pao_daisuushii_payer != winner_abs) {
         for (int i = 0; i < 4; ++i) {
-          if (i == pao_daisuushii_payer) out.post_scores[i] -= (64000 + 200 * ben);
-          else if (i != winner_abs) out.post_scores[i] += (32000 + 100 * ben);
+          if (i == pao_daisuushii_payer) post64[i] -= (64000LL + 200LL * ben64);
+          else if (i != winner_abs) post64[i] += (32000LL + 100LL * ben64);
         }
       }
     } else {
-      int const pay_dealer = (hand_eval.han >= 5) ? (base * 2) : ceil100(base * 2);
-      int const pay_child = (hand_eval.han >= 5) ? base : ceil100(base);
-      int32_t const w = pay_dealer + 2 * pay_child + 300 * ben + 1000 * liqibang;
-      out.post_scores[winner_abs] += w;
+      int64_t const pay_dealer = (hand_eval.han >= 5) ? (base * 2) : ceil100(static_cast<int>(base * 2));
+      int64_t const pay_child = (hand_eval.han >= 5) ? base : ceil100(static_cast<int>(base));
+      int64_t const w = pay_dealer + 2 * pay_child + 300LL * ben64 + 1000LL * liqi64;
+      post64[winner_abs] += w;
       winner_delta += w;
       for (int i = 0; i < 4; ++i) {
         if (i == winner_abs) continue;
-        if (i == ju) out.post_scores[i] -= (pay_dealer + 100 * ben);
-        else out.post_scores[i] -= (pay_child + 100 * ben);
+        if (i == ju) post64[i] -= (pay_dealer + 100LL * ben64);
+        else post64[i] -= (pay_child + 100LL * ben64);
       }
       if (pao_daisangen_payer >= 0 && pao_daisangen_payer != winner_abs) {
         for (int i = 0; i < 4; ++i) {
           if (i == pao_daisangen_payer) {
-            out.post_scores[i] -= ((i == ju ? 16000 : 24000) + 200 * ben);
+            post64[i] -= ((i == ju ? 16000LL : 24000LL) + 200LL * ben64);
           } else if (i != winner_abs) {
-            out.post_scores[i] += ((i == ju ? 16000 : 8000) + 100 * ben);
+            post64[i] += ((i == ju ? 16000LL : 8000LL) + 100LL * ben64);
           }
         }
       }
       if (pao_daisuushii_payer >= 0 && pao_daisuushii_payer != winner_abs) {
         for (int i = 0; i < 4; ++i) {
           if (i == pao_daisuushii_payer) {
-            out.post_scores[i] -= ((i == ju ? 32000 : 48000) + 200 * ben);
+            post64[i] -= ((i == ju ? 32000LL : 48000LL) + 200LL * ben64);
           } else if (i != winner_abs) {
-            out.post_scores[i] += ((i == ju ? 32000 : 16000) + 100 * ben);
+            post64[i] += ((i == ju ? 32000LL : 16000LL) + 100LL * ben64);
           }
         }
       }
     }
   } else {
-    int const pay = (hand_eval.han >= 5)
+    int64_t const pay = (hand_eval.han >= 5)
         ? (is_dealer ? base * 6 : base * 4)
-        : (is_dealer ? ceil100(base * 6) : ceil100(base * 4));
-    int32_t const w = pay + 300 * ben + 1000 * liqibang;
-    out.post_scores[winner_abs] += w;
-    out.post_scores[loser_abs] -= (pay + 300 * ben);
+        : (is_dealer ? ceil100(static_cast<int>(base * 6)) : ceil100(static_cast<int>(base * 4)));
+    int64_t const w = pay + 300LL * ben64 + 1000LL * liqi64;
+    post64[winner_abs] += w;
+    post64[loser_abs] -= (pay + 300LL * ben64);
     winner_delta += w;
 
     if (pao_daisangen_payer >= 0 && pao_daisangen_payer != winner_abs) {
-      int32_t const sb = is_dealer ? 24000 : 16000;
-      out.post_scores[pao_daisangen_payer] -= (sb + 300 * ben);
-      out.post_scores[loser_abs] += (sb + 300 * ben);
+      int64_t const sb = is_dealer ? 24000LL : 16000LL;
+      post64[pao_daisangen_payer] -= (sb + 300LL * ben64);
+      post64[loser_abs] += (sb + 300LL * ben64);
     }
     if (pao_daisuushii_payer >= 0 && pao_daisuushii_payer != winner_abs) {
-      int32_t const sb = is_dealer ? 48000 : 32000;
-      out.post_scores[pao_daisuushii_payer] -= (sb + 300 * ben);
-      out.post_scores[loser_abs] += (sb + 300 * ben);
+      int64_t const sb = is_dealer ? 48000LL : 32000LL;
+      post64[pao_daisuushii_payer] -= (sb + 300LL * ben64);
+      post64[loser_abs] += (sb + 300LL * ben64);
     }
   }
 
-  out.winner_gain = winner_delta;
+  constexpr int64_t i32_min = std::numeric_limits<int32_t>::min();
+  constexpr int64_t i32_max = std::numeric_limits<int32_t>::max();
+  if (winner_delta < i32_min || winner_delta > i32_max) {
+    throw std::overflow_error("winner_gain out of int32 range in eval_win_settlement.");
+  }
+  for (int i = 0; i < 4; ++i) {
+    if (post64[i] < i32_min || post64[i] > i32_max) {
+      throw std::overflow_error("post_scores out of int32 range in eval_win_settlement.");
+    }
+    out.post_scores[i] = static_cast<int32_t>(post64[i]);
+  }
+  out.winner_gain = static_cast<int32_t>(winner_delta);
   auto const ranks = compute_ranks(out.post_scores);
   out.post_rank = ranks[winner_abs];
 

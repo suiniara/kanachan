@@ -346,6 +346,7 @@ def _make_rl_game_lines(
     n_transitions: int,
     score_step: int = 1000,
     corrupt_sparse: bool = False,
+    uuid: str = "",
 ) -> list[str]:
     assert n_transitions >= 1
     lines: list[str] = []
@@ -379,7 +380,7 @@ def _make_rl_game_lines(
             lines.append(
                 "\t".join(
                     [
-                        "",
+                        uuid,
                         ",".join(map(str, sp_cur)),
                         ",".join(map(str, nu_cur)),
                         ",".join(map(str, pr_cur)),
@@ -410,7 +411,7 @@ def _make_rl_game_lines(
                 lines.append(
                     "\t".join(
                         [
-                            "",
+                            uuid,
                             ",".join(map(str, sp_cur)),
                             ",".join(map(str, nu_cur)),
                             ",".join(map(str, pr_cur)),
@@ -430,7 +431,7 @@ def _make_rl_game_lines(
                 lines.append(
                     "\t".join(
                         [
-                            "",
+                            uuid,
                             ",".join(map(str, sp_cur)),
                             ",".join(map(str, nu_cur)),
                             ",".join(map(str, pr_cur)),
@@ -478,7 +479,9 @@ def _make_rl_file(path: Path, *, num_games: int = 10, n_transitions: int = 3) ->
     lines = [
         ln
         for g in range(num_games)
-        for ln in _make_rl_game_lines(seat=g % 4, n_transitions=n_transitions, score_step=1000 + g * 200)
+        for ln in _make_rl_game_lines(
+            seat=g % 4, n_transitions=n_transitions, score_step=1000 + g * 200, uuid=f"rl-g-{g}"
+        )
     ]
     if path.suffix == ".gz":
         with gzip.open(path, "wt", encoding="utf-8") as fp:
@@ -1130,14 +1133,19 @@ class TestStructuredV2FinalFixes(unittest.TestCase):
             _spawn_2rank("--worker-03", str(bc_file), str(root))
 
     def test_04_bc_2rank_zero_redundancy_optimizer_periodic_final_and_resume(self):
-        require_or_skip_distributed(self, context="2-rank ZeRO BC periodic, final & resume CLI")
+        require_or_skip_distributed(self, context="2-rank BC ZeRO rejection and AdamW periodic, final & resume CLI")
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             bc_file = _make_bc_file(root / "zero_bc.tsv.gz", num_games=5, steps_per_round=2)
             shared_cache = root / "shared_spool_cache"
 
             def _run_2rank_bc_cli(
-                tag: str, extra_args: list[str], *, startup_seed: int | None = None
+                tag: str,
+                extra_args: list[str],
+                *,
+                use_zero: bool = False,
+                expect_fail: bool = False,
+                startup_seed: int | None = None,
             ) -> tuple[Path, Path]:
                 port = _free_port()
                 run_dirs = [root / f"{tag}_r0", root / f"{tag}_r1"]
@@ -1154,7 +1162,7 @@ class TestStructuredV2FinalFixes(unittest.TestCase):
                     "batch_size=2",
                     "gradient_accumulation_steps=2",
                     "optimizer=adamw",
-                    "optimizer.use_zero=true",
+                    f"optimizer.use_zero={'true' if use_zero else 'false'}",
                     "optimizer.learning_rate=5e-4",
                     "optimizer.warmup_steps=2",
                     "optimizer.warmup_start_lr=1e-5",
@@ -1191,25 +1199,38 @@ class TestStructuredV2FinalFixes(unittest.TestCase):
                             errors="replace",
                         )
                     )
-                _wait_2rank_procs(procs, label=f"zero_bc_{tag}")
+                if expect_fail:
+                    outputs = [p.communicate(timeout=60) for p in procs]
+                    for r, p in enumerate(procs):
+                        self.assertNotEqual(
+                            p.returncode, 0, f"Expected rank {r} to reject optimizer.use_zero=true"
+                        )
+                    combined_err = "\n".join(err for _, err in outputs)
+                    self.assertIn("use_zero", combined_err)
+                else:
+                    _wait_2rank_procs(procs, label=f"bc_2rank_{tag}")
                 return run_dirs[0], run_dirs[1]
 
-            cont_r0, _ = _run_2rank_bc_cli("cont5", ["max_steps=5"], startup_seed=71)
-            part_r0, _ = _run_2rank_bc_cli("part3", ["max_steps=3"], startup_seed=71)
+            # 1. v2_trajectory CLI must fail closed when optimizer.use_zero=true
+            _run_2rank_bc_cli("zero_reject", ["max_steps=1"], use_zero=True, expect_fail=True)
+
+            # 2. Standard 2-rank AdamW periodic save, non-periodic final save & exact resume
+            cont_r0, _ = _run_2rank_bc_cli("cont5", ["max_steps=5"], use_zero=False, startup_seed=71)
+            part_r0, _ = _run_2rank_bc_cli("part3", ["max_steps=3"], use_zero=False, startup_seed=71)
 
             periodic2 = part_r0 / "snapshots/traj-bc-2.pt"
             final3 = part_r0 / "snapshots/traj-bc-3.pt"
-            self.assertTrue(periodic2.is_file(), "Missing periodic ZeRO checkpoint traj-bc-2.pt")
-            self.assertTrue(final3.is_file(), "Missing non-periodic final ZeRO checkpoint traj-bc-3.pt")
+            self.assertTrue(periodic2.is_file(), "Missing periodic BC checkpoint traj-bc-2.pt")
+            self.assertTrue(final3.is_file(), "Missing non-periodic final BC checkpoint traj-bc-3.pt")
             ckpt2 = torch.load(periodic2, map_location="cpu", weights_only=True)
             ckpt3 = torch.load(final3, map_location="cpu", weights_only=True)
-            self.assertTrue(ckpt2["recipe"]["training_config"]["use_zero"])
-            self.assertTrue(ckpt3["recipe"]["training_config"]["use_zero"])
-            self.assertTrue(ckpt2["optimizer"]["state"], "ZeRO periodic optimizer state must be consolidated")
-            self.assertTrue(ckpt3["optimizer"]["state"], "ZeRO final optimizer state must be consolidated")
+            self.assertFalse(ckpt2["recipe"]["training_config"]["use_zero"])
+            self.assertFalse(ckpt3["recipe"]["training_config"]["use_zero"])
+            self.assertTrue(ckpt2["optimizer"]["state"], "Periodic optimizer state must be saved")
+            self.assertTrue(ckpt3["optimizer"]["state"], "Final optimizer state must be saved")
 
             res_r0, _ = _run_2rank_bc_cli(
-                "res5", ["max_steps=5", f"resume_from={final3.as_posix()}"], startup_seed=999
+                "res5", ["max_steps=5", f"resume_from={final3.as_posix()}"], use_zero=False, startup_seed=999
             )
             ckpt_cont = torch.load(cont_r0 / "snapshots/traj-bc-5.pt", map_location="cpu", weights_only=True)
             ckpt_res = torch.load(res_r0 / "snapshots/traj-bc-5.pt", map_location="cpu", weights_only=True)

@@ -49,6 +49,12 @@ class Config:
     prefetch_batches: int = 2
     drop_last: bool = False
     resume_from: Path | None = None
+    prepare_spool_only: bool = False
+    ddp_timeout_seconds: int = 7200
+    verify_source_per_rank: bool = False
+    max_nonfinite_steps: int | None = None
+    max_consecutive_nonfinite_steps: int | None = 32
+    require_optimizer_progress: bool = True
     defaults: list[Any] = field(default_factory=lambda: [
         {"device": "cuda"},
         {"encoder": "bert_base"},

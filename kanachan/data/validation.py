@@ -91,11 +91,17 @@ def validate_rl(lines, metadata, expected_rows, expected_seats):
     terminal = Counter()
     rows = 0
     expected_next = None
+    prev_seat = None
+    prev_round_key = None
+    prev_prog = None
+    prev_left_tiles = None
+    prev_is_own = None
+    prev_was_eor = False
     for line in lines:
         columns = line.rstrip("\r\n").split("\t")
         if len(columns) not in (8, 10, 12) or columns[0] != metadata["uuid"]:
             raise ValueError("Invalid RL columns or UUID.")
-        sparse, _, _, candidates = state(columns[1:5])
+        sparse, numeric, progression, candidates = state(columns[1:5])
         if expected_next is not None and tuple(columns[1:5]) != expected_next:
             raise ValueError(
                 "RL next-state features do not match the next decision."
@@ -104,6 +110,34 @@ def validate_rl(lines, metadata, expected_rows, expected_seats):
         if not 0 <= int(columns[5]) < len(candidates):
             raise ValueError("Illegal RL action index.")
         seat = sparse[6] - c.SEAT_OFFSET
+        round_key = (sparse[7] - 75, sparse[8] - 78, numeric[0])
+        left_tiles = sparse[9] - 82
+        is_own = 1 if any(0 <= cand < 221 for cand in candidates) else 0
+        if prev_round_key is not None:
+            if seat != prev_seat:
+                raise ValueError("RL transition crossed player seats.")
+            if prev_was_eor:
+                if round_key <= prev_round_key:
+                    raise ValueError(
+                        f"RL round_key did not advance across end-of-round: {prev_round_key} -> {round_key}."
+                    )
+            else:
+                if round_key != prev_round_key:
+                    raise ValueError(
+                        f"RL round_key changed without end-of-round: {prev_round_key} -> {round_key}."
+                    )
+                if len(progression) < len(prev_prog) or progression[: len(prev_prog)] != prev_prog:
+                    raise ValueError("RL intra-round progression is not a valid monotonic prefix.")
+                if len(progression) == len(prev_prog):
+                    if left_tiles > prev_left_tiles:
+                        raise ValueError(
+                            f"RL intra-round remaining wall tiles increased ({prev_left_tiles} -> {left_tiles}); "
+                            "reversed decision ordering detected."
+                        )
+                    if left_tiles == prev_left_tiles and is_own <= prev_is_own:
+                        raise ValueError(
+                            "RL duplicate or reversed decision at identical progression and remaining wall tiles."
+                        )
         if len(columns) == 8:
             result = integers(columns[-1])
             if (
@@ -115,6 +149,12 @@ def validate_rl(lines, metadata, expected_rows, expected_seats):
                 )
             terminal[seat] += 1
             expected_next = None
+            prev_seat = None
+            prev_round_key = None
+            prev_prog = None
+            prev_left_tiles = None
+            prev_is_own = None
+            prev_was_eor = False
         else:
             next_sparse, _, _, _ = state(columns[6:10])
             header(next_sparse, metadata)
@@ -123,6 +163,12 @@ def validate_rl(lines, metadata, expected_rows, expected_seats):
             if len(columns) == 12 and len(integers(columns[-1])) != 10:
                 raise ValueError("Invalid RL round-result shape.")
             expected_next = tuple(columns[6:10])
+            prev_seat = seat
+            prev_round_key = round_key
+            prev_prog = progression
+            prev_left_tiles = left_tiles
+            prev_is_own = is_own
+            prev_was_eor = len(columns) == 12
         rows += 1
     if (
         expected_next is not None

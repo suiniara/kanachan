@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Any, Hashable
 
@@ -16,6 +17,7 @@ from kanachan.nn.decision_decoder import DecisionContext, legal_actions, require
 from kanachan.nn.modern_encoder import RMSNorm
 from kanachan.structured_v2 import (
     CAND_DYN_DIM,
+    DEFAULT_REWARD_WEIGHTS,
     EVENT_BYTES,
     GLOBAL_FEATS_DIM,
     KANACHAN_ACTION_MANIFEST,
@@ -28,12 +30,14 @@ from kanachan.structured_v2 import (
     PAD_ACTION_ID,
     PLAYER_FEATS_DIM,
     REL_BIAS_NUM_CLASSES,
+    STRUCTURED_V2_FEATURE_VERSION,
     STRUCTURED_V2_SCHEMA_ID,
     TILE37_NONE,
     TILE_FEATS_DIM,
     derive_structured_v2_batch,
     is_red5_tile37,
     tile34,
+    validate_reward_weights,
 )
 
 
@@ -116,6 +120,7 @@ def structured_v2_schema() -> dict[str, Any]:
     return {
         "architecture": ARCHITECTURE_ID,
         "structured_schema": STRUCTURED_V2_SCHEMA_ID,
+        "feature_version": STRUCTURED_V2_FEATURE_VERSION,
         "manifest_sha256": KANACHAN_ACTION_MANIFEST_SHA256,
         "tile_feats_dim": TILE_FEATS_DIM,
         "event_bytes": EVENT_BYTES,
@@ -145,13 +150,53 @@ def _apply_rope(x: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
 def _compute_rope_tables(
     max_len: int, head_dim: int, base: float, device: torch.device
 ) -> tuple[Tensor, Tensor]:
-    pos = torch.arange(max_len, device=device, dtype=torch.float32)
-    freqs = float(base) ** (
-        -torch.arange(0, head_dim, 2, device=device, dtype=torch.float32)
-        / float(head_dim)
-    )
-    angles = pos[:, None] * freqs[None, :]
-    return angles.cos(), angles.sin()
+    with torch.inference_mode(False), torch.no_grad():
+        pos = torch.arange(max_len, device=device, dtype=torch.float32)
+        freqs = float(base) ** (
+            -torch.arange(0, head_dim, 2, device=device, dtype=torch.float32)
+            / float(head_dim)
+        )
+        angles = pos[:, None] * freqs[None, :]
+        return angles.cos(), angles.sin()
+
+
+def _decoder_weight_signature(module: nn.Module, rope_base: float) -> tuple[Any, ...]:
+    """Build a lightweight version + pointer + strided-content digest for KV cache invalidation."""
+    tensors: list[Tensor] = []
+    meta: list[tuple[int, int]] = []
+    for p in module.parameters():
+        tensors.append(p.detach())
+        ver = -1 if torch.is_inference(p) else int(p._version)
+        meta.append((p.data_ptr(), ver))
+    for b in module.buffers():
+        tensors.append(b.detach())
+        ver = -1 if torch.is_inference(b) else int(b._version)
+        meta.append((b.data_ptr(), ver))
+    if not tensors:
+        return (float(rope_base), (), ())
+    by_dev: dict[torch.device, list[Tensor]] = {}
+    for t in tensors:
+        flat = t.reshape(-1)
+        if flat.numel() == 0:
+            continue
+        step = max(1, flat.numel() // 64)
+        sl = flat[::step].float()
+        by_dev.setdefault(sl.device, []).append(sl)
+    stats: list[float] = []
+    for dev, slices in sorted(by_dev.items(), key=lambda kv: str(kv[0])):
+        cat = torch.cat(slices, dim=0)
+        weights = torch.arange(1, cat.numel() + 1, device=dev, dtype=torch.float32)
+        vec = torch.stack(
+            [
+                cat[0],
+                cat[-1],
+                cat.sum(),
+                (cat * weights).sum(),
+                *(s.sum() for s in slices),
+            ]
+        )
+        stats.extend(vec.cpu().tolist())
+    return (float(rope_base), tuple(meta), tuple(stats))
 
 
 def _init_linear(linear: nn.Linear, std: float = 0.02) -> None:
@@ -270,8 +315,11 @@ class CausalTransformerBlock(nn.Module):
         super().__init__()
         if d_model % num_heads != 0:
             raise ValueError(f"d_model={d_model} not divisible by num_heads={num_heads}")
+        head_dim = d_model // num_heads
+        if head_dim % 2 != 0:
+            raise ValueError(f"head_dim={head_dim} must be even for RoPE.")
         self.num_heads = num_heads
-        self.head_dim = d_model // num_heads
+        self.head_dim = head_dim
         self.attn_norm = RMSNorm(d_model, device=device, dtype=dtype, epsilon=1e-6)
         self.qkv = nn.Linear(d_model, 3 * d_model, bias=False, device=device, dtype=dtype)
         self.out_proj = nn.Linear(d_model, d_model, bias=False, device=device, dtype=dtype)
@@ -329,6 +377,11 @@ class StructuredKVCache:
     last_hidden: Tensor | None = None  # [1, D]
     last_seat_hidden: Tensor | None = None  # [1, 4, D]
     has_seat_event: Tensor | None = None  # [1, 4] bool
+    model_id: int | None = None
+    device: torch.device | None = None
+    dtype: torch.dtype | None = None
+    autocast_state: tuple[bool, torch.dtype | None] | None = None
+    weight_version: tuple[Any, ...] | None = None
 
     def reset(self) -> None:
         self.context_key = None
@@ -338,6 +391,11 @@ class StructuredKVCache:
         self.last_hidden = None
         self.last_seat_hidden = None
         self.has_seat_event = None
+        self.model_id = None
+        self.device = None
+        self.dtype = None
+        self.autocast_state = None
+        self.weight_version = None
 
 
 class TrajectoryCausalDecoder(nn.Module):
@@ -404,7 +462,12 @@ class TrajectoryCausalDecoder(nn.Module):
         old_dev = self._rope_cos.device
         ret = super()._apply(fn)
         new_dev = self.kind_emb.weight.device
-        if new_dev != old_dev or self._rope_cos.dtype != torch.float32:
+        if (
+            new_dev != old_dev
+            or self._rope_cos.dtype != torch.float32
+            or self._rope_cos.is_inference()
+            or self._rope_sin.is_inference()
+        ):
             cos_t, sin_t = _compute_rope_tables(
                 MAX_ROPE_LEN, self.head_dim, self.rope_base, new_dev
             )
@@ -415,7 +478,12 @@ class TrajectoryCausalDecoder(nn.Module):
     def _get_rope_slice(self, start: int, end: int, device: torch.device) -> tuple[Tensor, Tensor]:
         if end > MAX_ROPE_LEN:
             raise ValueError(f"Sequence position {end} exceeds MAX_ROPE_LEN={MAX_ROPE_LEN}")
-        if self._rope_cos.device != device or self._rope_cos.dtype != torch.float32:
+        if (
+            self._rope_cos.device != device
+            or self._rope_cos.dtype != torch.float32
+            or self._rope_cos.is_inference()
+            or self._rope_sin.is_inference()
+        ):
             cos_t, sin_t = _compute_rope_tables(MAX_ROPE_LEN, self.head_dim, self.rope_base, device)
             self._rope_cos = cos_t
             self._rope_sin = sin_t
@@ -514,15 +582,19 @@ class TrajectoryCausalDecoder(nn.Module):
         bsz = events.shape[0]
         if self.num_layers == 0:
             assert self.disabled_d1_mem is not None
+            if not return_seq:
+                return (
+                    self.disabled_d1_mem.weight
+                    .unsqueeze(0)
+                    .expand(bsz, 5, -1)
+                )
             h_seq = self.embed_events(events)
             d1_mem = (
                 self.disabled_d1_mem.weight.to(dtype=h_seq.dtype)
                 .unsqueeze(0)
                 .expand(bsz, 5, -1)
             )
-            if return_seq:
-                return d1_mem, h_seq
-            return d1_mem
+            return d1_mem, h_seq
 
         h = self.embed_events(events)
         h_ev = self._run_blocks(h, event_len)
@@ -587,20 +659,57 @@ class TrajectoryCausalDecoder(nn.Module):
         event_len: Tensor,
         cache: StructuredKVCache,
         context_key: tuple[Hashable, ...],
+        *,
+        cache_sig: tuple[
+            int,
+            torch.device,
+            torch.dtype,
+            tuple[bool, torch.dtype | None],
+            tuple[Any, ...],
+        ]
+        | None = None,
     ) -> Tensor:
         """Incremental single-sample (B=1) causal Decoder 1 with prefix check (§3.2.4)."""
-        if events.shape[0] != 1:
-            raise ValueError("forward_step_cached supports B=1 explicit context.")
+        if events.ndim != 3 or events.shape[0] != 1 or events.shape[2] != EVENT_BYTES:
+            raise ValueError(
+                f"forward_step_cached expects events of shape [1, L, {EVENT_BYTES}], got {tuple(events.shape)}."
+            )
+        if event_len.ndim != 1 or event_len.shape[0] != 1:
+            raise ValueError(
+                f"forward_step_cached expects event_len of shape [1], got {tuple(event_len.shape)}."
+            )
         bsz = 1
         cur_len = int(event_len[0].item())
+        if cur_len < 1 or cur_len > events.shape[1]:
+            raise ValueError(
+                f"forward_step_cached requires 1 <= event_len <= events.shape[1] "
+                f"({events.shape[1]}), got {cur_len}."
+            )
         cur_events = events[:, :cur_len]
 
+        if cache_sig is None:
+            wt_p = self.kind_emb.weight
+            dev = wt_p.device
+            ac_on = bool(torch.is_autocast_enabled(dev.type))
+            ac_dt = torch.get_autocast_dtype(dev.type) if ac_on else None
+            w_ver = _decoder_weight_signature(self, self.rope_base)
+            cache_sig = (id(self), dev, wt_p.dtype, (ac_on, ac_dt), w_ver)
+        model_id, dev, dtype, ac_state, w_ver = cache_sig
+
         if self.num_layers == 0:
+            cache.reset()
             return self.forward_events(cur_events, event_len)
 
         must_reset = (
             cache.context_key != context_key
+            or cache.model_id != model_id
+            or cache.device != dev
+            or cache.dtype != dtype
+            or cache.autocast_state != ac_state
+            or cache.weight_version != w_ver
             or cache.prefix_events is None
+            or cache.prefix_events.device != cur_events.device
+            or cache.prefix_events.dtype != cur_events.dtype
             or cur_len < cache.consumed_len
             or (
                 cache.consumed_len > 0
@@ -609,6 +718,14 @@ class TrajectoryCausalDecoder(nn.Module):
                 )
             )
             or len(cache.layer_kv) != self.num_layers
+            or (
+                cache.consumed_len > 0
+                and (
+                    cache.last_hidden is None
+                    or cache.last_seat_hidden is None
+                    or cache.has_seat_event is None
+                )
+            )
         )
         if must_reset:
             cache.reset()
@@ -617,7 +734,12 @@ class TrajectoryCausalDecoder(nn.Module):
         else:
             start = cache.consumed_len
 
-        if start == cur_len and cache.last_hidden is not None and cache.last_seat_hidden is not None:
+        if (
+            start == cur_len
+            and cache.last_hidden is not None
+            and cache.last_seat_hidden is not None
+            and cache.has_seat_event is not None
+        ):
             fallback = self.no_event_seat_emb.weight.to(
                 dtype=cache.last_seat_hidden.dtype
             ).unsqueeze(0)
@@ -649,6 +771,11 @@ class TrajectoryCausalDecoder(nn.Module):
         cache.consumed_len = cur_len
         cache.prefix_events = cur_events.detach().clone()
         cache.last_hidden = h[:, -1]
+        cache.model_id = model_id
+        cache.device = dev
+        cache.dtype = dtype
+        cache.autocast_state = ac_state
+        cache.weight_version = w_ver
 
         if cache.last_seat_hidden is None or cache.has_seat_event is None:
             cache.last_seat_hidden = torch.zeros(
@@ -947,6 +1074,7 @@ class DecisionStitchDecoder(nn.Module):
         e_val = (self.val_token_emb + self.token_type_emb.weight[4]).view(1, 1, self.d_model).expand(bsz, 1, -1)
 
         kmax = cand_ids.shape[1]
+        cand_mask_b = cand_mask.bool()
         if self.head_type == "factorized":
             assert self.cand_dyn_router is not None and self.cand_proj is not None
             m = self.manifest[cand_ids.long()]  # [B, K, 10]
@@ -977,14 +1105,14 @@ class DecisionStitchDecoder(nn.Module):
 
             cand_in = torch.cat([et, ec0, ec1, esrc, e_atype, e_dyn, has_slot, s_flags], dim=-1)
             e_cand = self.cand_proj(cand_in) + self.token_type_emb.weight[5]
-            e_cand = e_cand.masked_fill(~cand_mask.unsqueeze(-1), 0.0)
+            e_cand = e_cand.masked_fill(~cand_mask_b.unsqueeze(-1), 0.0)
             x = torch.cat([e_d1, e_global, e_player, e_tile, e_val, e_cand], dim=1)
         else:
             target_b34 = c0_b34 = c1_b34 = src_rel = None
             x = torch.cat([e_d1, e_global, e_player, e_tile, e_val], dim=1)
 
         allow_mask, rel_idx = self._build_masks_and_rel(
-            bsz, kmax, cand_mask, target_b34, c0_b34, c1_b34, src_rel, device
+            bsz, kmax, cand_mask_b, target_b34, c0_b34, c1_b34, src_rel, device
         )
 
         for block in self.blocks:
@@ -1003,7 +1131,7 @@ class DecisionStitchDecoder(nn.Module):
         h_tile = x[:, 10:44]
         h_val = x[:, 44]
         if self.head_type == "factorized":
-            h_cand = x[:, 45:].masked_fill(~cand_mask.unsqueeze(-1), 0.0)
+            h_cand = x[:, 45:].masked_fill(~cand_mask_b.unsqueeze(-1), 0.0)
         else:
             h_cand = h_val.unsqueeze(1).expand(bsz, MAX_CANDIDATES, self.d_model)
 
@@ -1032,6 +1160,7 @@ class StructuredDualDecoder(nn.Module):
         cand_self_attn: bool = True,
         head_type: str | None = None,
         enable_early_shape_hint: bool = False,
+        reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
         include_room_level: bool = False,
         rope_base: float = 10000.0,
         checkpointing: bool = False,
@@ -1042,15 +1171,22 @@ class StructuredDualDecoder(nn.Module):
         super().__init__()
         if include_room_level:
             raise ValueError("structured_dual_v2 requires include_room_level=False.")
-        if schema is not None and schema.get("manifest_sha256") not in (
-            None,
-            KANACHAN_ACTION_MANIFEST_SHA256,
-        ):
-            raise ValueError("Structured V2 action manifest SHA-256 mismatch.")
+        if schema is not None and schema != structured_v2_schema():
+            raise ValueError(
+                "Structured V2 schema mismatch: expected exact structured_v2_schema()."
+            )
 
         cfg = dict(STRUCTURED_V2_PRESETS.get(preset or "v2_base", {}))
         d_model = int(dimension if dimension is not None else cfg.get("dimension", 384))
         heads = int(num_heads if num_heads is not None else cfg.get("num_heads", 8))
+        if d_model <= 0 or heads <= 0 or d_model % heads != 0:
+            raise ValueError(
+                f"dimension={d_model} must be positive and divisible by num_heads={heads}."
+            )
+        if (d_model // heads) % 2 != 0:
+            raise ValueError(
+                f"head_dim={d_model // heads} must be even for RoPE."
+            )
         ffn_dim = int(
             dim_feedforward
             if dim_feedforward is not None
@@ -1071,6 +1207,9 @@ class StructuredDualDecoder(nn.Module):
         self.cand_self_attn = bool(cand_self_attn)
         self.head_type = ht
         self.enable_early_shape_hint = bool(enable_early_shape_hint)
+        self.reward_weights: tuple[float, float, float, float] = validate_reward_weights(
+            reward_weights
+        )
         self.include_room_level = False
         self.rope_base = float(rope_base)
 
@@ -1084,6 +1223,50 @@ class StructuredDualDecoder(nn.Module):
             use_rel_bias=rel_bias, cand_self_attn=cand_self_attn, head_type=ht,
             checkpointing=checkpointing, device=device, dtype=dtype,
         )
+        self.freeze_static_inactive_params(use_d1_seq=False)
+
+    def _d1_seq_toggleable_params(self) -> tuple[nn.Parameter, ...]:
+        if self.n_d1_layers != 0:
+            return ()
+        return (
+            self.decoder1.kind_emb.weight,
+            self.decoder1.actor_emb.weight,
+            self.decoder1.src_emb.weight,
+            self.decoder1.w_t.weight,
+            self.decoder1.w_c0.weight,
+            self.decoder1.w_c1.weight,
+            self.decoder1.proj_bits.weight,
+            self.decoder1.ev_norm.weight,
+            self.tile_emb.red5_emb.weight,
+        )
+
+    def static_inactive_param_ids(self, *, use_d1_seq: bool = False) -> set[int]:
+        """Return parameter IDs statically unused under preset configuration."""
+        inactive: set[int] = set()
+        if self.head_type == "flat546":
+            inactive.update(
+                {
+                    id(self.decoder2.null_tile_emb),
+                    id(self.decoder2.null_source_emb),
+                    id(self.decoder2.action_type_emb.weight),
+                }
+            )
+        if self.n_d1_layers == 0:
+            inactive.add(id(self.decoder1.no_event_seat_emb.weight))
+            if not use_d1_seq:
+                for p in self._d1_seq_toggleable_params():
+                    inactive.add(id(p))
+        return inactive
+
+    def freeze_static_inactive_params(self, *, use_d1_seq: bool = False) -> None:
+        """Freeze statically bypassed parameters so DDP/optimizers never see dead weights."""
+        if self.n_d1_layers == 0 and use_d1_seq:
+            for p in self._d1_seq_toggleable_params():
+                p.requires_grad_(True)
+        inactive = self.static_inactive_param_ids(use_d1_seq=use_d1_seq)
+        for p in self.parameters():
+            if id(p) in inactive:
+                p.requires_grad_(False)
 
     def _pack_encode(self, h_val: Tensor, h_cand: Tensor) -> Tensor:
         return torch.cat([h_val.unsqueeze(1), h_cand], dim=1)  # [B, 33, D]
@@ -1181,6 +1364,7 @@ class StructuredDualDecoder(nn.Module):
         d2_out["cand_mask"] = cmask_flat
         return d2_out
 
+    @torch.no_grad()
     def forward_step_cached(
         self,
         *,
@@ -1196,11 +1380,24 @@ class StructuredDualDecoder(nn.Module):
         cand_mode: Tensor,
         cand_dyn: Tensor,
     ) -> Tensor:
+        try:
+            hash(context.environment)
+            env_key = context.environment
+        except TypeError:
+            env_key = id(context.environment)
         key = context.cache_key() if hasattr(context, "cache_key") else (
-            id(context.environment), context.game, context.seat,
+            env_key, context.game, context.seat,
             context.round_instance, context.model_version,
         )
-        d1_mem = self.decoder1.forward_step_cached(events, event_len, cache, key)
+        wt_param = self.tile_emb.suit_emb.weight
+        dev = wt_param.device
+        ac_on = bool(torch.is_autocast_enabled(dev.type))
+        ac_dt = torch.get_autocast_dtype(dev.type) if ac_on else None
+        w_ver = _decoder_weight_signature(self.decoder1, self.decoder1.rope_base)
+        cache_sig = (id(self), dev, wt_param.dtype, (ac_on, ac_dt), w_ver)
+        d1_mem = self.decoder1.forward_step_cached(
+            events, event_len, cache, key, cache_sig=cache_sig
+        )
         d2_out = self.decoder2(
             d1_mem, global_feats, player_feats, tile_feats,
             cand_ids, cand_mask, cand_mode, cand_dyn,
@@ -1215,6 +1412,7 @@ class StructuredDualDecoder(nn.Module):
             feats = derive_structured_v2_batch(
                 sparse, numeric, progression, candidates,
                 enable_early_shape_hint=self.enable_early_shape_hint,
+                reward_weights=self.reward_weights,
                 include_room_level=False,
             )
             return self.forward_structured(
@@ -1242,6 +1440,7 @@ class StructuredDualDecoder(nn.Module):
         )
 
 
+@torch.no_grad()
 def cached_structured_decision(
     encoder: StructuredDualDecoder,
     head: nn.Module,
@@ -1257,6 +1456,7 @@ def cached_structured_decision(
     feats = derive_structured_v2_batch(
         sparse, numeric, progression, candidates,
         enable_early_shape_hint=encoder.enable_early_shape_hint,
+        reward_weights=encoder.reward_weights,
         include_room_level=False,
     )
     encode = encoder.forward_step_cached(
@@ -1321,7 +1521,7 @@ class StructuredActionHead(nn.Module):
                 self.flat_proj.bias.zero_()
 
     def forward(self, candidates: Tensor, encode: Tensor) -> Tensor:
-        cand_mask = candidates != PAD_ACTION_ID
+        cand_mask = (candidates >= 0) & (candidates < NUM_TYPES_OF_ACTIONS)
         out_dtype = torch.float64 if encode.dtype == torch.float64 else torch.float32
         with torch.autocast(device_type=encode.device.type, enabled=False):
             if self.head_type == "factorized":
@@ -1347,7 +1547,8 @@ class StructuredActionHead(nn.Module):
                     self.flat_proj.weight.to(out_dtype),
                     self.flat_proj.bias.to(out_dtype) if self.flat_proj.bias is not None else None,
                 )
-                logits = torch.gather(all_logits, 1, candidates.long())
+                safe_ids = candidates.long().clamp(0, NUM_TYPES_OF_ACTIONS - 1)
+                logits = torch.gather(all_logits, 1, safe_ids)
             return torch.where(cand_mask, logits, torch.zeros_like(logits))
 
 
@@ -1444,22 +1645,30 @@ class NextEventHead(nn.Module):
         ev_denom: float | Tensor | None = None,
         td_denom: float | Tensor | None = None,
         scale: float | Tensor = 1.0,
-    ) -> tuple[Tensor, dict[str, Tensor]]:
+        return_raw_stats: bool = False,
+    ) -> tuple[Tensor, dict[str, Tensor]] | tuple[Tensor, dict[str, Tensor], tuple[Tensor, ...]]:
         bsz, lmax, _ = h_ev.shape
         device = h_ev.device
         with torch.autocast(device_type=device.type, enabled=False):
             scale_t = torch.as_tensor(scale, device=device, dtype=torch.float32).reshape(())
             if lmax < 2:
-                # Connect zero loss to every head parameter so DDP never sees unused params.
-                zero = sum(p.float().sum() * 0.0 for p in self.parameters())
-                return zero, {
+                # Connect zero loss to every head parameter and h_ev so DDP never sees unused params.
+                zero = (
+                    sum(p.float().sum() * 0.0 for p in self.parameters())
+                    + h_ev.float().sum() * 0.0
+                )
+                parts_z = {
                     "kind": zero.detach(),
                     "actor": zero.detach(),
                     "tile34": zero.detach(),
                     "tedashi": zero.detach(),
                 }
+                if return_raw_stats:
+                    z64 = torch.zeros((), device=device, dtype=torch.float64)
+                    return zero, parts_z, (z64, z64, z64, z64, z64, z64)
+                return zero, parts_z
 
-            x = self.norm(h_ev[:, :-1]).float()  # [B, L-1, D]
+            x = self.norm(h_ev[:, :-1].float()).float()  # [B, L-1, D]
             next_ev = events[:, 1:].long()  # [B, L-1, 10]
             pos_next = torch.arange(1, lmax, device=device, dtype=torch.long).unsqueeze(0)
             valid = pos_next < event_len.long().unsqueeze(1)  # [B, L-1]
@@ -1484,22 +1693,25 @@ class NextEventHead(nn.Module):
                 denom_ev = torch.as_tensor(ev_denom, device=device, dtype=torch.float32).reshape(())
                 ev_inv = torch.where(denom_ev > 0.0, scale_t / denom_ev.clamp_min(1e-8), torch.zeros_like(denom_ev))
 
-            k_loss = (
+            k_sum = (
                 F.cross_entropy(k_logits.reshape(-1, 11), next_ev[..., 0].reshape(-1), reduction="none")
                 .view(bsz, lmax - 1)
                 * valid_f
-            ).sum() * ev_inv
-            a_loss = (
+            ).sum()
+            a_sum = (
                 F.cross_entropy(a_logits.reshape(-1, 5), next_ev[..., 1].reshape(-1), reduction="none")
                 .view(bsz, lmax - 1)
                 * valid_f
-            ).sum() * ev_inv
+            ).sum()
             target_b34 = self.t37_to_b34[next_ev[..., 3]]
-            t_loss = (
+            t_sum = (
                 F.cross_entropy(t_logits.reshape(-1, 35), target_b34.reshape(-1), reduction="none")
                 .view(bsz, lmax - 1)
                 * valid_f
-            ).sum() * ev_inv
+            ).sum()
+            k_loss = k_sum * ev_inv
+            a_loss = a_sum * ev_inv
+            t_loss = t_sum * ev_inv
 
             is_dahai = valid & (next_ev[..., 0] == 3)
             td_target = (next_ev[..., 6] & 1).clamp(0, 1)
@@ -1514,15 +1726,26 @@ class NextEventHead(nn.Module):
             else:
                 denom_td = torch.as_tensor(td_denom, device=device, dtype=torch.float32).reshape(())
                 td_inv = torch.where(denom_td > 0.0, scale_t / denom_td.clamp_min(1e-8), torch.zeros_like(denom_td))
-            td_loss = (td_raw * td_mask).sum() * td_inv
+            td_sum = (td_raw * td_mask).sum()
+            td_loss = td_sum * td_inv
 
             total = 1.0 * k_loss + 0.5 * a_loss + 1.0 * t_loss + 0.5 * td_loss
-            return total, {
+            parts = {
                 "kind": k_loss.detach(),
                 "actor": a_loss.detach(),
                 "tile34": t_loss.detach(),
                 "tedashi": td_loss.detach(),
             }
+            if return_raw_stats:
+                return total, parts, (
+                    k_sum.detach().double(),
+                    a_sum.detach().double(),
+                    t_sum.detach().double(),
+                    local_ev_cnt.detach().double(),
+                    td_sum.detach().double(),
+                    local_td_cnt.detach().double(),
+                )
+            return total, parts
 
 
 __all__ = [

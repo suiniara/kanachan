@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 
 import re
+from contextlib import ExitStack
 import datetime
 import json
 import math
@@ -9,7 +10,7 @@ import os
 import logging
 import sys
 from typing import Any
-from omegaconf import DictConfig
+from omegaconf import DictConfig, OmegaConf
 import hydra
 from hydra.core.hydra_config import HydraConfig
 from tensordict import TensorDict  # type: ignore
@@ -153,6 +154,10 @@ def run_joint_v2_iql(
         raise ValueError(f"Invalid awr_inv_temp_beta={config.awr_inv_temp_beta}.")
     if not math.isfinite(config.awr_max_weight) or config.awr_max_weight <= 0.0:
         raise ValueError(f"Invalid awr_max_weight={config.awr_max_weight}.")
+    if not math.isfinite(config.decoder1_lr_scale) or float(config.decoder1_lr_scale) < 0.0:
+        raise ValueError(
+            f"decoder1_lr_scale must be finite and non-negative, got {config.decoder1_lr_scale}."
+        )
     if (
         (float(config.kl_coef) > 0.0 or bool(config.keep_bc_anchor))
         and config.bc_initial_model is None
@@ -165,8 +170,10 @@ def run_joint_v2_iql(
         raise ValueError(f"Invalid quantile_cql_alpha={config.quantile_cql_alpha}.")
     if float(config.quantile_cql_alpha) > 0.0 and not bool(config.use_cql_quantile_head):
         raise ValueError("quantile_cql_alpha > 0 requires use_cql_quantile_head=True.")
-    if not math.isfinite(config.cql_temperature) or float(config.cql_temperature) <= 0.0:
-        raise ValueError(f"Invalid cql_temperature={config.cql_temperature}.")
+    if not math.isfinite(config.cql_temperature) or float(config.cql_temperature) < 1e-6:
+        raise ValueError(
+            f"Invalid cql_temperature={config.cql_temperature}; must be finite and >= 1e-6."
+        )
     if int(config.num_quantiles) < 1:
         raise ValueError(f"num_quantiles must be >= 1, got {config.num_quantiles}.")
     if not math.isfinite(config.target_update_rate) or not 0.0 < config.target_update_rate <= 1.0:
@@ -175,79 +182,167 @@ def run_joint_v2_iql(
         raise ValueError("batch_size and gradient_accumulation_steps must be positive.")
     if not math.isfinite(config.q_max_gradient_norm) or config.q_max_gradient_norm <= 0.0:
         raise ValueError("q_max_gradient_norm must be positive.")
+    if not math.isfinite(config.v_max_gradient_norm) or float(config.v_max_gradient_norm) <= 0.0:
+        raise ValueError(f"Invalid v_max_gradient_norm={config.v_max_gradient_norm}.")
+    if not math.isclose(
+        float(config.v_max_gradient_norm),
+        float(config.q_max_gradient_norm),
+        rel_tol=0.0,
+        abs_tol=1e-12,
+    ):
+        raise ValueError(
+            "v2_joint uses a single shared gradient clip norm; set v_max_gradient_norm == q_max_gradient_norm."
+        )
+    if config.num_workers is not None and int(config.num_workers) > 1:
+        raise ValueError(
+            "v2_joint streaming reader supports num_workers <= 1 (single background thread)."
+        )
+    if bool(config.start_new_epoch):
+        raise ValueError(
+            "training_mode='v2_joint' does not support start_new_epoch=True; use resume_from."
+        )
+    _config.decoder.validate_structured_v2_decoder(
+        config.decoder, int(config.encoder.dimension)
+    )
     if config.snapshot_interval < 0:
         raise ValueError("snapshot_interval must be >= 0.")
     _config.optimizer.validate(config.optimizer)
+    if bool(config.optimizer.use_zero):
+        raise ValueError("v2_joint does not support optimizer.use_zero=True.")
+    if bool(config.optimizer.initialize):
+        raise ValueError(
+            "training_mode='v2_joint' does not support optimizer.initialize=True; use resume_from."
+        )
     if config.optimizer.type != "adamw":
         raise ValueError(
             f"v2_joint requires optimizer.type='adamw', got {config.optimizer.type!r}."
         )
     if config.bc_initial_model is not None and not Path(config.bc_initial_model).is_file():
         raise FileNotFoundError(f"bc_initial_model does not exist: {config.bc_initial_model}")
-
-    if world_size >= 2 and not torch.distributed.is_initialized():
-        init_process_group(backend="nccl" if device.type == "cuda" else "gloo")
-
-    frozen_grp: FrozenGRP | None = None
-    custom_reward_fn = None
-    reward_plugin_path: Path | None = None
-    reward_scheme = str(getattr(config, "reward_scheme", "placement"))
-    if reward_scheme not in ("placement", "round_and_placement", "grp_pbrs", "plugin"):
-        raise ValueError(f"Unknown v2_joint reward_scheme={reward_scheme!r}.")
-    if reward_scheme == "grp_pbrs":
-        if config.grp_checkpoint is None:
-            raise ValueError("reward_scheme='grp_pbrs' requires grp_checkpoint=<path-to-frozen-grp.pt>.")
-        if config.reward_plugin is not None:
-            raise ValueError("reward_plugin conflicts with reward_scheme='grp_pbrs'.")
-        frozen_grp = load_frozen_grp(Path(config.grp_checkpoint), require_gate=True)
-    elif reward_scheme == "plugin":
-        if config.reward_plugin is None or not Path(config.reward_plugin).is_file():
-            raise ValueError("reward_scheme='plugin' requires a valid reward_plugin file.")
-        if config.grp_checkpoint is not None:
-            raise ValueError("grp_checkpoint conflicts with reward_scheme='plugin'.")
-        reward_plugin_path = Path(config.reward_plugin)
-        ns: dict[str, Any] = {}
-        exec(reward_plugin_path.read_text(encoding="utf-8"), ns)  # noqa: S102
-        if "get_reward" not in ns:
-            raise ValueError(f"Reward plugin {config.reward_plugin} does not define `get_reward`.")
-        custom_reward_fn = ns["get_reward"]
-    else:
-        if config.grp_checkpoint is not None:
-            raise ValueError("grp_checkpoint was supplied without reward_scheme='grp_pbrs'.")
-        if config.reward_plugin is not None:
-            raise ValueError("reward_plugin was supplied without reward_scheme='plugin'.")
-
-    dataset = StreamingIQLDataset(
-        config.training_data,
-        batch_size=int(config.batch_size),
-        reservoir_size=int(config.replay_buffer_size or 4096),
-        warmup_transitions=config.warmup_transitions,
-        reward_scheme=reward_scheme,
-        reward_fn=custom_reward_fn,
-        reward_plugin_path=reward_plugin_path,
-        grp=frozen_grp,
-        score_unit=float(config.score_unit),
-        round_weight=float(config.round_weight),
-        discount_factor=float(config.discount_factor),
-        rewrite_rooms=config.rewrite_rooms,
-        rewrite_grades=config.rewrite_grades,
-        seed=int(config.sampler_seed),
-        rank=rank,
-        world_size=world_size,
-        drop_last=bool(config.drop_last),
-        suit_augmentation=bool(config.suit_augmentation),
-        aug_seed=int(config.aug_seed),
-        enable_early_shape_hint=bool(getattr(config.encoder, "enable_early_shape_hint", False)),
-        max_prefetch=int(config.prefetch_batches),
-        max_games=config.max_games,
-        max_batches=config.max_batches,
+    if config.resume_from is None and config.max_steps is not None and int(config.max_steps) <= 0:
+        raise ValueError(f"max_steps must be positive for a fresh run, got {config.max_steps}.")
+    ddp_timeout_seconds = int(getattr(config, "ddp_timeout_seconds", 7200))
+    if ddp_timeout_seconds <= 0:
+        raise ValueError(
+            f"ddp_timeout_seconds must be positive, got {ddp_timeout_seconds}."
+        )
+    max_nonfinite_steps = getattr(config, "max_nonfinite_steps", None)
+    if max_nonfinite_steps is not None and int(max_nonfinite_steps) < 0:
+        raise ValueError(
+            f"max_nonfinite_steps must be >= 0, got {max_nonfinite_steps}."
+        )
+    max_consecutive_nonfinite_steps = getattr(
+        config, "max_consecutive_nonfinite_steps", 32
+    )
+    if (
+        max_consecutive_nonfinite_steps is not None
+        and int(max_consecutive_nonfinite_steps) < 0
+    ):
+        raise ValueError(
+            "max_consecutive_nonfinite_steps must be >= 0, "
+            f"got {max_consecutive_nonfinite_steps}."
+        )
+    verify_source_per_rank = bool(getattr(config, "verify_source_per_rank", False))
+    allow_all_terminal_stream = bool(getattr(config, "allow_all_terminal_stream", False))
+    require_nonempty_uuid = bool(getattr(config, "require_nonempty_uuid", True))
+    require_optimizer_progress = bool(
+        getattr(config, "require_optimizer_progress", True)
     )
 
-    output_prefix = Path(HydraConfig.get().runtime.output_dir)
-    ckpt_dir = output_prefix / "snapshots"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
+    initialized_pg = False
+    if world_size >= 2 and not torch.distributed.is_initialized():
+        init_process_group(
+            backend="nccl" if device.type == "cuda" else "gloo",
+            timeout=datetime.timedelta(seconds=ddp_timeout_seconds),
+        )
+        initialized_pg = True
 
+    dataset = None
     try:
+        frozen_grp: FrozenGRP | None = None
+        custom_reward_fn = None
+        reward_plugin_path: Path | None = None
+        reward_scheme = str(getattr(config, "reward_scheme", "placement"))
+        reward_plugin_val = (
+            None if OmegaConf.is_missing(config, "reward_plugin") else config.reward_plugin
+        )
+        if reward_scheme not in ("placement", "round_and_placement", "grp_pbrs", "plugin"):
+            raise ValueError(f"Unknown v2_joint reward_scheme={reward_scheme!r}.")
+        if reward_scheme == "grp_pbrs":
+            if config.grp_checkpoint is None:
+                raise ValueError("reward_scheme='grp_pbrs' requires grp_checkpoint=<path-to-frozen-grp.pt>.")
+            if reward_plugin_val is not None:
+                raise ValueError("reward_plugin conflicts with reward_scheme='grp_pbrs'.")
+            frozen_grp = load_frozen_grp(Path(config.grp_checkpoint), require_gate=True)
+        elif reward_scheme == "plugin":
+            if reward_plugin_val is None or not Path(reward_plugin_val).is_file():
+                raise ValueError("reward_scheme='plugin' requires a valid reward_plugin file.")
+            if config.grp_checkpoint is not None:
+                raise ValueError("grp_checkpoint conflicts with reward_scheme='plugin'.")
+            reward_plugin_path = Path(reward_plugin_val)
+            ns: dict[str, Any] = {}
+            exec(reward_plugin_path.read_text(encoding="utf-8"), ns)  # noqa: S102
+            if "get_reward" not in ns:
+                raise ValueError(f"Reward plugin {reward_plugin_val} does not define `get_reward`.")
+            custom_reward_fn = ns["get_reward"]
+        else:
+            if config.grp_checkpoint is not None:
+                raise ValueError("grp_checkpoint was supplied without reward_scheme='grp_pbrs'.")
+            if reward_plugin_val is not None:
+                raise ValueError("reward_plugin was supplied without reward_scheme='plugin'.")
+
+        if reward_scheme == "grp_pbrs" or custom_reward_fn.__class__.__name__ == "FrozenGRPPBRSReward":
+            if not math.isclose(float(config.discount_factor), 1.0, rel_tol=0.0, abs_tol=1e-9):
+                raise ValueError(
+                    "FrozenGRPPBRSReward requires discount_factor=1.0 for exact PBRS telescoping."
+                )
+
+        dataset = StreamingIQLDataset(
+            config.training_data,
+            batch_size=int(config.batch_size),
+            reservoir_size=int(config.replay_buffer_size or 4096),
+            warmup_transitions=config.warmup_transitions,
+            reward_scheme=reward_scheme,
+            reward_fn=custom_reward_fn,
+            reward_plugin_path=reward_plugin_path,
+            grp=frozen_grp,
+            score_unit=float(config.score_unit),
+            round_weight=float(config.round_weight),
+            discount_factor=float(config.discount_factor),
+            rewrite_rooms=config.rewrite_rooms,
+            rewrite_grades=config.rewrite_grades,
+            seed=int(config.sampler_seed),
+            rank=rank,
+            world_size=world_size,
+            drop_last=bool(config.drop_last),
+            suit_augmentation=bool(config.suit_augmentation),
+            aug_seed=int(config.aug_seed),
+            enable_early_shape_hint=bool(getattr(config.encoder, "enable_early_shape_hint", False)),
+            max_prefetch=int(config.prefetch_batches),
+            max_games=config.max_games,
+            max_batches=config.max_batches,
+            allow_all_terminal_stream=allow_all_terminal_stream,
+            require_nonempty_uuid=require_nonempty_uuid,
+            verify_source_per_rank=verify_source_per_rank,
+        )
+
+        output_prefix = Path(HydraConfig.get().runtime.output_dir)
+        from kanachan.training.core.dataset_fingerprint import ddp_sync_local_call
+
+        if world_size >= 2:
+            ckpt_dir_holder = [
+                str((output_prefix / "snapshots").resolve()) if rank == 0 else ""
+            ]
+            torch.distributed.broadcast_object_list(ckpt_dir_holder, src=0)
+            ckpt_dir = Path(ckpt_dir_holder[0])
+        else:
+            ckpt_dir = output_prefix / "snapshots"
+        ddp_sync_local_call(
+            lambda: ckpt_dir.mkdir(parents=True, exist_ok=True) if rank == 0 else None,
+            is_ddp=(world_size >= 2),
+            phase="iql_mkdir_ckpt_dir",
+        )
+
         module = JointStructuredIQLModule(
             preset=(getattr(config.encoder, "preset", None) or "custom"),
             dimension=int(config.encoder.dimension),
@@ -263,6 +358,7 @@ def run_joint_v2_iql(
             cand_self_attn=bool(config.encoder.cand_self_attn),
             head_type=str(config.encoder.head_type),
             enable_early_shape_hint=bool(getattr(config.encoder, "enable_early_shape_hint", False)),
+            reward_weights=dataset.reward_weights,
             rope_base=float(config.encoder.rope_base),
             expectile=float(config.expectile),
             discount_factor=float(config.discount_factor),
@@ -304,6 +400,39 @@ def run_joint_v2_iql(
                 final_rank_weight=float(config.final_rank_weight),
             )
 
+        preloaded_resume_holder: list[dict[str, Any]] | None = None
+        if config.resume_from is not None and module.bc_anchor_backbone is not None:
+            from kanachan.training.iql.joint_v2 import (
+                peek_joint_iql_checkpoint_anchor_reward_weights,
+            )
+
+            def _preload_and_apply_anchor() -> dict[str, Any]:
+                payload_local = torch.load(
+                    Path(config.resume_from), map_location="cpu", weights_only=True
+                )
+                saved_anchor_rw = peek_joint_iql_checkpoint_anchor_reward_weights(
+                    payload_local
+                )
+                if saved_anchor_rw is not None:
+                    assert module.bc_anchor_backbone is not None
+                    if config.bc_initial_model is not None:
+                        if module.bc_anchor_backbone.reward_weights != saved_anchor_rw:
+                            raise ValueError(
+                                f"bc_initial_model reward_weights={module.bc_anchor_backbone.reward_weights} "
+                                f"disagrees with resume checkpoint bc_anchor_reward_weights={saved_anchor_rw} (Fail-Closed)."
+                            )
+                    else:
+                        module.bc_anchor_backbone.reward_weights = saved_anchor_rw
+                return payload_local
+
+            preloaded_payload = ddp_sync_local_call(
+                _preload_and_apply_anchor,
+                is_ddp=(world_size >= 2),
+                phase="iql_preload_resume_checkpoint",
+            )
+            preloaded_resume_holder = [preloaded_payload]
+            del preloaded_payload
+
         if world_size >= 2:
             module.to(device=device)
             for p in module.parameters():
@@ -312,10 +441,13 @@ def run_joint_v2_iql(
                 broadcast(b.data, src=0)
             if device.type == "cuda":
                 ddp_wrapped: DistributedDataParallel | None = DistributedDataParallel(
-                    module, device_ids=[local_rank], output_device=local_rank
+                    module,
+                    device_ids=[local_rank],
+                    output_device=local_rank,
+                    broadcast_buffers=False,
                 )
             else:
-                ddp_wrapped = DistributedDataParallel(module)
+                ddp_wrapped = DistributedDataParallel(module, broadcast_buffers=False)
         else:
             ddp_wrapped = None
 
@@ -323,6 +455,7 @@ def run_joint_v2_iql(
             module,
             base_lr=float(config.optimizer.learning_rate),
             weight_decay=float(config.optimizer.weight_decay),
+            eps=float(config.optimizer.epsilon),
             decoder1_lr_scale=float(config.decoder1_lr_scale),
             device=device,
         )
@@ -357,6 +490,7 @@ def run_joint_v2_iql(
             "amp_dtype": str(amp_dtype),
             "world_size": int(world_size),
             "optimizer_type": str(config.optimizer.type),
+            "epsilon": float(config.optimizer.epsilon),
             "warmup_steps": int(getattr(config.optimizer, "warmup_steps", 0)),
             "annealing_steps": int(getattr(config.optimizer, "annealing_steps", 0)),
             "annealing_steps_factor": int(getattr(config.optimizer, "annealing_steps_factor", 1)),
@@ -405,13 +539,25 @@ def run_joint_v2_iql(
             if frozen_grp is not None:
                 logging.info("FrozenGRP checksum: %s (report=%s)", frozen_grp.grp_sha256, frozen_grp.calibration_report)
 
-        from contextlib import ExitStack
         tensorboard_path = output_prefix / "tensorboard"
+        summary_writer: SummaryWriter | None = None
         if rank == 0:
-            tensorboard_path.mkdir(parents=True, exist_ok=True)
-        with (SummaryWriter(log_dir=tensorboard_path) if rank == 0 else ExitStack()) as summary_writer:
-            if rank == 0:
-                summary_writer.add_text("architecture/summary", json.dumps(arch_meta, sort_keys=True), 0)
+            try:
+                tensorboard_path.mkdir(parents=True, exist_ok=True)
+                summary_writer = SummaryWriter(log_dir=tensorboard_path)
+            except Exception as exc:  # noqa: BLE001
+                logging.warning(
+                    "iql_v2: Disabling Rank-0 TensorBoard after initialization failure at %s: %s",
+                    tensorboard_path,
+                    exc,
+                )
+                summary_writer = None
+        try:
+            if rank == 0 and summary_writer is not None:
+                try:
+                    summary_writer.add_text("architecture/summary", json.dumps(arch_meta, sort_keys=True), 0)
+                except Exception as exc:  # noqa: BLE001
+                    logging.warning("iql_v2: Failed to write architecture summary to TensorBoard: %s", exc)
             result = train_joint_iql_batches(
                 module,
                 dataset,
@@ -425,24 +571,75 @@ def run_joint_v2_iql(
                 ckpt_dir=ckpt_dir,
                 checkpoint_every=int(config.snapshot_interval),
                 resume_from=config.resume_from,
+                preloaded_resume_payload=preloaded_resume_holder,
                 ddp_wrapped=ddp_wrapped,
                 max_steps=config.max_steps,
                 grad_accum_steps=int(config.gradient_accumulation_steps),
+                max_nonfinite_steps=(
+                    int(max_nonfinite_steps) if max_nonfinite_steps is not None else None
+                ),
+                max_consecutive_nonfinite_steps=(
+                    int(max_consecutive_nonfinite_steps)
+                    if max_consecutive_nonfinite_steps is not None
+                    else None
+                ),
+                require_optimizer_progress=require_optimizer_progress,
+                summary_writer=(summary_writer if rank == 0 else None),
+                log_prefix="iql_v2",
             )
-            if rank == 0:
-                for k, v in result.get("metrics", {}).items():
-                    if math.isfinite(float(v)):
-                        summary_writer.add_scalar(f"iql_v2/{k}", float(v), int(result["step"]))
-                summary_writer.flush()
+            if rank == 0 and summary_writer is not None:
+                try:
+                    if int(result.get("last_flushed_step", -1)) != int(result["step"]):
+                        for k, v in result.get("metrics", {}).items():
+                            if math.isfinite(float(v)):
+                                summary_writer.add_scalar(f"iql_v2/{k}", float(v), int(result["step"]))
+                    summary_writer.flush()
+                except Exception as exc:  # noqa: BLE001
+                    logging.warning("iql_v2: Failed to flush final TensorBoard metrics: %s", exc)
+        finally:
+            if summary_writer is not None:
+                try:
+                    summary_writer.close()
+                except Exception as exc:  # noqa: BLE001
+                    logging.warning("iql_v2: Failed to close TensorBoard writer cleanly: %s", exc)
+        preloaded_resume_holder = None
 
         final_step = int(result["step"])
-        final_ckpt = ckpt_dir / f"joint-iql-{final_step}.pt"
-        need_final = [False]
-        if rank == 0:
-            need_final[0] = not final_ckpt.exists()
-        if world_size >= 2:
-            torch.distributed.broadcast_object_list(need_final, src=0)
-        if need_final[0]:
+        if require_optimizer_progress and int(result["optimizer_steps"]) <= 0:
+            raise RuntimeError(
+                "Refusing to save final Joint IQL checkpoint/Actor with zero cumulative optimizer updates "
+                f"(step={final_step}, skipped_steps={result['skipped_steps']})."
+            )
+        need_final = result.get("last_saved_ckpt_step") != final_step
+        if need_final:
+            cur_stream_state = None
+            stream_state_exc: BaseException | None = None
+            try:
+                cur_stream_state = dataset.state_dict()
+            except BaseException as exc:  # noqa: BLE001
+                stream_state_exc = exc
+            if world_size >= 2:
+                sync_dev = (
+                    torch.device("cpu")
+                    if torch.distributed.get_backend() == "gloo"
+                    else device
+                )
+                st_flag = torch.tensor(
+                    [1 if stream_state_exc is not None else 0],
+                    device=sync_dev,
+                    dtype=torch.int32,
+                )
+                torch.distributed.all_reduce(
+                    st_flag, op=torch.distributed.ReduceOp.MAX
+                )
+                if int(st_flag.item()) > 0:
+                    if stream_state_exc is not None:
+                        raise stream_state_exc
+                    raise RuntimeError(
+                        "Peer rank failed while snapshotting streaming dataset state before final checkpoint."
+                    )
+            elif stream_state_exc is not None:
+                raise stream_state_exc
             save_joint_iql_checkpoint(
                 ckpt_dir,
                 module,
@@ -457,16 +654,31 @@ def run_joint_v2_iql(
                     "skipped_steps": int(result["skipped_steps"]),
                     "nonfinite_loss_steps": int(result["nonfinite_loss_steps"]),
                     "nonfinite_grad_steps": int(result["nonfinite_grad_steps"]),
+                    "consecutive_nonfinite_steps": int(
+                        result.get("consecutive_nonfinite_steps", 0)
+                    ),
+                    "peak_consecutive_nonfinite_steps": int(
+                        result.get("peak_consecutive_nonfinite_steps", 0)
+                    ),
                 },
-                stream_state=dataset.state_dict(),
+                stream_state=cur_stream_state,
             )
+        dump_err: list[str | None] = [None]
         if rank == 0:
-            module.dump_actor(ckpt_dir / "model.kanachan")
+            try:
+                module.dump_actor(ckpt_dir / "model.kanachan")
+            except BaseException as exc:  # noqa: BLE001
+                dump_err[0] = f"{type(exc).__name__}: {exc}"
         if world_size >= 2:
-            torch.distributed.barrier()
+            torch.distributed.broadcast_object_list(dump_err, src=0)
+        if dump_err[0] is not None:
+            raise RuntimeError(f"Rank-0 Joint IQL actor export failed: {dump_err[0]}")
         return result
     finally:
-        dataset.close()
+        if dataset is not None:
+            dataset.close()
+        if initialized_pg and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 from kanachan.nn import TwinQActor
 from kanachan.nn.decision_factory import (
     make_backbone, make_candidate_head, make_state_head, candidate_head_keys,
@@ -513,7 +725,7 @@ def _training(
     target_update_rate: float,
     snapshot_interval: int,
     num_samples: int,
-    summary_writer: SummaryWriter,
+    summary_writer: SummaryWriter | None,
     snapshot_writer: SnapshotWriter,
     initial_optimizer_steps: int = 0,
     initial_grad_scaler_state: dict | None = None,
@@ -577,7 +789,9 @@ def _training(
         # Reusing a source model under no_grad can cache detached AMP weights.
         "cache_enabled": False,
     }
-    grad_scaler = GradScaler("cuda", enabled=is_amp_enabled)
+    grad_scaler = GradScaler(
+        "cuda", enabled=(is_amp_enabled and amp_dtype == torch.float16)
+    )
     if initial_grad_scaler_state is not None and grad_scaler.is_enabled():
         grad_scaler.load_state_dict(initial_grad_scaler_state)
 
@@ -674,21 +888,22 @@ def _training(
             average_tensor(value_mean)
 
         value_loss = expectile_loss(q, value, expectile)
+        final_rank_metrics: tuple[float, float] | None = None
         if final_rank_weight > 0:
             auxiliary_loss = final_rank_loss(copy["final_rank_logits"], data)
             value_loss = value_loss + final_rank_weight * auxiliary_loss
             if rank == 0:
-                summary_writer.add_scalar("Final Rank Loss", auxiliary_loss.item(), num_samples)
-                summary_writer.add_scalar(
-                    "Final Rank Labeled Samples", data["next", "end_of_game"].sum().item(), num_samples
+                final_rank_metrics = (
+                    float(auxiliary_loss.item()),
+                    float(data["next", "end_of_game"].sum().item()),
                 )
-        if not math.isfinite(value_loss.item()):
-            raise RuntimeError("Value loss becomes non-finite.")
 
         _value_loss = value_loss.detach().clone()
         if world_size >= 2:
             average_tensor(_value_loss)
         value_loss_to_display = _value_loss.item()
+        if not math.isfinite(value_loss_to_display):
+            raise RuntimeError("Value loss becomes non-finite.")
 
         value_loss *= local_batch_size / (configured_batch_size * gradient_accumulation_steps)
         grad_scaler.scale(value_loss).backward()
@@ -749,13 +964,13 @@ def _training(
             q_loss = target.to(loss_dtype) - q.to(loss_dtype)
             q_loss = q_loss**2.0
             q_loss = torch.mean(q_loss)
-            if not math.isfinite(q_loss.item()):
-                raise RuntimeError("Q loss becomes non-finite.")
 
             _q_loss = q_loss.detach().clone()
             if world_size >= 2:
                 average_tensor(_q_loss)
             q_loss_to_display = _q_loss.item()
+            if not math.isfinite(q_loss_to_display):
+                raise RuntimeError("Q loss becomes non-finite.")
 
             q_loss *= local_batch_size / (configured_batch_size * gradient_accumulation_steps)
             grad_scaler.scale(q_loss).backward()
@@ -806,14 +1021,9 @@ def _training(
             grad_scaler.unscale_(q2_optimizer)
             is_grad_nonfinite = (
                 is_gradient_nonfinite(value_network)
-                or is_gradient_nonfinite(q1_source_network)
-                or is_gradient_nonfinite(q2_source_network)
-            )
-            is_grad_nonfinite = torch.where(
-                is_grad_nonfinite,
-                torch.ones_like(is_grad_nonfinite),
-                torch.zeros_like(is_grad_nonfinite),
-            )
+                | is_gradient_nonfinite(q1_source_network)
+                | is_gradient_nonfinite(q2_source_network)
+            ).to(dtype=torch.int32)
             if world_size >= 2:
                 all_reduce(is_grad_nonfinite)
             if is_grad_nonfinite.item() >= 1:
@@ -827,31 +1037,51 @@ def _training(
                 q2_optimizer.zero_grad()
                 continue
 
-            def _step_grad(
+            def _compute_and_clip(
                 network: nn.Module,
                 max_gradient_norm: float,
-                optimizer: Optimizer,
             ) -> float:
                 gradient = get_gradient(network)
                 # pylint: disable=not-callable
                 gradient_norm = float(torch.linalg.vector_norm(gradient).item())
+                if not math.isfinite(gradient_norm):
+                    return gradient_norm
                 nn.utils.clip_grad_norm_(
                     network.parameters(),
                     max_gradient_norm,
                     error_if_nonfinite=True,
                 )
-                grad_scaler.step(optimizer)
                 return gradient_norm
 
-            v_gradient_norm = _step_grad(
-                value_network, v_max_gradient_norm, value_optimizer,
+            v_gradient_norm = _compute_and_clip(value_network, v_max_gradient_norm)
+            q1_gradient_norm = _compute_and_clip(q1_source_network, q_max_gradient_norm)
+            q2_gradient_norm = _compute_and_clip(q2_source_network, q_max_gradient_norm)
+            is_norm_nonfinite = torch.tensor(
+                int(
+                    not (
+                        math.isfinite(v_gradient_norm)
+                        and math.isfinite(q1_gradient_norm)
+                        and math.isfinite(q2_gradient_norm)
+                    )
+                ),
+                device=device,
+                dtype=torch.int32,
             )
-            q1_gradient_norm = _step_grad(
-                q1_source_network, q_max_gradient_norm, q1_optimizer,
-            )
-            q2_gradient_norm = _step_grad(
-                q2_source_network, q_max_gradient_norm, q2_optimizer,
-            )
+            if world_size >= 2:
+                all_reduce(is_norm_nonfinite)
+            if int(is_norm_nonfinite.item()) >= 1:
+                logging.warning(
+                    "Skip an optimization step because of non-finite gradient norm."
+                )
+                backoff_gradient_scale(grad_scaler)
+                value_optimizer.zero_grad()
+                q1_optimizer.zero_grad()
+                q2_optimizer.zero_grad()
+                continue
+
+            grad_scaler.step(value_optimizer)
+            grad_scaler.step(q1_optimizer)
+            grad_scaler.step(q2_optimizer)
             old_scale = grad_scaler.get_scale() if grad_scaler.is_enabled() else None
             grad_scaler.update()
             step_skipped = old_scale is not None and grad_scaler.get_scale() < old_scale
@@ -868,23 +1098,21 @@ def _training(
             q1_optimizer.zero_grad()
             q2_optimizer.zero_grad()
 
-            if progress.total_optimizer_steps % target_update_interval == 0:
+            if not step_skipped and progress.total_optimizer_steps % target_update_interval == 0:
                 with torch.no_grad():
                     for _param, _target_param in zip(
                         q1_source_network.parameters(),
                         q1_target_network.parameters(),
                     ):
-                        _target_param.data *= 1.0 - target_update_rate
-                        _target_param.data += (
-                            target_update_rate * _param.data.detach().clone()
+                        _target_param.mul_(1.0 - target_update_rate).add_(
+                            _param, alpha=target_update_rate
                         )
                     for _param, _target_param in zip(
                         q2_source_network.parameters(),
                         q2_target_network.parameters(),
                     ):
-                        _target_param.data *= 1.0 - target_update_rate
-                        _target_param.data += (
-                            target_update_rate * _param.data.detach().clone()
+                        _target_param.mul_(1.0 - target_update_rate).add_(
+                            _param, alpha=target_update_rate
                         )
 
                 progress.target_update(num_samples)
@@ -902,28 +1130,36 @@ def _training(
                     q1_gradient_norm,
                     q2_gradient_norm,
                 )
-                summary_writer.add_scalars(
-                    "Q", {"Q1": q1_mean, "Q2": q2_mean}, num_samples
-                )
-                summary_writer.add_scalars(
-                    "Q Gradient Norm",
-                    {"Q1": q1_gradient_norm, "Q2": q2_gradient_norm},
-                    num_samples,
-                )
-                summary_writer.add_scalars(
-                    "Q Loss",
-                    {"Q1": q1_loss_to_display, "Q2": q2_loss_to_display},
-                    num_samples,
-                )
-                summary_writer.add_scalar(
-                    "Value", value_mean.item(), num_samples
-                )
-                summary_writer.add_scalar(
-                    "Value Gradient Norm", v_gradient_norm, num_samples
-                )
-                summary_writer.add_scalar(
-                    "Value Loss", value_loss_to_display, num_samples
-                )
+                if summary_writer is not None:
+                    summary_writer.add_scalars(
+                        "Q", {"Q1": q1_mean, "Q2": q2_mean}, num_samples
+                    )
+                    summary_writer.add_scalars(
+                        "Q Gradient Norm",
+                        {"Q1": q1_gradient_norm, "Q2": q2_gradient_norm},
+                        num_samples,
+                    )
+                    summary_writer.add_scalars(
+                        "Q Loss",
+                        {"Q1": q1_loss_to_display, "Q2": q2_loss_to_display},
+                        num_samples,
+                    )
+                    summary_writer.add_scalar(
+                        "Value", value_mean.item(), num_samples
+                    )
+                    summary_writer.add_scalar(
+                        "Value Gradient Norm", v_gradient_norm, num_samples
+                    )
+                    summary_writer.add_scalar(
+                        "Value Loss", value_loss_to_display, num_samples
+                    )
+                    if final_rank_metrics is not None:
+                        summary_writer.add_scalar(
+                            "Final Rank Loss", final_rank_metrics[0], num_samples
+                        )
+                        summary_writer.add_scalar(
+                            "Final Rank Labeled Samples", final_rank_metrics[1], num_samples
+                        )
         else:
             if rank == 0:
                 logging.info(
@@ -933,20 +1169,28 @@ def _training(
                     q1_loss_to_display,
                     q2_loss_to_display,
                 )
-                summary_writer.add_scalars(
-                    "Q", {"Q1": q1_mean, "Q2": q2_mean}, num_samples
-                )
-                summary_writer.add_scalars(
-                    "Q Loss",
-                    {"Q1": q1_loss_to_display, "Q2": q2_loss_to_display},
-                    num_samples,
-                )
-                summary_writer.add_scalar(
-                    "Value", value_mean.item(), num_samples
-                )
-                summary_writer.add_scalar(
-                    "Value Loss", value_loss_to_display, num_samples
-                )
+                if summary_writer is not None:
+                    summary_writer.add_scalars(
+                        "Q", {"Q1": q1_mean, "Q2": q2_mean}, num_samples
+                    )
+                    summary_writer.add_scalars(
+                        "Q Loss",
+                        {"Q1": q1_loss_to_display, "Q2": q2_loss_to_display},
+                        num_samples,
+                    )
+                    summary_writer.add_scalar(
+                        "Value", value_mean.item(), num_samples
+                    )
+                    summary_writer.add_scalar(
+                        "Value Loss", value_loss_to_display, num_samples
+                    )
+                    if final_rank_metrics is not None:
+                        summary_writer.add_scalar(
+                            "Final Rank Loss", final_rank_metrics[0], num_samples
+                        )
+                        summary_writer.add_scalar(
+                            "Final Rank Labeled Samples", final_rank_metrics[1], num_samples
+                        )
 
         if (
             last_snapshot is not None
@@ -1023,9 +1267,9 @@ def _main(config: DictConfig) -> None:
         config.rewrite_grades, grade_map, upper=15, name="rewrite_grades"
     )
 
-    if config.num_workers is None:
+    if config.num_workers is None and training_mode != "v2_joint":
         config.num_workers = 0 if device.type == "cpu" else 2
-    if config.num_workers < 0:
+    if config.num_workers is not None and int(config.num_workers) < 0:
         raise RuntimeError("num_workers must be a non-negative integer.")
 
     if config.replay_buffer_size < 0:
@@ -1715,7 +1959,7 @@ def _main(config: DictConfig) -> None:
         for _param, _param_target in zip(
             q1_source_network.parameters(), q1_target_network.parameters()
         ):
-            _param_target.data = _param.data.detach().clone()
+            _param_target.copy_(_param)
 
     q2_target_encoder = make_backbone(
         config.encoder, checkpointing=config.checkpointing, dtype=dtype
@@ -1741,7 +1985,7 @@ def _main(config: DictConfig) -> None:
         for _param, _param_target in zip(
             q2_source_network.parameters(), q2_target_network.parameters()
         ):
-            _param_target.data = _param.data.detach().clone()
+            _param_target.copy_(_param)
 
     model_to_save = TwinQActor(
         q1_target_network, q2_target_network, return_values=True,
@@ -1775,16 +2019,6 @@ def _main(config: DictConfig) -> None:
         q1_target_network.load_state_dict(q1_source_network.state_dict())
         q2_target_network.load_state_dict(q2_source_network.state_dict())
         del teacher
-
-    value_optimizer, value_lr_scheduler = _config.optimizer.create(
-        device.type, config.optimizer, value_network
-    )
-    q1_optimizer, q1_lr_scheduler = _config.optimizer.create(
-        device.type, config.optimizer, q1_source_network
-    )
-    q2_optimizer, q2_lr_scheduler = _config.optimizer.create(
-        device.type, config.optimizer, q2_source_network
-    )
 
     if config.encoder.load_from is not None:
         assert config.initial_model_prefix is None
@@ -1873,55 +2107,12 @@ def _main(config: DictConfig) -> None:
         )
         q2_target_decoder.load_state_dict(q2_target_decoder_state_dict)
 
-        if value_optimizer_snapshot_path is not None:
-            value_optimizer_state_dict = torch.load(
-                value_optimizer_snapshot_path,
-                map_location="cpu",
-                weights_only=True,
-            )
-            value_optimizer.load_state_dict(value_optimizer_state_dict)
-        if value_lr_scheduler_snapshot_path is not None:
-            assert value_lr_scheduler is not None
-            value_lr_scheduler_state_dict = torch.load(
-                value_lr_scheduler_snapshot_path,
-                map_location="cpu",
-                weights_only=True,
-            )
-            value_lr_scheduler.load_state_dict(value_lr_scheduler_state_dict)
-
-        if q1_optimizer_snapshot_path is not None:
-            q1_optimizer_state_dict = torch.load(
-                q1_optimizer_snapshot_path,
-                map_location="cpu",
-                weights_only=True,
-            )
-            q1_optimizer.load_state_dict(q1_optimizer_state_dict)
-        if q1_lr_scheduler_snapshot_path is not None:
-            assert q1_lr_scheduler is not None
-            q1_lr_scheduler_state_dict = torch.load(
-                q1_lr_scheduler_snapshot_path,
-                map_location="cpu",
-                weights_only=True,
-            )
-            q1_lr_scheduler.load_state_dict(q1_lr_scheduler_state_dict)
-
-        if q2_optimizer_snapshot_path is not None:
-            q2_optimizer_state_dict = torch.load(
-                q2_optimizer_snapshot_path,
-                map_location="cpu",
-                weights_only=True,
-            )
-            q2_optimizer.load_state_dict(q2_optimizer_state_dict)
-        if q2_lr_scheduler_snapshot_path is not None:
-            assert q2_lr_scheduler is not None
-            q2_lr_scheduler_state_dict = torch.load(
-                q2_lr_scheduler_snapshot_path,
-                map_location="cpu",
-                weights_only=True,
-            )
-            q2_lr_scheduler.load_state_dict(q2_lr_scheduler_state_dict)
+    from kanachan.nn.structured_dual_decoder import StructuredDualDecoder
 
     value_network.requires_grad_(True)
+    for _mod in value_network.modules():
+        if isinstance(_mod, StructuredDualDecoder):
+            _mod.freeze_static_inactive_params(use_d1_seq=False)
     value_network.train()
     value_network.to(device=device, dtype=dtype)
     if world_size >= 2:
@@ -1929,6 +2120,9 @@ def _main(config: DictConfig) -> None:
         value_network = nn.SyncBatchNorm.convert_sync_batchnorm(value_network)
 
     q1_source_network.requires_grad_(True)
+    for _mod in q1_source_network.modules():
+        if isinstance(_mod, StructuredDualDecoder):
+            _mod.freeze_static_inactive_params(use_d1_seq=False)
     q1_source_network.train()
     q1_source_network.to(device=device, dtype=dtype)
     if world_size >= 2:
@@ -1938,6 +2132,9 @@ def _main(config: DictConfig) -> None:
         )
 
     q2_source_network.requires_grad_(True)
+    for _mod in q2_source_network.modules():
+        if isinstance(_mod, StructuredDualDecoder):
+            _mod.freeze_static_inactive_params(use_d1_seq=False)
     q2_source_network.train()
     q2_source_network.to(device=device, dtype=dtype)
     if world_size >= 2:
@@ -1965,6 +2162,68 @@ def _main(config: DictConfig) -> None:
                     *target_network.parameters(), *target_network.buffers()
                 ):
                     broadcast(tensor, src=0)
+
+    value_optimizer, value_lr_scheduler = _config.optimizer.create(
+        device.type, config.optimizer, value_network
+    )
+    q1_optimizer, q1_lr_scheduler = _config.optimizer.create(
+        device.type, config.optimizer, q1_source_network
+    )
+    q2_optimizer, q2_lr_scheduler = _config.optimizer.create(
+        device.type, config.optimizer, q2_source_network
+    )
+
+    if config.initial_model_prefix is not None:
+        if value_optimizer_snapshot_path is not None:
+            value_optimizer_state_dict = torch.load(
+                value_optimizer_snapshot_path,
+                map_location="cpu",
+                weights_only=True,
+            )
+            value_optimizer.load_state_dict(value_optimizer_state_dict)
+            move_optimizer_state(value_optimizer)
+        if value_lr_scheduler_snapshot_path is not None:
+            assert value_lr_scheduler is not None
+            value_lr_scheduler_state_dict = torch.load(
+                value_lr_scheduler_snapshot_path,
+                map_location="cpu",
+                weights_only=True,
+            )
+            value_lr_scheduler.load_state_dict(value_lr_scheduler_state_dict)
+
+        if q1_optimizer_snapshot_path is not None:
+            q1_optimizer_state_dict = torch.load(
+                q1_optimizer_snapshot_path,
+                map_location="cpu",
+                weights_only=True,
+            )
+            q1_optimizer.load_state_dict(q1_optimizer_state_dict)
+            move_optimizer_state(q1_optimizer)
+        if q1_lr_scheduler_snapshot_path is not None:
+            assert q1_lr_scheduler is not None
+            q1_lr_scheduler_state_dict = torch.load(
+                q1_lr_scheduler_snapshot_path,
+                map_location="cpu",
+                weights_only=True,
+            )
+            q1_lr_scheduler.load_state_dict(q1_lr_scheduler_state_dict)
+
+        if q2_optimizer_snapshot_path is not None:
+            q2_optimizer_state_dict = torch.load(
+                q2_optimizer_snapshot_path,
+                map_location="cpu",
+                weights_only=True,
+            )
+            q2_optimizer.load_state_dict(q2_optimizer_state_dict)
+            move_optimizer_state(q2_optimizer)
+        if q2_lr_scheduler_snapshot_path is not None:
+            assert q2_lr_scheduler is not None
+            q2_lr_scheduler_state_dict = torch.load(
+                q2_lr_scheduler_snapshot_path,
+                map_location="cpu",
+                weights_only=True,
+            )
+            q2_lr_scheduler.load_state_dict(q2_lr_scheduler_state_dict)
 
     snapshots_path = output_prefix / "snapshots"
 
@@ -2058,12 +2317,14 @@ def _main(config: DictConfig) -> None:
             {"in_keys": ["sparse", "numeric", "progression", "candidates"],
              "out_keys": ["action", "action_value"]},
         )
-        torch.save(state, snapshots_path / f"model{infix}.kanachan")
+        from kanachan.training.online.state import cpu_state
+
+        torch.save(cpu_state(state), snapshots_path / f"model{infix}.kanachan")
         value_to_save = value_network.module if isinstance(value_network, DistributedDataParallel) else value_network
-        torch.save(network_description(
+        torch.save(cpu_state(network_description(
             value_to_save, config, dtype=dtype, state=True,
             final_rank=config.final_rank_weight > 0,
-        ), snapshots_path / f"value-model{infix}.kanachan")
+        )), snapshots_path / f"value-model{infix}.kanachan")
 
         cursor = (
             resume_num_samples
@@ -2081,12 +2342,21 @@ def _main(config: DictConfig) -> None:
                 grad_scaler_state,
             ),
         )
-        decision_checkpoint.save(snapshots_path, infix, decision_recipe, algorithm="iql")
+        decision_checkpoint.save(
+            snapshots_path,
+            infix,
+            decision_recipe,
+            algorithm="iql",
+            include_cuda=(device.type == "cuda"),
+        )
 
     tensorboard_path = output_prefix / "tensorboard"
-    tensorboard_path.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        tensorboard_path.mkdir(parents=True, exist_ok=True)
 
-    with SummaryWriter(log_dir=tensorboard_path) as summary_writer:
+    with (
+        SummaryWriter(log_dir=tensorboard_path) if rank == 0 else ExitStack()
+    ) as summary_writer:
         if rank == 0:
             summary_writer.add_text(
                 "architecture/summary",

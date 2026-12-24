@@ -135,8 +135,8 @@
 4. **合法待牌集合 $W$（严格区分“纯虚听”与“空听 Karaten”）及无 `SELF_PASS` 流下的三类振听还原定理**：
    - **合法待牌集合精确公式**：对观察者 `3k+1` 暗手计数 $h_{\text{closed}}[34]$ 与己方已公开副露/暗杠计数 $M_{\text{self}}[34]$，定义：
      $$W(h_{\text{closed}}, M_{\text{self}}) = \Big\{ w \in \{0..33\} \;\Big|\; h_{\text{closed}}[w] + M_{\text{self}}[w] < 4 \;\land\; \operatorname{Nyanten}(h_{\text{closed}} + e_w) == 0 \Big\}$$
-     - **纯虚听（非听牌）**：若某牌种 $w$ 的全部 4 张物理牌已在**己方暗手 + 己方副露/杠**中（$h_{\text{closed}}[w] + M_{\text{self}}[w] == 4$，如己方已碰 `111m` 后单骑第 4 张 `1m`），则 $w \notin W$；若因此导致 $W = \varnothing$，则不构成听牌（`is_tenpai = 0`，修正向听 $s = 1, u = 0$）；
-     - **空听 Karaten（合法听牌！）**：若 $h_{\text{closed}}[w] + M_{\text{self}}[w] < 4$，即便其余副本已在河牌/他家副露/宝牌指示牌中全部现身使得未见枚数 $U_w = 0$，在雀魂与 `kanachan` 规则下**仍属于合法听牌**（可立直、流局计听牌，`is_tenpai = 1, s = 0`，仅有效进张 $u = \sum_{w \in W} U_w = 0$），**严禁把桌显空听误判为向听 1**！
+     - **纯虚听（非听牌，物理 1 向听）**：若某牌种 $w$ 的全部 4 张物理牌已在**己方暗手 + 己方副露/杠**中（$h_{\text{closed}}[w] + M_{\text{self}}[w] == 4$，如己方已碰 `111m` 后单骑第 4 张 `1m`），则 $w \notin W$；若因此导致 $W = \varnothing$，则不构成听牌（`is_tenpai = 0`，由己方物理枚数约束 DP 计算得到物理向听 $s = 1$）。进一步定义物理有效进张集合 $E(h_{\text{closed}}, M_{\text{self}})$：当 $s = 0$ 时 $E = W$；当 $s > 0$ 时 $E = \{ t \in \{0..33\} \mid h_{\text{closed}}[t] + M_{\text{self}}[t] < 4 \land s_{\text{phys}}(h_{\text{closed}} + e_t, M_{\text{self}}) < s \}$，并记有效进张枚数 $u = \sum_{t \in E} U_t$。因此纯虚听示例下 $W = \varnothing, \text{is\_tenpai} = 0, s = 1$，而 $E$ 与 $u$ 如实反映能转听为合法待牌的物理改善进张（可大于 `0`，且第 5 张 $w \notin E$）；
+     - **空听 Karaten（合法听牌！）**：若 $h_{\text{closed}}[w] + M_{\text{self}}[w] < 4$，即便其余副本已在河牌/他家副露/宝牌指示牌中全部现身使得未见枚数 $U_w = 0$，在雀魂与 `kanachan` 规则下**仍属于合法听牌**（可立直、流局计听牌，`is_tenpai = 1, s = 0`，因 $E = W$ 且 $\forall w \in W, U_w = 0$ 故有效进张 $u = \sum_{w \in W} U_w = 0$），**严禁把桌显空听误判为向听 1**！
    - 基于上述 $W$，三类振听（`FuritenState`）无损还原如下：
      - **舍牌振听（`permanent`）**：观察者本局历史全部 `DAHAI`（含被他家鸣走的牌）中存在 `base34 ∈ W`；
      - **立直振听（`riichi`）**：若观察者已立直，自观察者 `DAHAI(..., liqi=1)` 事件**之后**，在 `progression` 中除当前未决 `ev_last`（当 `phase != OWN_ACT` 时）以外的**任何已落地 `DAHAI`**（无论哪一家切出、无论是否被吃碰杠）只要其 `base34 ∈ W`（或抢杠事件牌 `∈ W`），由于本局未结束说明观察者当时未荣和/自摸，且立直后暗手结构（除不改变待牌的暗杠外）固定不变，故必触发永久 `riichi_furiten = True`；
@@ -204,13 +204,13 @@
 | `60` | `is_legal_discard` | 当前 `candidates` 中是否存在目标为 `base34 == i` 的合法 `DISCARD` |
 | `61` | `discard_shanten_gap_0` | 合法切 `i` 且切后向听数 $s_i$ 等于当前手牌所有合法切牌最小向听 $s^*$ |
 | `62` | `discard_shanten_gap_1` | 合法切 `i` 且 $s_i == s^* + 1$ |
-| `63` | `discard_post_shanten_norm` | $\min(1.0, \max(0, s_i) / 8.0)$（仅当己方暗手+己方副露已占满 4 枚导致 $W = \varnothing$ 的纯虚听时修正 $s_i = 1, u_i = 0$；桌显见满 4 枚的空听保持 $s_i = 0, u_i = 0$） |
-| `64` | `discard_post_ukeire_log` | 扣除全部可见牌后的有效进张枚数 $u_i$：$\min(1.0, \ln(1 + u_i) / \ln(61))$ |
+| `63` | `discard_post_shanten_norm` | $\min(1.0, \max(0, s_i) / 8.0)$（基于己方物理枚数约束 DP 的物理向听 $s_i$；纯虚听因 $W = \varnothing$ 得到 $s_i = 1, \text{is\_tenpai} = 0$ 且有效进张 $u_i$ 按物理向听改善集合 $E$ 计算；桌显空听保持 $s_i = 0, u_i = 0, \text{is\_tenpai} = 1$） |
+| `64` | `discard_post_ukeire_log` | 扣除全部可见牌后的物理有效进张枚数 $u_i = \sum_{t \in E_i} U_t$：$\min(1.0, \ln(1 + u_i) / \ln(61))$ |
 | `65` | `discard_post_ukeire_ratio` | $u_i / \max(1, \max_{j \in \mathcal{D}_{\text{legal}}} u_j)$ |
 | `66` | `discard_post_is_tenpai` | 切 `i` 后是否存在至少 1 种合法待牌（遵循雀魂非虚听规则） |
 | `67` | `discard_post_is_furiten` | 逐切牌重算：$F_{\text{post}}(i) = \text{riichi\_furiten} \lor \mathbb{1}[W(h \setminus \{i\}) \cap (R_{\text{self}} \cup \{i\}) \neq \varnothing]$ |
-| `68` | `resp_is_cur_wait_tile` | `*_RESP` 阶段当前 `3k+1` 手牌听牌且 `i` 为待牌之一 |
-| `69` | `resp_is_cur_effective_tile` | `*_RESP` 阶段摸入 `i` 能否使当前 `3k+1` 手牌向听严格减 1 |
+| `68` | `resp_is_cur_wait_tile` | `*_RESP` 阶段当前 `3k+1` 手牌听牌且 `i` 为物理合法直接待牌之一（$i \in W$） |
+| `69` | `resp_is_cur_effective_tile` | `*_RESP` 阶段摸入 `i` 能否使当前 `3k+1` 手牌物理向听严格减 1（$i \in E$；$s = 0$ 时与 $W$ 一致） |
 
 ---
 

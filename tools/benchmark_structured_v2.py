@@ -16,11 +16,9 @@ if str(_REPO_ROOT) not in sys.path:
 
 import torch
 from tensordict import TensorDict
-from tensordict.nn import TensorDictModule, TensorDictSequential
 
 from kanachan.constants import NUM_TYPES_OF_ACTIONS
-from kanachan.model_loader import dump_model, dump_object, load_model
-from kanachan.nn.decode_converter import DecodeConverter
+from kanachan.model_loader import load_model
 from kanachan.nn.structured_dual_decoder import (
     STRUCTURED_V2_PRESETS,
     StructuredActionHead,
@@ -34,6 +32,7 @@ from kanachan.training.bc.trajectory_v2 import (
     collate_round_batch,
     parse_bc_rounds,
 )
+from kanachan.training.core.optimizers import adamw_parameter_groups
 from kanachan.training.core.test_env import is_cuda_skipped, resolve_val_bc_path
 from tools.audit_structured_v2 import load_samples
 
@@ -47,86 +46,13 @@ def _sync(device: torch.device) -> None:
         torch.cuda.synchronize(device)
 
 
-def _export_v2_actor(
-    backbone: StructuredDualDecoder, head: StructuredActionHead, path: Path, dtype: torch.dtype
-) -> None:
-    enc_tdm = TensorDictModule(
-        backbone,
-        in_keys=["sparse", "numeric", "progression", "candidates"],
-        out_keys=["encode"],
-    )
-    head_tdm = TensorDictModule(
-        head, in_keys=["candidates", "encode"], out_keys=["decode"]
-    )
-    lp_mod = DecodeConverter("log_probs")
-    lp_tdm = TensorDictModule(lp_mod, in_keys=["candidates", "decode"], out_keys=["log_probs"])
-    arg_mod = DecodeConverter("argmax", tie_break_by_action_id=True)
-    arg_tdm = TensorDictModule(arg_mod, in_keys=["candidates", "log_probs"], out_keys=["action"])
-    seq = TensorDictSequential(enc_tdm, head_tdm, lp_tdm, arg_tdm)
-    state = dump_model(
-        seq,
-        [
-            dump_object(
-                enc_tdm,
-                [
-                    dump_object(
-                        backbone,
-                        [],
-                        {
-                            "preset": backbone.preset,
-                            "dimension": backbone.dimension,
-                            "num_heads": backbone.num_heads,
-                            "dim_feedforward": backbone.dim_feedforward,
-                            "n_d1_layers": backbone.n_d1_layers,
-                            "n_d2_layers": backbone.n_d2_layers,
-                            "use_rel_bias": backbone.use_rel_bias,
-                            "cand_self_attn": backbone.cand_self_attn,
-                            "head_type": backbone.head_type,
-                            "enable_early_shape_hint": backbone.enable_early_shape_hint,
-                            "include_room_level": False,
-                            "rope_base": backbone.rope_base,
-                            "checkpointing": False,
-                            "device": torch.device("cpu"),
-                            "dtype": dtype,
-                        },
-                    )
-                ],
-                {
-                    "in_keys": ["sparse", "numeric", "progression", "candidates"],
-                    "out_keys": ["encode"],
-                },
-            ),
-            dump_object(
-                head_tdm,
-                [
-                    dump_object(
-                        head,
-                        [],
-                        {
-                            "input_dimension": head.input_dimension,
-                            "hidden_dimension": head.hidden_dimension,
-                            "head_type": head.head_type,
-                            "device": torch.device("cpu"),
-                            "dtype": dtype,
-                        },
-                    )
-                ],
-                {"in_keys": ["candidates", "encode"], "out_keys": ["decode"]},
-            ),
-            dump_object(
-                lp_tdm,
-                [dump_object(lp_mod, ["log_probs"], {})],
-                {"in_keys": ["candidates", "decode"], "out_keys": ["log_probs"]},
-            ),
-            dump_object(
-                arg_tdm,
-                [dump_object(arg_mod, ["argmax"], {"tie_break_by_action_id": True})],
-                {"in_keys": ["candidates", "log_probs"], "out_keys": ["action"]},
-            ),
-        ],
-        {},
-    )
-    torch.save(state, path)
+def _sim_schedule_params(num_hanchans: int) -> tuple[int, int]:
+    """Return valid ``(batch_size, concurrency)`` satisfying Simulator's concurrency >= 2*batch_size - 1."""
+    if num_hanchans < 1:
+        raise ValueError(f"num_hanchans must be >= 1, got {num_hanchans}.")
+    sim_batch_size = min(16, num_hanchans)
+    sim_concurrency = max(sim_batch_size * 2, min(32, max(4, num_hanchans)))
+    return sim_batch_size, sim_concurrency
 
 
 def benchmark_presets(
@@ -135,14 +61,31 @@ def benchmark_presets(
     num_hanchans: int = 64,
     out_path: Path | None = None,
 ) -> dict[str, Any]:
+    _sim_schedule_params(num_hanchans)
     _uuids, sp, nu, pr, ca = load_samples(data_path, 512)
     feats_cpu = derive_structured_v2_batch(sp, nu, pr, ca)
-    rounds = parse_bc_rounds(data_path, max_rounds=48, max_lines=4096, allow_incomplete=True)
+    rounds = parse_bc_rounds(
+        data_path,
+        max_rounds=48,
+        max_lines=4096,
+        allow_unlabeled=True,
+        allow_incomplete=True,
+    )
     round_batch_cpu = collate_round_batch(rounds[:16])
 
     preset_stats: dict[str, Any] = {}
     has_cuda = (not is_cuda_skipped()) and torch.cuda.is_available()
     cuda_dev = torch.device("cuda") if has_cuda else torch.device("cpu")
+    amp_dt = (
+        torch.bfloat16
+        if (has_cuda and torch.cuda.is_bf16_supported())
+        else torch.float16
+    )
+    amp_dtype_name = (
+        ("bfloat16" if amp_dt == torch.bfloat16 else "float16")
+        if has_cuda
+        else "cpu_float32"
+    )
     gpu_name = torch.cuda.get_device_name(0) if has_cuda else "cpu-only"
 
     for name in STRUCTURED_V2_PRESETS:
@@ -159,6 +102,7 @@ def benchmark_presets(
         entry: dict[str, Any] = {
             "backbone_params": n_params_bb,
             "policy_total_params": n_params_tot,
+            "amp_dtype": amp_dtype_name,
         }
 
         # CPU single-step inference (bs=64)
@@ -203,10 +147,10 @@ def benchmark_presets(
             ca_gpu = ca[:bs_gpu].to(cuda_dev)
             act_gpu = torch.zeros((bs_gpu,), dtype=torch.long, device=cuda_dev)
 
-            # GPU BF16 inference
+            # GPU AMP inference
             model_bc.eval()
             torch.cuda.reset_peak_memory_stats(cuda_dev)
-            with torch.inference_mode(), torch.autocast("cuda", dtype=torch.bfloat16):
+            with torch.inference_mode(), torch.autocast("cuda", dtype=amp_dt):
                 enc = model_bc.backbone(*x_gpu)
                 _ = model_bc.policy_head(ca_gpu, enc)
                 _sync(cuda_dev)
@@ -217,17 +161,21 @@ def benchmark_presets(
                     _ = model_bc.policy_head(ca_gpu, enc)
                 _sync(cuda_dev)
                 t1 = time.perf_counter()
-            entry["cuda_bf16_infer_steps_per_sec"] = round((bs_gpu * iters) / max(1e-9, t1 - t0), 1)
+            entry["cuda_amp_infer_steps_per_sec"] = round((bs_gpu * iters) / max(1e-9, t1 - t0), 1)
 
-            # GPU BF16 single-step BC train
-            opt = torch.optim.AdamW(model_bc.parameters(), lr=1e-4)
+            # GPU AMP single-step BC train
+            opt = torch.optim.AdamW(
+                adamw_parameter_groups(model_bc, 0.01), lr=1e-4, fused=True
+            )
             model_bc.train()
+            cand_mask_gpu = ca_gpu < NUM_TYPES_OF_ACTIONS
             torch.cuda.reset_peak_memory_stats(cuda_dev)
             for _ in range(3):
                 opt.zero_grad(set_to_none=True)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
+                with torch.autocast("cuda", dtype=amp_dt):
                     enc = model_bc.backbone(*x_gpu)
                     lg = model_bc.policy_head(ca_gpu, enc)
+                    lg = lg.masked_fill(~cand_mask_gpu, -torch.inf)
                     loss = torch.nn.functional.cross_entropy(lg, act_gpu)
                 loss.backward()
                 opt.step()
@@ -236,27 +184,28 @@ def benchmark_presets(
             t0 = time.perf_counter()
             for _ in range(15):
                 opt.zero_grad(set_to_none=True)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
+                with torch.autocast("cuda", dtype=amp_dt):
                     enc = model_bc.backbone(*x_gpu)
                     lg = model_bc.policy_head(ca_gpu, enc)
+                    lg = lg.masked_fill(~cand_mask_gpu, -torch.inf)
                     loss = torch.nn.functional.cross_entropy(lg, act_gpu)
                 loss.backward()
                 opt.step()
             _sync(cuda_dev)
             t1 = time.perf_counter()
-            entry["cuda_bf16_single_step_train_steps_per_sec"] = round(
+            entry["cuda_amp_single_step_train_steps_per_sec"] = round(
                 (bs_gpu * 15) / max(1e-9, t1 - t0), 1
             )
-            entry["cuda_bf16_single_step_peak_mb"] = round(
+            entry["cuda_amp_single_step_peak_mb"] = round(
                 torch.cuda.max_memory_allocated(cuda_dev) / (1024 * 1024), 1
             )
 
-            # GPU BF16 whole-round parallel Teacher Forcing BC train
+            # GPU AMP whole-round parallel Teacher Forcing BC train
             rb_gpu = {k: v.to(cuda_dev) for k, v in round_batch_cpu.items()}
             n_active_dec = int(rb_gpu["decision_mask"].sum().item())
             for _ in range(3):
                 opt.zero_grad(set_to_none=True)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
+                with torch.autocast("cuda", dtype=amp_dt):
                     out = model_bc(rb_gpu)
                 out["loss"].backward()
                 opt.step()
@@ -265,16 +214,16 @@ def benchmark_presets(
             t0 = time.perf_counter()
             for _ in range(15):
                 opt.zero_grad(set_to_none=True)
-                with torch.autocast("cuda", dtype=torch.bfloat16):
+                with torch.autocast("cuda", dtype=amp_dt):
                     out = model_bc(rb_gpu)
                 out["loss"].backward()
                 opt.step()
             _sync(cuda_dev)
             t1 = time.perf_counter()
-            entry["cuda_bf16_round_tf_train_steps_per_sec"] = round(
+            entry["cuda_amp_round_tf_train_steps_per_sec"] = round(
                 (n_active_dec * 15) / max(1e-9, t1 - t0), 1
             )
-            entry["cuda_bf16_round_tf_peak_mb"] = round(
+            entry["cuda_amp_round_tf_peak_mb"] = round(
                 torch.cuda.max_memory_allocated(cuda_dev) / (1024 * 1024), 1
             )
 
@@ -329,8 +278,8 @@ def benchmark_presets(
                 )
                 for _ in range(3):
                     j_opt.zero_grad(set_to_none=True)
-                    with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                        out_iql = joint(iql_td, amp_dtype=torch.bfloat16)
+                    with torch.autocast("cuda", dtype=amp_dt, cache_enabled=False):
+                        out_iql = joint(iql_td, amp_dtype=amp_dt)
                     out_iql["loss"].backward()
                     j_opt.step()
                     joint.update_targets()
@@ -339,17 +288,17 @@ def benchmark_presets(
                 t0 = time.perf_counter()
                 for _ in range(15):
                     j_opt.zero_grad(set_to_none=True)
-                    with torch.autocast("cuda", dtype=torch.bfloat16, cache_enabled=False):
-                        out_iql = joint(iql_td, amp_dtype=torch.bfloat16)
+                    with torch.autocast("cuda", dtype=amp_dt, cache_enabled=False):
+                        out_iql = joint(iql_td, amp_dtype=amp_dt)
                     out_iql["loss"].backward()
                     j_opt.step()
                     joint.update_targets()
                 _sync(cuda_dev)
                 t1 = time.perf_counter()
-                entry["cuda_bf16_joint_iql_steps_per_sec"] = round(
+                entry["cuda_amp_joint_iql_steps_per_sec"] = round(
                     (bs_iql * 15) / max(1e-9, t1 - t0), 1
                 )
-                entry["cuda_bf16_joint_iql_peak_mb"] = round(
+                entry["cuda_amp_joint_iql_peak_mb"] = round(
                     torch.cuda.max_memory_allocated(cuda_dev) / (1024 * 1024), 1
                 )
                 del joint, j_opt
@@ -363,14 +312,14 @@ def benchmark_presets(
     sim_report: dict[str, Any] = {}
     with tempfile.TemporaryDirectory() as tmp:
         model_path = Path(tmp) / "v2_base.kanachan"
-        bb_sim = StructuredDualDecoder(preset="v2_base", device=torch.device("cpu"), dtype=torch.float32)
-        hd_sim = StructuredActionHead(
-            input_dimension=bb_sim.dimension,
-            head_type=bb_sim.head_type,
+        sim_actor_model = TrajectoryBCModel(
+            preset="v2_base",
+            use_next_event_head=False,
             device=torch.device("cpu"),
             dtype=torch.float32,
         )
-        _export_v2_actor(bb_sim, hd_sim, model_path, torch.float32)
+        sim_actor_model.dump_actor(model_path, dtype=torch.float32)
+        del sim_actor_model
         sim_dtype = torch.half if has_cuda else torch.float32
         sim_dev = cuda_dev if has_cuda else torch.device("cpu")
         loaded = load_model(model_path, map_location=torch.device("cpu"))
@@ -378,6 +327,7 @@ def benchmark_presets(
         loaded.requires_grad_(False)
         loaded.eval()
 
+        sim_batch_size, sim_concurrency = _sim_schedule_params(num_hanchans)
         done_games = 0
         t0 = time.perf_counter()
         with torch.inference_mode():
@@ -391,8 +341,8 @@ def benchmark_presets(
                 loaded,
                 1,  # non-duplicated full hanchan
                 num_hanchans,
-                min(16, num_hanchans),
-                min(32, max(4, num_hanchans)),
+                sim_batch_size,
+                sim_concurrency,
                 lambda: None,
                 seed=20261126,
             )
@@ -412,6 +362,8 @@ def benchmark_presets(
     report = {
         "gpu": gpu_name,
         "torch_version": torch.__version__,
+        "amp_dtype": amp_dtype_name,
+        "simulation_dtype": sim_report.get("dtype"),
         "sdpa_flash_enabled": torch.backends.cuda.flash_sdp_enabled() if has_cuda else False,
         "sdpa_mem_efficient_enabled": torch.backends.cuda.mem_efficient_sdp_enabled() if has_cuda else False,
         "presets": preset_stats,

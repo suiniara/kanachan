@@ -288,7 +288,7 @@ def validate(encoder_config: Any) -> None:
             raise ValueError("RoPE base must be finite and positive.")
     elif encoder_config.architecture == "structured_dual_v2":
         preset_name = getattr(encoder_config, "preset", None)
-        if preset_name is not None:
+        if preset_name is not None and preset_name != "custom":
             if preset_name not in STRUCTURED_V2_PRESETS:
                 raise ValueError(f"Unknown structured_v2 preset: {preset_name}")
             p = STRUCTURED_V2_PRESETS[preset_name]
@@ -338,6 +338,12 @@ def validate(encoder_config: Any) -> None:
         encoder_config.dimension % encoder_config.num_heads != 0
     ):
         raise ValueError("structured_dual_v2 requires encoder.dimension divisible by num_heads.")
+    if encoder_config.architecture == "structured_dual_v2" and (
+        (encoder_config.dimension // encoder_config.num_heads) % 2 != 0
+    ):
+        raise ValueError(
+            "structured_dual_v2 requires even head_dim (encoder.dimension // num_heads) for RoPE."
+        )
 
     if encoder_config.dim_feedforward is None:
         if encoder_config.architecture == "structured_dual_v2":

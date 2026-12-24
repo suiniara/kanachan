@@ -118,16 +118,21 @@ def td_components(source, target, data, *, default_discount=1.0):
     require_tensor(
         ((discount >= 0) & (discount <= 1)).all(), "Invalid transition discount."
     )
-    with torch.no_grad(), evaluating(source):
+    eval_source = (
+        source.module
+        if isinstance(source, torch.nn.parallel.DistributedDataParallel)
+        else source
+    )
+    with torch.no_grad(), evaluating(eval_source):
         expected = reward.clone()
         active = ~done & (discount != 0)
         if active.any():
             next_data = data["next"][active]
-            next_online = action_values(source, next_data)
+            next_online = action_values(eval_source, next_data)
             candidates = next_data["candidates"]
             indices = (
                 _legal_argmax(candidates, next_online, candidates < NUM_TYPES_OF_ACTIONS)
-                if isinstance(source, DecisionQNetwork)
+                if isinstance(eval_source, DecisionQNetwork)
                 else legal_argmax(candidates, next_online)
             ).long()
             next_target = (

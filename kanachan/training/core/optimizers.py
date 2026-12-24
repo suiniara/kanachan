@@ -143,8 +143,15 @@ def dummy_ddp_zero_loss(
 ) -> Tensor:
     """Synthesize zero-grad loss touching every requires_grad param so DDP Reducer finishes cleanly."""
     if prepare_reducer:
+        if not getattr(module, "_lazy_init_ran", True) and callable(
+            getattr(module, "_lazy_init", None)
+        ):
+            module._lazy_init()
         reducer = getattr(module, "reducer", None)
         if reducer is not None:
+            prep_fwd = getattr(reducer, "prepare_for_forward", None)
+            if callable(prep_fwd):
+                prep_fwd()
             rebuild = getattr(reducer, "_rebuild_buckets", None)
             if callable(rebuild):
                 rebuild()

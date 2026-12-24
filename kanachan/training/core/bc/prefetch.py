@@ -5,7 +5,7 @@ import os
 from concurrent.futures import ProcessPoolExecutor
 from pathlib import Path
 from queue import Empty, Full, Queue
-from threading import Event, Thread
+from threading import Event, Lock, Thread
 
 import torch
 
@@ -55,6 +55,8 @@ def _attach_features(batch, result, mode):
             cur, nxt = result
             for key, value in cur.items():
                 batch[key] = value
+            if "next" in batch:
+                batch["next"] = batch["next"].clone(recurse=False)
             for key, value in nxt.items():
                 batch["next", key] = value
         else:
@@ -107,6 +109,7 @@ class CandidateFeaturePrefetch:
         rewrite_grades=None,
         mode="discard_v1",
         enable_early_shape_hint=False,
+        include_next=True,
     ):
         if workers < 1 or batches < 1:
             raise ValueError(
@@ -121,8 +124,12 @@ class CandidateFeaturePrefetch:
         self.rewrite_grades = rewrite_grades
         self.mode = mode
         self.enable_early_shape_hint = bool(enable_early_shape_hint)
+        self.include_next = bool(include_next)
         self.queue = Queue(maxsize=batches)
         self.stopped = Event()
+        self._lock = Lock()
+        self._pool_shutdown = False
+        self._source_closed = False
         self.closed = False
         self.pool = ProcessPoolExecutor(
             max_workers=workers,
@@ -131,6 +138,31 @@ class CandidateFeaturePrefetch:
         )
         self.thread = Thread(target=self._produce, daemon=True)
         self.thread.start()
+
+    def _close_source(self):
+        with self._lock:
+            if self._source_closed:
+                return
+            self._source_closed = True
+            src = getattr(self, "source", None)
+            self.source = None
+        if src is not None and hasattr(src, "close"):
+            try:
+                src.close()
+            except Exception:
+                pass
+
+    def _drain_and_cancel_queue(self):
+        while True:
+            try:
+                item = self.queue.get_nowait()
+            except Empty:
+                break
+            if isinstance(item, tuple) and len(item) == 2 and item[1] is not None:
+                try:
+                    item[1].cancel()
+                except Exception:
+                    pass
 
     def _put(self, item):
         while not self.stopped.is_set():
@@ -146,19 +178,23 @@ class CandidateFeaturePrefetch:
                 if self.stopped.is_set():
                     break
                 if self.raw_batches:
-                    future = self.pool.submit(
-                        _parse_and_derive,
-                        batch,
-                        self.rewrite_rooms,
-                        self.rewrite_grades,
-                        self.mode,
-                        self.enable_early_shape_hint,
-                    )
+                    with self._lock:
+                        if self.stopped.is_set() or self._pool_shutdown:
+                            break
+                        future = self.pool.submit(
+                            _parse_and_derive,
+                            batch,
+                            self.rewrite_rooms,
+                            self.rewrite_grades,
+                            self.mode,
+                            self.enable_early_shape_hint,
+                        )
                     self._put((None, future))
                 else:
                     next_inputs = None
                     if (
-                        self.mode == "structured_v2"
+                        self.include_next
+                        and self.mode == "structured_v2"
                         and "next" in batch
                         and "sparse" in batch["next"]
                         and "done" in batch["next"]
@@ -171,29 +207,43 @@ class CandidateFeaturePrefetch:
                             nxt["candidates"],
                             nxt["done"],
                         )
-                    future = self.pool.submit(
-                        _derive,
-                        batch["sparse"],
-                        batch["numeric"],
-                        batch["progression"],
-                        batch["candidates"],
-                        self.mode,
-                        self.enable_early_shape_hint,
-                        next_inputs,
-                    )
+                    with self._lock:
+                        if self.stopped.is_set() or self._pool_shutdown:
+                            break
+                        future = self.pool.submit(
+                            _derive,
+                            batch["sparse"],
+                            batch["numeric"],
+                            batch["progression"],
+                            batch["candidates"],
+                            self.mode,
+                            self.enable_early_shape_hint,
+                            next_inputs,
+                        )
                     self._put((batch, future))
-            self._put(None)
+            if not self.stopped.is_set():
+                self._put(None)
         except BaseException as error:  # noqa: BLE001
             # Every producer failure must reach the consumer to avoid a hang.
-            self._put(error)
+            if not self.stopped.is_set():
+                self._put(error)
+        finally:
+            self._close_source()
 
     def __iter__(self):
         return self
 
     def __next__(self):
-        if self.closed:
-            raise StopIteration
-        item = self.queue.get()
+        while True:
+            if self.closed:
+                raise StopIteration
+            try:
+                item = self.queue.get(timeout=0.05)
+                break
+            except Empty:
+                if self.closed or self.stopped.is_set():
+                    raise StopIteration
+                continue
         if item is None:
             self.close()
             raise StopIteration
@@ -215,24 +265,21 @@ class CandidateFeaturePrefetch:
             raise
 
     def close(self):
-        if self.closed:
-            return
-        self.closed = True
-        self.stopped.set()
+        with self._lock:
+            if self.closed:
+                return
+            self.closed = True
+            self.stopped.set()
+        self._drain_and_cancel_queue()
+        with self._lock:
+            if not self._pool_shutdown:
+                self._pool_shutdown = True
+                self.pool.shutdown(wait=False, cancel_futures=True)
         self.thread.join(timeout=5)
         self.pool.shutdown(wait=True, cancel_futures=True)
-        src = getattr(self, "source", None)
-        self.source = None
-        if src is not None and hasattr(src, "close"):
-            try:
-                src.close()
-            except Exception:
-                pass
-        while True:
-            try:
-                self.queue.get_nowait()
-            except Empty:
-                break
+        if not self.thread.is_alive():
+            self._close_source()
+        self._drain_and_cancel_queue()
 
     def __enter__(self):
         return self

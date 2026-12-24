@@ -49,6 +49,7 @@ class PreparedMCCache:
             with CandidateFeaturePrefetch(
                 source, workers=workers, batches=2 * workers,
                 mode=feature_mode, enable_early_shape_hint=enable_early_shape_hint,
+                include_next=False,
             ) as pipeline:
                 for batch in pipeline:
                     # Release IPC/shared-memory storages instead of retaining

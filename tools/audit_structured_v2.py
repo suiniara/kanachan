@@ -6,6 +6,7 @@ import argparse
 import concurrent.futures
 import gzip
 import json
+import math
 import os
 import sys
 import time
@@ -31,13 +32,25 @@ from kanachan.constants import (
 )
 from kanachan.structured_v2 import (
     EVENT_BYTES,
+    NULL_SOURCE_IDX,
     PAD_ACTION_ID,
+    TILE37_NONE,
     derive_structured_v2_batch,
     permute_raw_four_fields,
     permute_structured_batch,
 )
 from kanachan.structured_v2_ref import derive_structured_v2_batch_py
 from kanachan.training.core.features import validate_sparse_prefix
+
+
+def _max_nan(*vals: float) -> float:
+    """Return NaN if any input is NaN; otherwise return max (or 0.0 when empty)."""
+    if not vals:
+        return 0.0
+    for v in vals:
+        if math.isnan(v):
+            return float("nan")
+    return max(vals)
 
 
 _AUDIT_TENSORS: tuple[str, ...] = (
@@ -396,7 +409,7 @@ def harvest_rare_categories(
             if keep:
                 selected_row_ids.add(line_idx)
                 rows.append((uuid, sp, nu, pr, ca))
-            if any(targets.get(fk, 0) < per_cat_target for fk in furiten_keys) and len(pr_raw) >= 5:
+            if len(pr_raw) >= 2:
                 furiten_buf.append((line_idx, uuid, sp, nu, pr, ca))
                 if len(furiten_buf) >= 512:
                     _flush_furiten_buf()
@@ -465,6 +478,8 @@ def _derive_py_ref_parallel(
         ev = p["v2_events"]
         if ev.shape[1] < lmax:
             pad = np.zeros((ev.shape[0], lmax - ev.shape[1], EVENT_BYTES), dtype=ev.dtype)
+            pad[:, :, 1:3] = NULL_SOURCE_IDX
+            pad[:, :, 3:6] = TILE37_NONE
             ev = np.concatenate([ev, pad], axis=1)
         padded_events.append(ev)
 
@@ -475,6 +490,9 @@ def _derive_py_ref_parallel(
         else:
             out[k] = np.concatenate([p[k] for p in parts], axis=0)
     return out
+
+
+AUDIT_FLOAT_TOL: float = 1e-6
 
 
 def _compare_cpp_and_py(
@@ -518,8 +536,9 @@ def _compare_cpp_and_py(
         diff = np.abs(cpp_arr.astype(np.float64) - py_arr.astype(np.float64))
         max_val = float(diff.max()) if diff.size > 0 else 0.0
         max_diffs[k] = max_val
-        tol = 0.0 if k in _INT_EXACT_TENSORS else 1e-5
-        if max_val > tol or not np.isfinite(max_val):
+        tol = 0.0 if k in _INT_EXACT_TENSORS else AUDIT_FLOAT_TOL
+        failed = (max_val > 0.0) if k in _INT_EXACT_TENSORS else (max_val >= tol)
+        if failed or not np.isfinite(max_val):
             flat_idx = int(diff.argmax())
             coords = np.unravel_index(flat_idx, diff.shape)
             row_i = int(coords[0])
@@ -592,8 +611,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--harvest-categories", action="store_true")
     parser.add_argument("--scan-limit", type=int, default=120000)
     parser.add_argument("--allow-unverified-categories", action="store_true")
+    parser.add_argument(
+        "--strict",
+        action="store_true",
+        help="Strict pre-training acceptance gate (>=10k steps, >=10k ref-steps, perm-steps>0, harvest-categories, <1e-6 tol).",
+    )
     parser.add_argument("--out", type=Path, default=None)
     args = parser.parse_args(argv)
+
+    if args.strict:
+        if args.allow_unverified_categories:
+            raise ValueError("--strict cannot be combined with --allow-unverified-categories.")
+        if args.steps < 10000:
+            raise ValueError(f"--strict requires --steps >= 10000, got {args.steps}.")
+        if args.ref_steps < 10000:
+            raise ValueError(f"--strict requires --ref-steps >= 10000, got {args.ref_steps}.")
+        if args.perm_steps <= 0:
+            raise ValueError(f"--strict requires --perm-steps > 0, got {args.perm_steps}.")
+        if not args.harvest_categories:
+            raise ValueError("--strict requires --harvest-categories.")
 
     if args.steps <= 0 or args.ref_steps < 0 or args.perm_steps < 0 or args.batch_size <= 0 or args.threads <= 0:
         raise ValueError(
@@ -624,10 +660,10 @@ def main(argv: list[str] | None = None) -> int:
         out = derive_structured_v2_batch(sp[start:end], nu[start:end], pr[start:end], ca[start:end])
         tf = out["v2_tile_feats"]
         if (
-            torch.isnan(tf).any()
-            or torch.isnan(out["v2_global_feats"]).any()
-            or torch.isnan(out["v2_player_feats"]).any()
-            or torch.isnan(out["v2_cand_dyn"]).any()
+            (~torch.isfinite(tf)).any()
+            or (~torch.isfinite(out["v2_global_feats"])).any()
+            or (~torch.isfinite(out["v2_player_feats"])).any()
+            or (~torch.isfinite(out["v2_cand_dyn"])).any()
         ):
             invariants_failed += 1
         h_cnt = tf[:, :, 0:4].sum(dim=-1)
@@ -705,42 +741,44 @@ def main(argv: list[str] | None = None) -> int:
     perm_n = args.perm_steps
     perm_max_diff = 0.0
     if perm_n > 0:
-        base_perm = derive_structured_v2_batch(
-            sp[:perm_n], nu[:perm_n], pr[:perm_n], ca[:perm_n],
-            enable_early_shape_hint=True, include_room_level=False,
-        )
-        for k in range(6):
-            p_sp, p_nu, p_pr, p_ca, _ = permute_raw_four_fields(
-                sp[:perm_n], nu[:perm_n], pr[:perm_n], ca[:perm_n], perm_idx=k
+        for early_hint in (False, True):
+            base_perm = derive_structured_v2_batch(
+                sp[:perm_n], nu[:perm_n], pr[:perm_n], ca[:perm_n],
+                enable_early_shape_hint=early_hint, include_room_level=False,
             )
-            raw_p = derive_structured_v2_batch(
-                p_sp, p_nu, p_pr, p_ca, enable_early_shape_hint=True, include_room_level=False
-            )
-            ten_p = permute_structured_batch(base_perm, k)
-            if not torch.equal(p_ca.long(), raw_p["v2_cand_ids"].long()):
-                mismatches.append(f"[suit_perm k={k}] raw permuted candidates != v2_cand_ids")
-            for tk in _AUDIT_TENSORS:
-                if raw_p[tk].shape != ten_p[tk].shape:
-                    perm_max_diff = float("inf")
-                    mismatches.append(
-                        f"[suit_perm k={k}] tensor={tk} shape mismatch: raw={tuple(raw_p[tk].shape)} "
-                        f"vs tensor={tuple(ten_p[tk].shape)}"
-                    )
-                    continue
-                diff = (raw_p[tk].double() - ten_p[tk].double()).abs()
-                d = float(diff.max().item()) if diff.numel() > 0 else 0.0
-                perm_max_diff = max(perm_max_diff, d)
-                tol = 0.0 if tk in _INT_EXACT_TENSORS else 1e-5
-                if d > tol or not np.isfinite(d):
-                    flat_i = int(diff.argmax().item())
-                    coords = np.unravel_index(flat_i, tuple(diff.shape))
-                    row_i = int(coords[0])
-                    row_u = uuids[row_i] if row_i < len(uuids) else "<unknown>"
-                    mismatches.append(
-                        f"[suit_perm k={k}] tensor={tk} sample_idx={row_i} uuid={row_u} "
-                        f"coord={tuple(int(c) for c in coords)} raw_p={raw_p[tk][coords].item()} "
-                        f"ten_p={ten_p[tk][coords].item()} diff={d} tol={tol}"
-                    )
+            for k in range(6):
+                p_sp, p_nu, p_pr, p_ca, _ = permute_raw_four_fields(
+                    sp[:perm_n], nu[:perm_n], pr[:perm_n], ca[:perm_n], perm_idx=k
+                )
+                raw_p = derive_structured_v2_batch(
+                    p_sp, p_nu, p_pr, p_ca, enable_early_shape_hint=early_hint, include_room_level=False
+                )
+                ten_p = permute_structured_batch(base_perm, k)
+                if not torch.equal(p_ca.long(), raw_p["v2_cand_ids"].long()):
+                    mismatches.append(f"[suit_perm hint={early_hint} k={k}] raw permuted candidates != v2_cand_ids")
+                for tk in _AUDIT_TENSORS:
+                    if raw_p[tk].shape != ten_p[tk].shape:
+                        perm_max_diff = float("inf")
+                        mismatches.append(
+                            f"[suit_perm hint={early_hint} k={k}] tensor={tk} shape mismatch: raw={tuple(raw_p[tk].shape)} "
+                            f"vs tensor={tuple(ten_p[tk].shape)}"
+                        )
+                        continue
+                    diff = (raw_p[tk].double() - ten_p[tk].double()).abs()
+                    d = float(diff.max().item()) if diff.numel() > 0 else 0.0
+                    perm_max_diff = _max_nan(perm_max_diff, d)
+                    tol = 0.0 if tk in _INT_EXACT_TENSORS else AUDIT_FLOAT_TOL
+                    failed = (d > 0.0) if tk in _INT_EXACT_TENSORS else (d >= tol)
+                    if failed or not np.isfinite(d):
+                        flat_i = int(diff.argmax().item())
+                        coords = np.unravel_index(flat_i, tuple(diff.shape))
+                        row_i = int(coords[0])
+                        row_u = uuids[row_i] if row_i < len(uuids) else "<unknown>"
+                        mismatches.append(
+                            f"[suit_perm hint={early_hint} k={k}] tensor={tk} sample_idx={row_i} uuid={row_u} "
+                            f"coord={tuple(int(c) for c in coords)} raw_p={raw_p[tk][coords].item()} "
+                            f"ten_p={ten_p[tk][coords].item()} diff={d} tol={tol}"
+                        )
 
     # 5. Rare-category scan & Python-reference parity audit
     harvested_count = 0
@@ -758,7 +796,7 @@ def main(argv: list[str] | None = None) -> int:
             hd_t, hmm_t = _compare_cpp_and_py(
                 h_uuids, h_sp, h_nu, h_pr, h_ca, enable_early_shape_hint=True, tag="harvest", workers=args.ref_workers
             )
-            harvest_max_diff = max(*hd_f.values(), *hd_t.values())
+            harvest_max_diff = _max_nan(*hd_f.values(), *hd_t.values())
             mismatches.extend(hmm_f)
             mismatches.extend(hmm_t)
             ref_verified_pad_slot_count += _accumulate_slot_modes_and_categories(
@@ -778,9 +816,9 @@ def main(argv: list[str] | None = None) -> int:
         c for c in REQUIRED_RULE_CATEGORIES if ref_verified_cat_counts.get(c, 0) == 0
     ]
 
-    max_ref_diff = max(
-        max(max_diffs.values()),
-        max(max_diffs_hint.values()),
+    max_ref_diff = _max_nan(
+        *max_diffs.values(),
+        *max_diffs_hint.values(),
         harvest_max_diff,
         perm_max_diff,
     )
@@ -815,13 +853,14 @@ def main(argv: list[str] | None = None) -> int:
         args.out.parent.mkdir(parents=True, exist_ok=True)
         args.out.write_text(json.dumps(report, indent=2), encoding="utf-8")
 
-    missing_required_coverage = bool(unverified_modes) or (
-        bool(args.harvest_categories) and bool(unverified_categories)
+    require_mode_cov = bool(args.strict) or (ref_n > 0) or bool(args.harvest_categories)
+    missing_required_coverage = (require_mode_cov and bool(unverified_modes)) or (
+        (bool(args.strict) or bool(args.harvest_categories)) and bool(unverified_categories)
     )
     if (
         invariants_failed > 0
         or not np.isfinite(max_ref_diff)
-        or max_ref_diff >= 1e-5
+        or max_ref_diff >= AUDIT_FLOAT_TOL
         or mismatches
         or (missing_required_coverage and not args.allow_unverified_categories)
     ):

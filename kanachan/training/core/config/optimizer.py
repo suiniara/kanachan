@@ -111,10 +111,14 @@ def validate(optimizer_config: Any):
     ):
         raise ValueError("AdamW weight_decay must be finite and nonnegative.")
     if optimizer_config.type in ("sgd",):
-        if optimizer_config.momentum < 0.0 or 1.0 <= optimizer_config.momentum:
+        if (
+            not math.isfinite(optimizer_config.momentum)
+            or optimizer_config.momentum < 0.0
+            or 1.0 <= optimizer_config.momentum
+        ):
             errmsg = (
                 f"{optimizer_config.momentum}: `optimizer.momentum`"
-                " must be a real value within the range [0.0, 1.0)."
+                " must be a finite real value within the range [0.0, 1.0)."
             )
             raise RuntimeError(errmsg)
     else:
@@ -126,28 +130,36 @@ def validate(optimizer_config: Any):
             raise RuntimeError(errmsg)
 
     if optimizer_config.type != "sgd" and (
-        optimizer_config.epsilon is None or optimizer_config.epsilon <= 0.0
+        optimizer_config.epsilon is None
+        or not math.isfinite(optimizer_config.epsilon)
+        or optimizer_config.epsilon <= 0.0
     ):
         errmsg = (
             f"{optimizer_config.epsilon}: `optimizer.epsilon` must be a"
-            " non-negative real value."
+            " finite positive real value."
         )
         raise RuntimeError(errmsg)
 
-    if optimizer_config.learning_rate <= 0.0:
+    if not math.isfinite(optimizer_config.learning_rate) or optimizer_config.learning_rate <= 0.0:
         errmsg = (
             f"{optimizer_config.learning_rate}: "
-            "`optimizer.learning_rate` must be a positive real value."
+            "`optimizer.learning_rate` must be a finite positive real value."
         )
         raise RuntimeError(errmsg)
 
-    if optimizer_config.warmup_start_lr <= 0.0:
+    if (
+        not math.isfinite(optimizer_config.warmup_start_lr)
+        or optimizer_config.warmup_start_lr <= 0.0
+    ):
         errmsg = (
             f"{optimizer_config.warmup_start_lr}: "
-            "`optimizer.warmup_start_lr` must be a positive real value."
+            "`optimizer.warmup_start_lr` must be a finite positive real value."
         )
         raise RuntimeError(errmsg)
-    if optimizer_config.warmup_start_lr > optimizer_config.learning_rate:
+    if (
+        optimizer_config.warmup_steps > 0
+        and optimizer_config.warmup_start_lr > optimizer_config.learning_rate
+    ):
         errmsg = (
             f"{optimizer_config.warmup_start_lr}:"
             " `optimizer_config.warmup_start_lr` must be less than"
@@ -243,7 +255,7 @@ def create(
         optimizer_kwargs["eps"] = optimizer_config.epsilon
     if optimizer_class is CompatibleAdam and device_type == "cuda":
         optimizer_kwargs["fused"] = True
-    parameters = module.parameters()
+    parameters = [p for p in module.parameters() if p.requires_grad]
     if optimizer_config.type == "adamw":
         parameters = adamw_parameter_groups(module, optimizer_config.weight_decay)
         if device_type == "cuda":

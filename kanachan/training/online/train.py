@@ -23,6 +23,7 @@ from tensordict import TensorDict
 from kanachan.model_loader import load_model, load_model_state
 from kanachan.nn import EpsilonGreedy, QRDecoder, TwinQActor
 from kanachan.nn.decision_decoder import DenseDecisionDecoder, legal_argmax
+from kanachan.nn.structured_dual_decoder import StructuredDualDecoder
 from kanachan.nn.decision_value import q_only
 from kanachan.simulation.statistics import (
     compare_policies,
@@ -56,7 +57,8 @@ class SamplingPolicy(nn.Module):
         self.model = q_only(model)
         self.exploration = exploration
         self.stable_ties = any(
-            isinstance(module, DenseDecisionDecoder) for module in model.modules()
+            isinstance(module, (DenseDecisionDecoder, StructuredDualDecoder))
+            for module in model.modules()
         )
 
     @torch.no_grad()
@@ -196,6 +198,9 @@ def run(
             "initial_model must be a scalar CQL .kanachan export, not BC, QR or IQL."
         )
     model.to(device).requires_grad_(True)
+    for _mod in model.modules():
+        if isinstance(_mod, StructuredDualDecoder):
+            _mod.freeze_static_inactive_params(use_d1_seq=False)
     target = copy.deepcopy(model).eval().requires_grad_(False)
     optimizer, optimizer_policy = online_adamw(
         model, lr=config.learning_rate, weight_decay=config.weight_decay,
@@ -204,7 +209,9 @@ def run(
     source_values, target_values = q_only(model), q_only(target)
     amp_enabled = device.type == "cuda" and config.amp_dtype != "float32"
     amp_dtype = getattr(torch, config.amp_dtype)
-    scaler = torch.amp.GradScaler("cuda", enabled=amp_enabled)
+    scaler = torch.amp.GradScaler(
+        "cuda", enabled=(amp_enabled and amp_dtype == torch.float16)
+    )
     exploration = EpsilonGreedy(
         epsilon_first=config.epsilon_first,
         epsilon_last=config.epsilon_last,
@@ -213,7 +220,8 @@ def run(
         dtype=torch.float32,
     )
     exploration.stable_action_ids = any(
-        isinstance(module, DenseDecisionDecoder) for module in model.modules()
+        isinstance(module, (DenseDecisionDecoder, StructuredDualDecoder))
+        for module in model.modules()
     )
     replay = ReplayBuffer(config.replay_capacity, config.seed)
     offline_replay, offline_identity = prepare_offline_pool(config, resume_state)

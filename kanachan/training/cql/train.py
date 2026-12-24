@@ -118,7 +118,15 @@ def _training(
         raise ValueError("MC CQL requires complete episode replay, observed rewards and no target network.")
     if target_kind == "td" and td_error_computation is None:
         raise ValueError("TD CQL requires its TD target computation.")
-    if target_kind == "mc" and not all(p.requires_grad for p in source_network.parameters()):
+    from kanachan.nn.structured_dual_decoder import StructuredDualDecoder
+
+    inactive_ids: set[int] = set()
+    for mod in source_network.modules():
+        if isinstance(mod, StructuredDualDecoder):
+            inactive_ids.update(mod.static_inactive_param_ids(use_d1_seq=False))
+    if target_kind == "mc" and not all(
+        p.requires_grad for p in source_network.parameters() if id(p) not in inactive_ids
+    ):
         raise ValueError("MC CQL trains every online-network parameter.")
     if regression_loss not in ("mse", "huber"):
         raise ValueError("Unknown CQL regression loss.")
@@ -198,7 +206,9 @@ def _training(
         # Reusing a source model under no_grad can cache detached AMP weights.
         "cache_enabled": False,
     }
-    grad_scaler = GradScaler("cuda", enabled=is_amp_enabled)
+    grad_scaler = GradScaler(
+        "cuda", enabled=(is_amp_enabled and amp_dtype == torch.float16)
+    )
     if initial_grad_scaler_state is not None and grad_scaler.is_enabled():
         grad_scaler.load_state_dict(initial_grad_scaler_state)
 
@@ -258,10 +268,11 @@ def _training(
             else:
                 td_error_computation(data)
 
+        expected_eval_dtype = torch.float32 if target_kind == "mc" else dtype
         td_error: Tensor = data["td_error"]
         assert isinstance(td_error, Tensor)
         assert td_error.device == device
-        assert td_error.dtype == dtype
+        assert td_error.dtype == expected_eval_dtype
         assert td_error.dim() == 1
         assert td_error.size(0) == local_batch_size
         td_error = td_error.mean()
@@ -269,14 +280,14 @@ def _training(
         q: Tensor = data["action_value"]
         assert isinstance(q, Tensor)
         assert q.device == device
-        assert q.dtype == dtype
+        assert q.dtype == expected_eval_dtype
         assert q.dim() == 2
         assert q.size(0) == local_batch_size
         assert q.size(1) == MAX_NUM_ACTION_CANDIDATES
 
         q_sa = q[torch.arange(local_batch_size, device=device), action]
         assert q_sa.device == device
-        assert q_sa.dtype == dtype
+        assert q_sa.dtype == expected_eval_dtype
         assert q_sa.dim() == 1
         assert q_sa.size(0) == local_batch_size
 
@@ -362,7 +373,8 @@ def _training(
             optimizer.zero_grad()
 
             if (
-                target_network is not None
+                not step_skipped
+                and target_network is not None
                 and progress.total_optimizer_steps % target_update_interval
                 == 0
             ):
@@ -373,8 +385,9 @@ def _training(
                         source_network.parameters(),
                         target_network.parameters(),
                     ):
-                        _v.data *= 1.0 - target_update_rate
-                        _v.data += target_update_rate * _u.data
+                        _v.mul_(1.0 - target_update_rate).add_(
+                            _u, alpha=target_update_rate
+                        )
 
                 progress.target_update(num_samples)
 
@@ -845,10 +858,10 @@ def _main(config: DictConfig) -> None:
         )
         raise RuntimeError(errmsg)
 
-    if config.max_gradient_norm <= 0.0:
+    if not math.isfinite(config.max_gradient_norm) or config.max_gradient_norm <= 0.0:
         errmsg = (
             f"{config.max_gradient_norm}: "
-            "`max_gradient_norm` must be a positive real value."
+            "`max_gradient_norm` must be a finite positive real value."
         )
         raise RuntimeError(errmsg)
 
@@ -867,10 +880,14 @@ def _main(config: DictConfig) -> None:
         )
         raise RuntimeError(errmsg)
 
-    if config.target_update_rate < 0.0 or config.target_update_rate > 1.0:
+    if (
+        not math.isfinite(config.target_update_rate)
+        or config.target_update_rate < 0.0
+        or config.target_update_rate > 1.0
+    ):
         errmsg = (
             f"{config.target_update_rate}: `target_update_rate` must be "
-            "a real value within the range `[0.0, 1.0]`."
+            "a finite real value within the range `[0.0, 1.0]`."
         )
         raise RuntimeError(errmsg)
     if config.double_q_learning and config.target_update_rate == 0.0:
@@ -1142,7 +1159,7 @@ def _main(config: DictConfig) -> None:
             for _param, _target_param in zip(
                 network.parameters(), target_network.parameters()
             ):
-                _target_param.data = _param.data.detach().clone()
+                _target_param.copy_(_param)
 
     q_decoder: QDecoder | None = None
     q_decoder_tdm: TensorDictModule | None = None
@@ -1199,7 +1216,12 @@ def _main(config: DictConfig) -> None:
                 [encoder_tdm, decoder_tdm, q_decoder_tdm, argmax_layer_tdm]
             )
 
+    from kanachan.nn.structured_dual_decoder import StructuredDualDecoder
+
     network.requires_grad_(True)
+    for _mod in network.modules():
+        if isinstance(_mod, StructuredDualDecoder):
+            _mod.freeze_static_inactive_params(use_d1_seq=False)
     network.train()
     network = network.to(device=device, dtype=dtype)
     if world_size >= 2:
@@ -1220,6 +1242,9 @@ def _main(config: DictConfig) -> None:
         network_to_save = network_to_save.to(device=device, dtype=dtype)
     else:
         network_to_save.requires_grad_(True)
+        for _mod in network_to_save.modules():
+            if isinstance(_mod, StructuredDualDecoder):
+                _mod.freeze_static_inactive_params(use_d1_seq=False)
         network_to_save.train()
         network_to_save = network_to_save.to(device=device, dtype=dtype)
 
@@ -1532,7 +1557,7 @@ def _main(config: DictConfig) -> None:
                                 encoder_to_save,
                                 [],
                                 backbone_kwargs(
-                                    config.encoder, checkpointing=config.checkpointing, dtype=dtype
+                                    config.encoder, checkpointing=False, dtype=dtype
                                 ),
                             ),
                         ],
@@ -1607,7 +1632,7 @@ def _main(config: DictConfig) -> None:
                                     "layer_normalization": config.encoder.layer_normalization,
                                     "architecture": config.encoder.architecture,
                                     "num_layers": config.encoder.num_layers,
-                                    "checkpointing": config.checkpointing,
+                                    "checkpointing": False,
                                     "device": torch.device("cpu"),
                                     "dtype": dtype,
                                 },
@@ -1668,7 +1693,9 @@ def _main(config: DictConfig) -> None:
                 ],
                 {},
             )
-        torch.save(network_state, snapshots_path / f"model{infix}.kanachan")
+        from kanachan.training.online.state import cpu_state
+
+        torch.save(cpu_state(network_state), snapshots_path / f"model{infix}.kanachan")
 
         cursor = (
             resume_num_samples
@@ -1691,11 +1718,16 @@ def _main(config: DictConfig) -> None:
             ),
         )
         decision_checkpoint.save(
-            snapshots_path, infix, decision_recipe, algorithm="cql"
+            snapshots_path,
+            infix,
+            decision_recipe,
+            algorithm="cql",
+            include_cuda=(device.type == "cuda"),
         )
 
     tensorboard_path = output_prefix / "tensorboard"
-    tensorboard_path.mkdir(parents=True, exist_ok=True)
+    if rank == 0:
+        tensorboard_path.mkdir(parents=True, exist_ok=True)
 
     is_dense_mc = (
         config.encoder.architecture == "dense_decoder"
@@ -1726,7 +1758,7 @@ def _main(config: DictConfig) -> None:
         else "discard_v1"
     )
     mc_early_hint = getattr(config.encoder, "enable_early_shape_hint", False)
-    with SummaryWriter(log_dir=tensorboard_path) as summary_writer, ExitStack() as replay_resources:
+    with (SummaryWriter(log_dir=tensorboard_path) if rank == 0 else ExitStack()) as summary_writer, ExitStack() as replay_resources:
         replay_buffer_factory = None
         if config.streaming_mc:
             from kanachan.training.core.offline_rl.streaming_mc import StreamingMCPrefetch

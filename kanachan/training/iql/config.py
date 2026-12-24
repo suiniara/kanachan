@@ -52,7 +52,7 @@ class Config:
     freeze_decoder1: bool = False
     freeze_shared_tile_emb: bool | None = None
     use_cql_quantile_head: bool = False
-    num_quantiles: int = 51
+    num_quantiles: int = 32
     qr_double_q: bool = True
     quantile_cql_alpha: float = 0.0
     cql_temperature: float = 1.0
@@ -66,6 +66,13 @@ class Config:
     prefetch_batches: int = 2
     drop_last: bool = False
     resume_from: Path | None = None
+    ddp_timeout_seconds: int = 7200
+    verify_source_per_rank: bool = False
+    allow_all_terminal_stream: bool = False
+    require_nonempty_uuid: bool = False
+    max_nonfinite_steps: int | None = None
+    max_consecutive_nonfinite_steps: int | None = 32
+    require_optimizer_progress: bool = True
     defaults: list[Any] = field(default_factory=lambda: [
         {"device": "cuda"},
         {"encoder": "bert_base"},
@@ -101,6 +108,7 @@ class JointV2Config(Config):
     replay_buffer_size: int = 4096
     reward_plugin: Path | None = None
     batch_size: int = 32
+    require_nonempty_uuid: bool = True
     defaults: list[Any] = field(default_factory=lambda: [
         {"device": "cuda"},
         {"encoder": "v2_base"},

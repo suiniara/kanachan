@@ -163,11 +163,14 @@ def validate_resume(config, expected):
     )
 
 
-def save(prefix, infix, expected, *, algorithm):
+def save(prefix, infix, expected, *, algorithm, include_cuda: bool | None = None):
     if expected is None:
         return
     prefix = Path(prefix)
-    atomic_save(prefix / f"decision-rng{infix}.pth", capture_rng())
+    atomic_save(
+        prefix / f"decision-rng{infix}.pth",
+        capture_rng(include_cuda=include_cuda),
+    )
     if algorithm == "iql":
         names = [f"{network}-{part}" for network in (
             "value", "q1-source", "q2-source", "q1-target", "q2-target"

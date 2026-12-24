@@ -34,13 +34,22 @@ from kanachan.constants import (
     NUM_TYPES_OF_PROGRESSION_FEATURES,
     NUM_TYPES_OF_SPARSE_FEATURES,
 )
-from kanachan.structured_v2 import PAD_ACTION_ID, derive_structured_v2_batch
+from kanachan.structured_v2 import (
+    DEFAULT_REWARD_WEIGHTS,
+    PAD_ACTION_ID,
+    derive_structured_v2_batch,
+    validate_reward_weights,
+)
 from kanachan.training.core.dataset_fingerprint import (
     SOURCE_V3_BC_FORMAT_VERSION,
+    bc_aug_seed_for_cursor,
     combine_dataset_identity,
     compute_bc_preprocess_fingerprint,
     compute_bc_spool_recipe_fingerprint,
     compute_source_data_fingerprint,
+    ddp_sync_local_call,
+    resolve_dataset_source_files,
+    resolve_dataset_source_with_manifest,
     sha256_file_bytes,
 )
 
@@ -165,26 +174,7 @@ def _open_bc_text(path: Path):
 
 
 def _resolve_bc_source_files(source: Path | Sequence[Path]) -> list[Path]:
-    if isinstance(source, (str, Path)):
-        p = Path(source)
-        if p.is_file():
-            return [p]
-        if p.is_dir():
-            files = sorted(
-                item
-                for item in p.iterdir()
-                if item.is_file() and (item.name.endswith(".tsv") or item.name.endswith(".tsv.gz"))
-            )
-            if not files:
-                raise FileNotFoundError(f"No .tsv/.tsv.gz files found in BC source directory {p}.")
-            return files
-        raise FileNotFoundError(f"BC source path does not exist: {p}")
-    files = [Path(p) for p in source]
-    if not files:
-        raise ValueError("Empty BC source file sequence.")
-    for f in files:
-        if not f.is_file():
-            raise FileNotFoundError(f"BC source file does not exist: {f}")
+    files, _ = resolve_dataset_source_files(source, kind="bc", split="train")
     return files
 
 
@@ -266,13 +256,14 @@ def _iter_leaf_buckets(
                             raise ValueError(f"Corrupt spool bucket record in {path}.")
                         yield int(raw[:t1]), raw[t1 + 1 :]
 
-            children = _spool_lines_to_buckets(
-                _sub_iter(bpath),
-                bucket_dir,
-                num_buckets=sub_fanout,
-                prefix=f"{bpath.stem}_sub{idx}",
-                depth=depth + 1,
-            )
+            with contextlib.closing(_sub_iter(bpath)) as sub_it:
+                children = _spool_lines_to_buckets(
+                    sub_it,
+                    bucket_dir,
+                    num_buckets=sub_fanout,
+                    prefix=f"{bpath.stem}_sub{idx}",
+                    depth=depth + 1,
+                )
             bpath.unlink(missing_ok=True)
             yield from _iter_leaf_buckets(
                 children,
@@ -345,10 +336,17 @@ def _unpack_round_record(
 ) -> dict[str, Any]:
     """Reconstruct bit-exact 4-field padded tensors for one stored round."""
     buf = memoryview(raw_bytes)
+    if len(buf) < _REC_HDR_STRUCT.size:
+        raise ValueError(
+            f"Truncated round record header: expected >= {_REC_HDR_STRUCT.size} bytes, got {len(buf)}."
+        )
     t_steps, full_pr_len, ev_len_hdr, uuid_len, final_rank, obs_seat = _REC_HDR_STRUCT.unpack_from(
         buf, 0
     )
-    assert ev_len_hdr == round_event_len
+    if ev_len_hdr != round_event_len:
+        raise ValueError(
+            f"Round record event_len mismatch: header={ev_len_hdr} vs index={round_event_len}."
+        )
     pos = _REC_HDR_STRUCT.size
 
     sp_lens = np.frombuffer(buf, dtype=np.uint8, count=t_steps, offset=pos)
@@ -375,6 +373,10 @@ def _unpack_round_record(
 
     acts = np.frombuffer(buf, dtype=np.uint8, count=t_steps, offset=pos)
     pos += t_steps
+    if pos + uuid_len != len(buf):
+        raise ValueError(
+            f"Corrupted/truncated round record: expected {pos + uuid_len} bytes, got {len(buf)}."
+        )
     uuid_str = bytes(buf[pos : pos + uuid_len]).decode("utf-8")
 
     sp_t = torch.full(
@@ -589,7 +591,11 @@ def _external_merge_sorted_runs(
                     fps = [stack.enter_context(cur_dat.open("rb")) for _ in range(take)]
                     out_fp = stack.enter_context(nxt_dat.open("ab"))
                     iters = [
-                        _iter_run_slice(fp, off, blen, dtype, sort_fields, read_recs)
+                        stack.enter_context(
+                            contextlib.closing(
+                                _iter_run_slice(fp, off, blen, dtype, sort_fields, read_recs)
+                            )
+                        )
                         for fp, (off, blen) in zip(fps, group_slices, strict=True)
                     ]
                     out_buf: list[bytes] = []
@@ -628,7 +634,11 @@ def _external_merge_sorted_runs(
         with contextlib.ExitStack() as stack:
             fps = [stack.enter_context(cur_dat.open("rb")) for _ in range(num_runs)]
             iters = [
-                _iter_run_slice(fp, off, blen, dtype, sort_fields, read_recs)
+                stack.enter_context(
+                    contextlib.closing(
+                        _iter_run_slice(fp, off, blen, dtype, sort_fields, read_recs)
+                    )
+                )
                 for fp, (off, blen) in zip(fps, final_slices, strict=True)
             ]
 
@@ -690,35 +700,44 @@ def _get_or_open_tls_pair(
     *,
     handles: dict[int, tuple[Any, Any]],
     lock: threading.Lock,
-    tls: threading.local,
+    tls_getter: Callable[[], threading.local],
     is_closed_fn: Callable[[], bool],
     closed_err: str,
 ) -> tuple[Any, Any]:
-    if is_closed_fn():
-        raise RuntimeError(closed_err)
-    pair = getattr(tls, "pair", None)
-    if pair is not None:
-        if not pair[0].closed and not pair[1].closed:
-            return pair
-        _close_current_thread_pair(handles, lock, tls)
-
-    fa = path_a.open("rb")
-    try:
-        fb = path_b.open("rb")
-    except BaseException:
-        try:
-            fa.close()
-        except Exception:
-            pass
-        raise
-    new_pair = (fa, fb)
-    with lock:
+    for _attempt in range(2):
         if is_closed_fn():
-            _close_handle_pair(new_pair)
             raise RuntimeError(closed_err)
-        handles[id(new_pair)] = new_pair
-        tls.pair = new_pair
-    return new_pair
+        cur_tls = tls_getter()
+        pair = getattr(cur_tls, "pair", None)
+        if pair is not None:
+            with lock:
+                is_active = id(pair) in handles and tls_getter() is cur_tls
+            if is_active and not pair[0].closed and not pair[1].closed:
+                return pair
+            _close_current_thread_pair(handles, lock, cur_tls)
+            continue
+
+        fa = path_a.open("rb")
+        try:
+            fb = path_b.open("rb")
+        except BaseException:
+            try:
+                fa.close()
+            except Exception:
+                pass
+            raise
+        new_pair = (fa, fb)
+        with lock:
+            if is_closed_fn():
+                _close_handle_pair(new_pair)
+                raise RuntimeError(closed_err)
+            if tls_getter() is not cur_tls:
+                _close_handle_pair(new_pair)
+                continue
+            handles[id(new_pair)] = new_pair
+            cur_tls.pair = new_pair
+        return new_pair
+    raise RuntimeError("Failed to open thread-local reader pair due to concurrent close_readers().")
 
 
 class DiskLengthBucketBatchSampler:
@@ -870,7 +889,7 @@ class DiskLengthBucketBatchSampler:
             for pair in list(self._all_handles.values()):
                 _close_handle_pair(pair)
             self._all_handles.clear()
-        self._tls = threading.local()
+            self._tls = threading.local()
 
     def close(self) -> None:
         self._closed = True
@@ -884,7 +903,8 @@ class DiskLengthBucketBatchSampler:
         self.close()
 
     def _epoch_paths(self, epoch: int) -> tuple[Path, Path, Path]:
-        tag = f"s{self.seed}_b{self.batch_size}_m{self.bucket_mult}_d{int(self.drop_last)}_e{epoch}"
+        ds_tag = (self.ordered_sample_sha256 or self.index_sha256 or "noid")[:16]
+        tag = f"{ds_tag}_s{self.seed}_b{self.batch_size}_m{self.bucket_mult}_d{int(self.drop_last)}_e{epoch}"
         return (
             self.schedule_dir / f"{tag}_schedule.bin",
             self.schedule_dir / f"{tag}_ids.bin",
@@ -918,10 +938,29 @@ class DiskLengthBucketBatchSampler:
         for k, v in exp.items():
             if type(meta.get(k)) is not type(v) or meta.get(k) != v:
                 return False
-        tot_batches = int(meta["total_batches"])
-        if sched_p.stat().st_size != tot_batches * _SCHED_STRUCT.size:
+        tot_batches = meta.get("total_batches")
+        tot_ids = meta.get("total_scheduled_ids")
+        if (
+            type(tot_batches) is not int
+            or tot_batches < 0
+            or type(tot_ids) is not int
+            or tot_ids < 0
+        ):
             return False
-        if ids_p.stat().st_size != int(meta["total_scheduled_ids"]) * _ID_SIZE:
+        try:
+            if sched_p.stat().st_size != tot_batches * _SCHED_STRUCT.size:
+                return False
+            if ids_p.stat().st_size != tot_ids * _ID_SIZE:
+                return False
+            exp_sched_sha = meta.get("schedule_sha256")
+            exp_ids_sha = meta.get("ids_sha256")
+            if not isinstance(exp_sched_sha, str) or not isinstance(exp_ids_sha, str):
+                return False
+            _, act_sched_sha = sha256_file_bytes(sched_p)
+            _, act_ids_sha = sha256_file_bytes(ids_p)
+            if act_sched_sha != exp_sched_sha or act_ids_sha != exp_ids_sha:
+                return False
+        except OSError:
             return False
         self._set_active_epoch_files(sched_p, ids_p, meta_p, tot_batches)
         return True
@@ -945,13 +984,15 @@ class DiskLengthBucketBatchSampler:
 
     def _build_epoch_schedule_disk(self, epoch: int) -> None:
         sched_p, ids_p, meta_p = self._epoch_paths(epoch)
-        work_dir = self.schedule_dir / f".build_e{epoch}_{threading.get_ident()}"
+        pid = os.getpid()
+        tid = threading.get_ident()
+        work_dir = self.schedule_dir / f".build_e{epoch}_p{pid}_t{tid}"
         if work_dir.exists():
             shutil.rmtree(work_dir, ignore_errors=True)
         work_dir.mkdir(parents=True, exist_ok=True)
-        tmp_sched = self.schedule_dir / f"{sched_p.name}.tmp"
-        tmp_ids = self.schedule_dir / f"{ids_p.name}.tmp"
-        tmp_meta = self.schedule_dir / f"{meta_p.name}.tmp"
+        tmp_sched = self.schedule_dir / f"{sched_p.name}.p{pid}.t{tid}.tmp"
+        tmp_ids = self.schedule_dir / f"{ids_p.name}.p{pid}.t{tid}.tmp"
+        tmp_meta = self.schedule_dir / f"{meta_p.name}.p{pid}.t{tid}.tmp"
         for p in (tmp_sched, tmp_ids, tmp_meta):
             p.unlink(missing_ok=True)
 
@@ -959,12 +1000,17 @@ class DiskLengthBucketBatchSampler:
             if self.num_items == 0:
                 tmp_sched.write_bytes(b"")
                 tmp_ids.write_bytes(b"")
+                _, sched_sha = sha256_file_bytes(tmp_sched)
+                _, ids_sha = sha256_file_bytes(tmp_ids)
                 meta_obj = {
                     **self._expected_schedule_meta(epoch),
                     "total_batches": 0,
                     "total_scheduled_ids": 0,
+                    "schedule_sha256": sched_sha,
+                    "ids_sha256": ids_sha,
                 }
                 tmp_meta.write_text(json.dumps(meta_obj, sort_keys=True), encoding="utf-8")
+                self.close_readers()
                 tmp_ids.replace(ids_p)
                 tmp_sched.replace(sched_p)
                 tmp_meta.replace(meta_p)
@@ -1149,25 +1195,26 @@ class DiskLengthBucketBatchSampler:
                 total_batches += 1
 
             with tmp_ids.open("wb") as ids_fp, unsorted_batches_p.open("wb") as ub_fp:
-                for ppath in _iter_leaf_partitions():
-                    if not ppath.is_file() or ppath.stat().st_size == 0:
+                with contextlib.closing(_iter_leaf_partitions()) as part_iter:
+                    for ppath in part_iter:
+                        if not ppath.is_file() or ppath.stat().st_size == 0:
+                            ppath.unlink(missing_ok=True)
+                            continue
+                        part_arr = np.fromfile(ppath, dtype=_PART_REC_DTYPE)
                         ppath.unlink(missing_ok=True)
-                        continue
-                    part_arr = np.fromfile(ppath, dtype=_PART_REC_DTYPE)
-                    ppath.unlink(missing_ok=True)
-                    part_arr.sort(order=["key", "round_id"])
-                    if carry.shape[0] > 0:
-                        work = np.concatenate([carry, part_arr])
-                    else:
-                        work = part_arr
+                        part_arr.sort(order=["key", "round_id"])
+                        if carry.shape[0] > 0:
+                            work = np.concatenate([carry, part_arr])
+                        else:
+                            work = part_arr
 
-                    full_n = (int(work.shape[0]) // pool_sz) * pool_sz
-                    for s in range(0, full_n, pool_sz):
-                        pool = work[s : s + pool_sz].copy()
-                        pool.sort(order=["ev_len", "key", "round_id"])
-                        for b in range(0, pool_sz, self.batch_size):
-                            _emit_batch_slice(pool[b : b + self.batch_size], ids_fp, ub_fp)
-                    carry = work[full_n:].copy()
+                        full_n = (int(work.shape[0]) // pool_sz) * pool_sz
+                        for s in range(0, full_n, pool_sz):
+                            pool = work[s : s + pool_sz].copy()
+                            pool.sort(order=["ev_len", "key", "round_id"])
+                            for b in range(0, pool_sz, self.batch_size):
+                                _emit_batch_slice(pool[b : b + self.batch_size], ids_fp, ub_fp)
+                        carry = work[full_n:].copy()
 
                 if carry.shape[0] > 0:
                     carry.sort(order=["ev_len", "key", "round_id"])
@@ -1212,12 +1259,17 @@ class DiskLengthBucketBatchSampler:
                     emit_fn=_write_sched_chunks,
                 )
 
+            _, sched_sha = sha256_file_bytes(tmp_sched)
+            _, ids_sha = sha256_file_bytes(tmp_ids)
             meta_obj = {
                 **self._expected_schedule_meta(epoch),
                 "total_batches": int(total_batches),
                 "total_scheduled_ids": int(id_offset),
+                "schedule_sha256": str(sched_sha),
+                "ids_sha256": str(ids_sha),
             }
             tmp_meta.write_text(json.dumps(meta_obj, sort_keys=True), encoding="utf-8")
+            self.close_readers()
             tmp_ids.replace(ids_p)
             tmp_sched.replace(sched_p)
             tmp_meta.replace(meta_p)
@@ -1251,7 +1303,9 @@ class DiskLengthBucketBatchSampler:
             if not isinstance(msg, dict) or not msg.get("ok"):
                 err_txt = msg.get("err") if isinstance(msg, dict) else "unknown error"
                 raise RuntimeError(f"Rank-0 DiskLengthBucketBatchSampler build failed: {err_txt}")
-            if rank != 0:
+            def _verify_peer_schedule() -> None:
+                if rank == 0:
+                    return
                 if not self._try_load_epoch_meta(self.epoch):
                     raise RuntimeError(
                         f"Shared disk batch schedule unavailable on rank {rank}: {self.schedule_dir}"
@@ -1260,6 +1314,8 @@ class DiskLengthBucketBatchSampler:
                     raise RuntimeError(
                         f"Shared disk batch schedule on rank {rank} disagrees with rank 0 batch count."
                     )
+
+            ddp_sync_local_call(_verify_peer_schedule, is_ddp=True, phase="bc_verify_peer_schedule")
             return
         if self._try_load_epoch_meta(self.epoch):
             return
@@ -1272,7 +1328,7 @@ class DiskLengthBucketBatchSampler:
             self._ids_path,
             handles=self._all_handles,
             lock=self._handles_lock,
-            tls=self._tls,
+            tls_getter=lambda: self._tls,
             is_closed_fn=lambda: self._closed,
             closed_err="DiskLengthBucketBatchSampler is closed.",
         )
@@ -1290,9 +1346,21 @@ class DiskLengthBucketBatchSampler:
             weight = 0.0
         sfp, ifp = self._get_thread_handles()
         sfp.seek(sched_idx * _SCHED_STRUCT.size)
-        id_off, count = _SCHED_STRUCT.unpack(sfp.read(_SCHED_STRUCT.size))
+        sched_raw = sfp.read(_SCHED_STRUCT.size)
+        if len(sched_raw) != _SCHED_STRUCT.size:
+            raise EOFError(
+                f"Short read on epoch schedule descriptor at sched_idx={sched_idx}: "
+                f"expected {_SCHED_STRUCT.size} bytes, got {len(sched_raw)}."
+            )
+        id_off, count = _SCHED_STRUCT.unpack(sched_raw)
         ifp.seek(id_off * _ID_SIZE)
-        idxs = list(np.frombuffer(ifp.read(count * _ID_SIZE), dtype="<u4").tolist())
+        ids_raw = ifp.read(count * _ID_SIZE)
+        if len(ids_raw) != count * _ID_SIZE:
+            raise EOFError(
+                f"Short read on epoch schedule IDs at sched_idx={sched_idx}: "
+                f"expected {count * _ID_SIZE} bytes, got {len(ids_raw)}."
+            )
+        idxs = list(np.frombuffer(ids_raw, dtype="<u4").tolist())
         return idxs, weight
 
     def reset_epoch(self, epoch: int) -> None:
@@ -1368,9 +1436,16 @@ class DiskLengthBucketBatchSampler:
         ):
             raise ValueError("DiskLengthBucketBatchSampler config mismatch on resume.")
         target_epoch = int(state["epoch"])
+        if target_epoch < 0:
+            raise ValueError(f"DiskLengthBucketBatchSampler invalid negative epoch={target_epoch} on resume.")
         if target_epoch != self.epoch:
             self._ensure_epoch_schedule(target_epoch)
-        self.cursor = int(state["cursor"])
+        target_cursor = int(state["cursor"])
+        if not 0 <= target_cursor <= len(self):
+            raise ValueError(
+                f"DiskLengthBucketBatchSampler cursor={target_cursor} out of bounds [0, {len(self)}] on resume."
+            )
+        self.cursor = target_cursor
 
 
 class SpoolingRoundBCDataSource:
@@ -1387,6 +1462,7 @@ class SpoolingRoundBCDataSource:
         allow_unlabeled: bool = False,
         allow_incomplete: bool = False,
         enable_early_shape_hint: bool = False,
+        reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
         reuse_cache: bool = True,
         suit_augmentation: bool = False,
         aug_seed: int = 1337,
@@ -1395,21 +1471,35 @@ class SpoolingRoundBCDataSource:
         bucket_mult: int = 8,
         drop_last: bool = False,
         schema_version: str | None = None,
+        verify_source_per_rank: bool = False,
+        spool_workers: int = 1,
     ) -> None:
         if num_hash_buckets < 1:
             raise ValueError("num_hash_buckets must be >= 1.")
         if max_bucket_bytes < 512:
             raise ValueError("max_bucket_bytes must be >= 512.")
+        if int(spool_workers) < 1:
+            raise ValueError(f"spool_workers must be >= 1, got {spool_workers}.")
         if max_rounds is not None:
             max_rounds = _validate_bc_round_capacity(max_rounds, context="max_rounds")
 
-        self.source_files = _resolve_bc_source_files(source)
+        self.spool_workers = int(spool_workers)
+
+        is_ddp = bool(cache_dir is not None and dist.is_available() and dist.is_initialized())
+        self.source_files, manifest_entries = ddp_sync_local_call(
+            lambda: resolve_dataset_source_with_manifest(source, kind="bc", split="train"),
+            is_ddp=is_ddp,
+            phase="bc_resolve_source",
+        )
         self.num_hash_buckets = int(num_hash_buckets)
         self.max_bucket_bytes = int(max_bucket_bytes)
         self.max_rounds = max_rounds
         self.allow_unlabeled = bool(allow_unlabeled)
         self.allow_incomplete = bool(allow_incomplete)
         self.enable_early_shape_hint = bool(enable_early_shape_hint)
+        self.reward_weights: tuple[float, float, float, float] = validate_reward_weights(
+            reward_weights
+        )
         self.schema_version = str(schema_version or SOURCE_V3_BC_FORMAT_VERSION)
 
         self._temp_dir: tempfile.TemporaryDirectory[str] | None = None
@@ -1426,12 +1516,13 @@ class SpoolingRoundBCDataSource:
         self.index_path = self.cache_dir / "index.bin"
         self.meta_path = self.cache_dir / "meta.json"
 
-        is_ddp = bool(self._persistent_cache and dist.is_available() and dist.is_initialized())
         self.source_data_sha256, self.source_file_fingerprints = compute_source_data_fingerprint(
             self.source_files,
             source_format=self.schema_version,
             max_items=self.max_rounds,
             shared_across_ranks=is_ddp,
+            verify_source_per_rank=bool(verify_source_per_rank),
+            expected_manifest_entries=manifest_entries,
         )
         self.spool_recipe_sha256 = compute_bc_spool_recipe_fingerprint(
             allow_unlabeled=self.allow_unlabeled,
@@ -1439,6 +1530,7 @@ class SpoolingRoundBCDataSource:
             enable_early_shape_hint=self.enable_early_shape_hint,
             max_rounds=self.max_rounds,
             schema_version=self.schema_version,
+            reward_weights=self.reward_weights,
         )
         self.preprocess_recipe_sha256 = compute_bc_preprocess_fingerprint(
             allow_unlabeled=self.allow_unlabeled,
@@ -1452,6 +1544,7 @@ class SpoolingRoundBCDataSource:
             bucket_mult=bucket_mult,
             drop_last=drop_last,
             schema_version=self.schema_version,
+            reward_weights=self.reward_weights,
         )
         self.data_sha256 = combine_dataset_identity(
             self.source_data_sha256, self.preprocess_recipe_sha256
@@ -1494,7 +1587,9 @@ class SpoolingRoundBCDataSource:
             if not isinstance(msg, dict) or not msg.get("ok"):
                 err_txt = msg.get("err") if isinstance(msg, dict) else "unknown error"
                 raise RuntimeError(f"Rank-0 BC disk spool build failed: {err_txt}")
-            if rank != 0:
+            def _verify_peer_spool() -> None:
+                if rank == 0:
+                    return
                 if not self._try_load_cached_meta():
                     raise RuntimeError(
                         f"Shared BC spool cache unavailable on rank {rank}: {self.cache_dir}"
@@ -1508,6 +1603,8 @@ class SpoolingRoundBCDataSource:
                     raise RuntimeError(
                         f"Shared BC spool cache on rank {rank} disagrees with rank 0 metadata: {self.cache_dir}"
                     )
+
+            ddp_sync_local_call(_verify_peer_spool, is_ddp=True, phase="bc_verify_peer_spool")
         elif reuse_cache and self._try_load_cached_meta():
             pass
         else:
@@ -1538,6 +1635,7 @@ class SpoolingRoundBCDataSource:
             bucket_mult=bucket_mult,
             drop_last=drop_last,
             schema_version=sv,
+            reward_weights=self.reward_weights,
         )
         self.data_sha256 = combine_dataset_identity(
             self.source_data_sha256, self.preprocess_recipe_sha256
@@ -1613,15 +1711,17 @@ class SpoolingRoundBCDataSource:
     def _build_disk_cache(self) -> None:
         from kanachan.training.bc.trajectory_v2 import _validate_and_stage_bc_lines
 
-        bucket_dir = self.cache_dir / "buckets_tmp"
+        pid = os.getpid()
+        tid = threading.get_ident()
+        bucket_dir = self.cache_dir / f".buckets_p{pid}_t{tid}_tmp"
         if bucket_dir.exists():
             shutil.rmtree(bucket_dir)
         bucket_dir.mkdir(parents=True, exist_ok=True)
 
-        tmp_rounds = self.cache_dir / "rounds.bin.tmp"
-        tmp_index = self.cache_dir / "index.bin.tmp"
-        tmp_meta = self.cache_dir / "meta.json.tmp"
-        tmp_unsorted_idx = self.cache_dir / "index.unsorted.tmp"
+        tmp_rounds = self.cache_dir / f"rounds.bin.p{pid}.t{tid}.tmp"
+        tmp_index = self.cache_dir / f"index.bin.p{pid}.t{tid}.tmp"
+        tmp_meta = self.cache_dir / f"meta.json.p{pid}.t{tid}.tmp"
+        tmp_unsorted_idx = self.cache_dir / f"index.unsorted.p{pid}.t{tid}.tmp"
         for p in (tmp_rounds, tmp_index, tmp_meta, tmp_unsorted_idx):
             p.unlink(missing_ok=True)
 
@@ -1642,35 +1742,75 @@ class SpoolingRoundBCDataSource:
         offset = 0
 
         try:
-            top_buckets = _spool_lines_to_buckets(
-                _raw_source_iter(),
-                bucket_dir,
-                num_buckets=self.num_hash_buckets,
-                prefix="root",
-                depth=0,
-            )
-
-            unsorted_buf: list[bytes] = []
-            unsorted_bytes = 0
-            with tmp_rounds.open("wb") as r_fp, tmp_unsorted_idx.open("wb") as uidx_fp:
-                for leaf_path in _iter_leaf_buckets(
-                    top_buckets,
+            with contextlib.closing(_raw_source_iter()) as raw_src_it:
+                top_buckets = _spool_lines_to_buckets(
+                    raw_src_it,
                     bucket_dir,
-                    max_bucket_bytes=self.max_bucket_bytes,
-                ):
-                    def _leaf_lines() -> Iterable[tuple[int, str]]:
-                        with leaf_path.open("r", encoding="utf-8") as lfp:
-                            for line in lfp:
-                                tab = line.find("\t")
-                                yield int(line[:tab]), line[tab + 1 :]
+                    num_buckets=self.num_hash_buckets,
+                    prefix="root",
+                    depth=0,
+                )
 
+            def _stage_leaf_bucket(leaf_path: Path) -> tuple[Path, list[Any], bool | None, int]:
+                def _leaf_lines() -> Iterable[tuple[int, str]]:
+                    with leaf_path.open("r", encoding="utf-8") as lfp:
+                        for line in lfp:
+                            tab = line.find("\t")
+                            yield int(line[:tab]), line[tab + 1 :]
+
+                with contextlib.closing(_leaf_lines()) as leaf_lines_it:
                     records, bucket_labeled, bucket_games = _validate_and_stage_bc_lines(
-                        _leaf_lines(),
+                        leaf_lines_it,
                         allow_unlabeled=self.allow_unlabeled,
                         allow_incomplete=self.allow_incomplete,
                         enable_early_shape_hint=self.enable_early_shape_hint,
+                        reward_weights=self.reward_weights,
                         derive_full_v2=False,
                     )
+                return leaf_path, records, bucket_labeled, int(bucket_games)
+
+            def _iter_staged_leaves(leaf_iter: Iterator[Path]) -> Iterator[tuple[Path, list[Any], bool | None, int]]:
+                if self.spool_workers <= 1:
+                    for lp in leaf_iter:
+                        yield _stage_leaf_bucket(lp)
+                    return
+                from collections import deque
+                from concurrent.futures import ThreadPoolExecutor
+
+                max_in_flight = int(self.spool_workers)
+                in_flight: deque[Any] = deque()
+                exhausted = False
+                with ThreadPoolExecutor(max_workers=max_in_flight, thread_name_prefix="bc-spool") as pool:
+                    try:
+                        while True:
+                            while not exhausted and len(in_flight) < max_in_flight:
+                                nxt_lp = next(leaf_iter, None)
+                                if nxt_lp is None:
+                                    exhausted = True
+                                    break
+                                in_flight.append(pool.submit(_stage_leaf_bucket, nxt_lp))
+                            if not in_flight:
+                                break
+                            # Consume strictly in original leaf_iter order for bit-exact determinism.
+                            yield in_flight.popleft().result()
+                    finally:
+                        for fut in in_flight:
+                            fut.cancel()
+
+            unsorted_buf: list[bytes] = []
+            unsorted_bytes = 0
+            with (
+                tmp_rounds.open("wb") as r_fp,
+                tmp_unsorted_idx.open("wb") as uidx_fp,
+                contextlib.closing(
+                    _iter_leaf_buckets(
+                        top_buckets,
+                        bucket_dir,
+                        max_bucket_bytes=self.max_bucket_bytes,
+                    )
+                ) as leaf_iter,
+            ):
+                for leaf_path, records, bucket_labeled, bucket_games in _iter_staged_leaves(leaf_iter):
                     leaf_path.unlink(missing_ok=True)
                     if bucket_labeled is not None:
                         if seen_labeled_global is None:
@@ -1754,8 +1894,6 @@ class SpoolingRoundBCDataSource:
             self.index_sha256 = idx_hasher.hexdigest()
             self.ordered_sample_sha256 = ord_hasher.hexdigest()
 
-            tmp_rounds.replace(self.rounds_path)
-            tmp_index.replace(self.index_path)
             meta_obj = {
                 "format": "kanachan_bc_round_spool_v3",
                 "source_files": self.source_file_fingerprints,
@@ -1778,6 +1916,9 @@ class SpoolingRoundBCDataSource:
                 "data_sha256": self.data_sha256,
             }
             tmp_meta.write_text(json.dumps(meta_obj, indent=2, sort_keys=True), encoding="utf-8")
+            self.close_readers()
+            tmp_rounds.replace(self.rounds_path)
+            tmp_index.replace(self.index_path)
             tmp_meta.replace(self.meta_path)
         finally:
             if bucket_dir.exists():
@@ -1798,9 +1939,20 @@ class SpoolingRoundBCDataSource:
         max_merge_fan_in: int = 16,
         merge_run_batches: int | None = None,
         schedule_dir: Path | None = None,
+        shared_schedule_across_ranks: bool | None = None,
     ) -> DiskLengthBucketBatchSampler:
         """Create a bounded-memory external disk-backed batch sampler over ``index.bin``."""
         sdir = Path(schedule_dir) if schedule_dir is not None else (self.cache_dir / "schedules")
+        shared_sched = (
+            bool(shared_schedule_across_ranks)
+            if shared_schedule_across_ranks is not None
+            else bool(
+                (schedule_dir is not None or self._persistent_cache)
+                and world_size > 1
+                and dist.is_available()
+                and dist.is_initialized()
+            )
+        )
         return DiskLengthBucketBatchSampler(
             self.index_path,
             self.num_rounds,
@@ -1816,9 +1968,7 @@ class SpoolingRoundBCDataSource:
             window_items=window_items,
             max_merge_fan_in=max_merge_fan_in,
             merge_run_batches=merge_run_batches,
-            shared_schedule_across_ranks=bool(
-                self._persistent_cache and world_size > 1 and dist.is_available() and dist.is_initialized()
-            ),
+            shared_schedule_across_ranks=shared_sched,
         )
 
     def iter_index_lengths(self, chunk_items: int = 4096) -> Iterator[int]:
@@ -1838,7 +1988,7 @@ class SpoolingRoundBCDataSource:
             self.rounds_path,
             handles=self._all_handles,
             lock=self._handles_lock,
-            tls=self._tls,
+            tls_getter=lambda: self._tls,
             is_closed_fn=lambda: self._closed,
             closed_err="SpoolingRoundBCDataSource is closed.",
         )
@@ -1852,7 +2002,7 @@ class SpoolingRoundBCDataSource:
             for pair in list(self._all_handles.values()):
                 _close_handle_pair(pair)
             self._all_handles.clear()
-        self._tls = threading.local()
+            self._tls = threading.local()
 
     def close(self) -> None:
         self._closed = True
@@ -1887,15 +2037,24 @@ class SpoolingRoundBCDataSource:
         metas: list[tuple[int, int, int, int, int]] = []
         for pos, idx in sorted(enumerated, key=lambda x: x[1]):
             idx_fp.seek(idx * _INDEX_STRUCT.size)
-            off, blen, ev_len, obs_total, _, _, _ = _INDEX_STRUCT.unpack(
-                idx_fp.read(_INDEX_STRUCT.size)
-            )
+            idx_raw = idx_fp.read(_INDEX_STRUCT.size)
+            if len(idx_raw) != _INDEX_STRUCT.size:
+                raise EOFError(
+                    f"Short read on BC round index idx={idx}: "
+                    f"expected {_INDEX_STRUCT.size} bytes, got {len(idx_raw)}."
+                )
+            off, blen, ev_len, obs_total, _, _, _ = _INDEX_STRUCT.unpack(idx_raw)
             metas.append((pos, off, blen, ev_len, obs_total))
 
         raw_by_pos: list[dict[str, Any] | None] = [None] * len(indices)
         for pos, off, blen, ev_len, obs_total in sorted(metas, key=lambda x: x[1]):
             rds_fp.seek(off)
             payload = rds_fp.read(blen)
+            if len(payload) != blen:
+                raise EOFError(
+                    f"Short read on BC round payload at offset={off}: "
+                    f"expected {blen} bytes, got {len(payload)}."
+                )
             raw_by_pos[pos] = _unpack_round_record(payload, obs_total, ev_len)
         raw_recs: list[dict[str, Any]] = [r for r in raw_by_pos if r is not None]
 
@@ -1909,6 +2068,7 @@ class SpoolingRoundBCDataSource:
             pr_cat,
             ca_cat,
             enable_early_shape_hint=self.enable_early_shape_hint,
+            reward_weights=self.reward_weights,
             include_room_level=False,
         )
 
@@ -1964,6 +2124,7 @@ class BoundedRoundPrefetcher:
         max_prefetch: int = 4,
         suit_perm_seed: int | None = None,
         epoch: int = 0,
+        rank: int | None = None,
         num_workers: int = 1,
         sampler: Any | None = None,
     ) -> None:
@@ -1985,6 +2146,11 @@ class BoundedRoundPrefetcher:
         self._collate = collate_round_batch
         self._suit_perm_seed = suit_perm_seed
         self._epoch = int(epoch)
+        self._rank = (
+            int(rank)
+            if rank is not None
+            else (int(getattr(sampler, "rank", 0)) if sampler is not None else 0)
+        )
         self._num_workers = int(num_workers)
         self._max_prefetch = int(max_prefetch)
         self._queue: queue.Queue[Any] = queue.Queue(maxsize=self._max_prefetch)
@@ -1992,6 +2158,7 @@ class BoundedRoundPrefetcher:
         self._error_lock = threading.Lock()
         self._worker_error: BaseException | None = None
         self._error_raised: bool = False
+        self._exhausted: bool = False
         self._closed: bool = False
         self._thread = threading.Thread(target=self._run, name="bc-v2-prefetch", daemon=True)
         self._thread.start()
@@ -2027,11 +2194,9 @@ class BoundedRoundPrefetcher:
         )
         step_gen: torch.Generator | None = None
         if self._suit_perm_seed is not None:
-            seed_i = (
-                int(self._suit_perm_seed)
-                + int(self._epoch) * 1_000_003
-                + int(cursor_pos) * 10_007
-            ) & 0x7FFF_FFFF_FFFF_FFFF
+            seed_i = bc_aug_seed_for_cursor(
+                int(self._suit_perm_seed), self._rank, self._epoch, int(cursor_pos)
+            )
             step_gen = torch.Generator(device="cpu").manual_seed(seed_i)
         batch_cpu = self._collate(
             batch_rounds,
@@ -2145,12 +2310,27 @@ class BoundedRoundPrefetcher:
 
     def __iter__(self) -> Iterator[tuple[int, dict[str, Tensor]]]:
         while True:
-            item = self._queue.get()
+            if self._closed or self._exhausted:
+                return
+            try:
+                item = self._queue.get(timeout=0.05)
+            except queue.Empty:
+                if self._closed or (not self._thread.is_alive() and self._queue.empty()):
+                    self._join_worker()
+                    self._exhausted = True
+                    with self._error_lock:
+                        err = self._worker_error
+                    if err is not None and not self._error_raised:
+                        self._error_raised = True
+                        raise err
+                    return
+                continue
             if item is _SENTINEL:
+                self._exhausted = True
                 self._join_worker()
                 with self._error_lock:
                     err = self._worker_error
-                if err is not None:
+                if err is not None and not self._error_raised:
                     self._error_raised = True
                     raise err
                 return
@@ -2160,6 +2340,7 @@ class BoundedRoundPrefetcher:
                 with self._error_lock:
                     if self._worker_error is None:
                         self._worker_error = err
+                self._exhausted = True
                 self._stop.set()
                 self._join_worker()
                 self._error_raised = True
@@ -2179,6 +2360,7 @@ class BoundedRoundPrefetcher:
             except queue.Empty:
                 break
         self._closed = True
+        self._exhausted = True
         if raise_worker_error and not self._error_raised:
             with self._error_lock:
                 err = self._worker_error

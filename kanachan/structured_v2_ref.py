@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
+import functools
 import math
 from dataclasses import dataclass, field
-from typing import Sequence
+from typing import Any, Sequence
 
 import numpy as np
 from mahjong.hand_calculating.hand import HandCalculator
@@ -20,6 +21,7 @@ from kanachan.structured_v2 import (
     KANACHAN_ACTION_MANIFEST,
     MAX_CANDIDATES,
     MAX_PROGRESSION_LEN,
+    NULL_SOURCE_IDX,
     NUM_TYPES_OF_ACTIONS,
     OFFSETS_136,
     PAD_ACTION_ID,
@@ -216,14 +218,122 @@ def _eval_hand_with_tool(
         return False, 0, 0, False
     is_yakuman = any(y.is_yakuman for y in (resp.yaku or []))
     han = resp.han
-    if not is_yakuman and 13 <= han < 26:
+    if not is_yakuman and han >= 13:
         han = 13
     return True, han, resp.fu, is_yakuman
 
 
-def _shanten_raw(counts34: Sequence[int]) -> int:
-    # mahjong.shanten expects list of len 34 and returns -1 for winning, 0 for tenpai
-    return _SHANTEN.calculate_shanten(list(counts34))
+_SHANTEN_INF = 99
+
+
+@functools.lru_cache(maxsize=8192)
+def _suit_dp_py(h: tuple[int, ...], cap: tuple[int, ...], k_max: int) -> tuple[tuple[int, int], ...]:
+    dp = [[[[_SHANTEN_INF] * 5 for _ in range(5)] for _ in range(2)] for _ in range(k_max + 1)]
+    dp[0][0][0][0] = 0
+    for i in range(9):
+        ndp = [[[[_SHANTEN_INF] * 5 for _ in range(5)] for _ in range(2)] for _ in range(k_max + 1)]
+        hi, ci = h[i], cap[i]
+        max_snew = ci if i <= 6 else 0
+        for m in range(k_max + 1):
+            for p in range(2):
+                for a in range(5):
+                    for b in range(5):
+                        cur = dp[m][p][a][b]
+                        if cur >= _SHANTEN_INF:
+                            continue
+                        ab = a + b
+                        if ab > ci:
+                            continue
+                        for t_cnt in (0, 1):
+                            if m + t_cnt > k_max:
+                                break
+                            for p_cnt in ((0, 1) if p == 0 else (0,)):
+                                base_w = ab + 3 * t_cnt + 2 * p_cnt
+                                if base_w > ci:
+                                    continue
+                                lim_s = min(max_snew, ci - base_w, k_max - m - t_cnt)
+                                for s_new in range(lim_s + 1):
+                                    w = base_w + s_new
+                                    cost = cur + (w - hi if w > hi else 0)
+                                    nm, np_ = m + t_cnt + s_new, p + p_cnt
+                                    if cost < ndp[nm][np_][b][s_new]:
+                                        ndp[nm][np_][b][s_new] = cost
+        dp = ndp
+    return tuple((dp[m][0][0][0], dp[m][1][0][0]) for m in range(k_max + 1))
+
+
+@functools.lru_cache(maxsize=4096)
+def _honor_dp_py(h: tuple[int, ...], cap: tuple[int, ...], k_max: int) -> tuple[tuple[int, int], ...]:
+    dp = [[_SHANTEN_INF, _SHANTEN_INF] for _ in range(k_max + 1)]
+    dp[0][0] = 0
+    for i in range(7):
+        ndp = [[_SHANTEN_INF, _SHANTEN_INF] for _ in range(k_max + 1)]
+        hi, ci = h[i], cap[i]
+        for m in range(k_max + 1):
+            for p in range(2):
+                cur = dp[m][p]
+                if cur >= _SHANTEN_INF:
+                    continue
+                for t_cnt in (0, 1):
+                    if m + t_cnt > k_max:
+                        break
+                    for p_cnt in ((0, 1) if p == 0 else (0,)):
+                        w = 3 * t_cnt + 2 * p_cnt
+                        if w > ci:
+                            continue
+                        cost = cur + (w - hi if w > hi else 0)
+                        if cost < ndp[m + t_cnt][p + p_cnt]:
+                            ndp[m + t_cnt][p + p_cnt] = cost
+        dp = ndp
+    return tuple((dp[m][0], dp[m][1]) for m in range(k_max + 1))
+
+
+def calc_physical_rep_py(h34: Sequence[int], m_self34: Sequence[int] | None = None) -> int:
+    m34 = (0,) * 34 if m_self34 is None else tuple(int(x) for x in m_self34)
+    h = tuple(int(x) for x in h34)
+    total = sum(h)
+    k = min(4, total // 3)
+    cap = tuple(max(0, 4 - m34[i]) for i in range(34))
+    man = _suit_dp_py(h[0:9], cap[0:9], k)
+    pin = _suit_dp_py(h[9:18], cap[9:18], k)
+    sou = _suit_dp_py(h[18:27], cap[18:27], k)
+    hon = _honor_dp_py(h[27:34], cap[27:34], k)
+
+    def _conv(
+        a: Sequence[tuple[int, int]] | list[list[int]],
+        b: Sequence[tuple[int, int]] | list[list[int]],
+    ) -> list[list[int]]:
+        out = [[_SHANTEN_INF, _SHANTEN_INF] for _ in range(k + 1)]
+        for ma in range(k + 1):
+            for pa in (0, 1):
+                va = a[ma][pa]
+                if va >= _SHANTEN_INF:
+                    continue
+                for mb in range(k - ma + 1):
+                    for pb in ((0, 1) if pa == 0 else (0,)):
+                        vb = b[mb][pb]
+                        if va + vb < out[ma + mb][pa + pb]:
+                            out[ma + mb][pa + pb] = va + vb
+        return out
+
+    best = _conv(_conv(_conv(man, pin), sou), hon)[k][1]
+    if total >= 13 and all(x == 0 for x in m34):
+        pairs = sum(1 for i in range(34) if h[i] >= 2)
+        uniq = sum(1 for i in range(34) if h[i] >= 1)
+        chiitoi = (7 - min(7, pairs)) + max(0, 7 - uniq)
+        if chiitoi < best:
+            best = chiitoi
+        kok = (0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33)
+        uniq_k = sum(1 for i in kok if h[i] >= 1)
+        has_pair = any(h[i] >= 2 for i in kok)
+        kok_rep = 14 - uniq_k - (1 if has_pair else 0)
+        if kok_rep < best:
+            best = kok_rep
+    return best
+
+
+def _shanten_raw(counts34: Sequence[int], m_self34: Sequence[int] | None = None) -> int:
+    return calc_physical_rep_py(counts34, m_self34) - 1
 
 
 def _waits_34(h_closed34: Sequence[int], m_self34: Sequence[int]) -> list[int]:
@@ -233,20 +343,18 @@ def _waits_34(h_closed34: Sequence[int], m_self34: Sequence[int]) -> list[int]:
         if tmp[w] + m_self34[w] >= 4:
             continue
         tmp[w] += 1
-        if _SHANTEN.calculate_shanten(tmp) == -1:
+        if calc_physical_rep_py(tmp, m_self34) == 0:
             waits.append(w)
         tmp[w] -= 1
     return waits
 
 
-def _effective_3k1_tiles(h_closed34: Sequence[int], m_self34: Sequence[int]) -> tuple[int, int, list[int]]:
+def _effective_3k1_tiles(h_closed34: Sequence[int], m_self34: Sequence[int]) -> tuple[int, list[int], list[int]]:
     """Return (corrected_shanten, waits_list, effective_tiles_list)."""
     tmp = list(h_closed34)
-    raw_s = _SHANTEN.calculate_shanten(tmp)
+    raw_rep = calc_physical_rep_py(tmp, m_self34)
+    raw_s = raw_rep - 1
     waits = _waits_34(tmp, m_self34)
-    if raw_s == 0 and len(waits) == 0:
-        # Pure fake 5th-tile tenpai -> corrected s = 1, u = 0
-        return 1, waits, []
     if raw_s == 0:
         return 0, waits, waits
     eff: list[int] = []
@@ -254,10 +362,27 @@ def _effective_3k1_tiles(h_closed34: Sequence[int], m_self34: Sequence[int]) -> 
         if tmp[t] + m_self34[t] >= 4:
             continue
         tmp[t] += 1
-        if _SHANTEN.calculate_shanten(tmp) < raw_s:
+        if calc_physical_rep_py(tmp, m_self34) < raw_rep:
             eff.append(t)
         tmp[t] -= 1
     return raw_s, waits, eff
+
+
+_KOKUSHI_SET = {0, 8, 9, 17, 18, 26, 27, 28, 29, 30, 31, 32, 33}
+
+
+def _is_kokushi_tenpai_3k1(h_closed34: Sequence[int], m_self34: Sequence[int]) -> bool:
+    if any(m_self34):
+        return False
+    if sum(h_closed34) != 13:
+        return False
+    distinct_k = 0
+    for b, cnt in enumerate(h_closed34):
+        if cnt > 0:
+            if b not in _KOKUSHI_SET:
+                return False
+            distinct_k += 1
+    return distinct_k >= 12
 
 
 def _settle_single_win(
@@ -276,7 +401,7 @@ def _settle_single_win(
     pao_daisangen_payer: int,
     pao_daisuushii_payer: int,
 ) -> tuple[list[int], int, int, bool]:
-    if not is_yakuman and 13 <= han < 26:
+    if not is_yakuman and han >= 13:
         base = 8000
     elif han >= 5:
         if han >= 78:
@@ -781,6 +906,7 @@ def encode_structured_v2_sample_py(
             last_disc_ev_idx[s] = step
 
     # Ippatsu check (§2.2.3)
+    ippatsu_end = l_landed if phase >= 2 else lp
     ippatsu_active = [False] * 4
     for s in range(4):
         re_idx = riichi_ev_idx[s]
@@ -789,7 +915,7 @@ def encode_structured_v2_sample_py(
         if phase != 0 and re_idx == lp - 1:
             continue  # Ev_last itself is this player's riichi declaration
         broken = False
-        for step in range(re_idx + 1, lp):
+        for step in range(re_idx + 1, ippatsu_end):
             pev = parsed_evs[step - 1]
             if pev["type"] in (5, 6, 7, 8, 9):
                 broken = True
@@ -809,7 +935,7 @@ def encode_structured_v2_sample_py(
                 pev = parsed_evs[step - 1]
                 if pev["type"] == 3:
                     post_riichi_table[s].add(pev["b34"])
-                elif pev["type"] in (8, 9):
+                elif pev["type"] == 9 and pev["seat"] != s:
                     post_riichi_table[s].add(tile34(pev["t37"]))
         ld_idx = last_disc_ev_idx[s]
         if ld_idx >= 0:
@@ -817,7 +943,7 @@ def encode_structured_v2_sample_py(
                 pev = parsed_evs[step - 1]
                 if pev["type"] == 3:
                     same_turn_table[s].add(pev["b34"])
-                elif pev["type"] in (8, 9):
+                elif pev["type"] == 9 and pev["seat"] != s:
                     same_turn_table[s].add(tile34(pev["t37"]))
 
     # Furiten state for self
@@ -827,10 +953,10 @@ def encode_structured_v2_sample_py(
         # For cand_mode != POST_DISCARD we may need cur_shanten before discarding (3k+2 or 3k+1 after chi/pon)
         cur_shanten, cur_waits, cur_eff = 0, [], []
         if zimo_tile37 != TILE37_NONE:
-            cur_shanten = _SHANTEN.calculate_shanten(h_closed34)
+            cur_shanten = _shanten_raw(h_closed34, meld34_counts[seat])
         else:
             # Post-chi/pon 3k+2 without zimo_tile; calculate_shanten works directly
-            cur_shanten = _SHANTEN.calculate_shanten(h_closed34)
+            cur_shanten = _shanten_raw(h_closed34, meld34_counts[seat])
         cur_waits = []
         riichi_furiten = False
         if riichi_declared[seat]:
@@ -840,11 +966,14 @@ def encode_structured_v2_sample_py(
                 base_h = list(h_closed34)
                 base_h[tile34(zimo_tile37)] -= 1
                 cur_waits = _waits_34(base_h, meld34_counts[seat])
+                is_kokushi = _is_kokushi_tenpai_3k1(base_h, meld34_counts[seat])
                 for step in range(riichi_ev_idx[seat] + 1, l_landed):
                     pev = parsed_evs[step - 1]
                     if pev["type"] == 3 and pev["b34"] in cur_waits:
                         riichi_furiten = True
-                    elif pev["type"] in (8, 9) and tile34(pev["t37"]) in cur_waits:
+                    elif pev["type"] == 9 and pev["seat"] != seat and tile34(pev["t37"]) in cur_waits:
+                        riichi_furiten = True
+                    elif is_kokushi and pev["type"] == 8 and pev["seat"] != seat and tile34(pev["t37"]) in cur_waits:
                         riichi_furiten = True
         temp_furiten = False
     else:
@@ -853,10 +982,22 @@ def encode_structured_v2_sample_py(
         temp_furiten = False
         if cur_waits:
             wait_set = set(cur_waits)
+            is_kokushi = _is_kokushi_tenpai_3k1(h_closed34, meld34_counts[seat])
             if riichi_declared[seat]:
                 for step in range(riichi_ev_idx[seat] + 1, l_landed):
                     pev = parsed_evs[step - 1]
-                    t_b = pev["b34"] if pev["type"] == 3 else (tile34(pev["t37"]) if pev["type"] in (8, 9) else -1)
+                    t_b = (
+                        pev["b34"]
+                        if pev["type"] == 3
+                        else (
+                            tile34(pev["t37"])
+                            if (
+                                (pev["type"] == 9 and pev["seat"] != seat)
+                                or (is_kokushi and pev["type"] == 8 and pev["seat"] != seat)
+                            )
+                            else -1
+                        )
+                    )
                     if t_b in wait_set:
                         riichi_furiten = True
                         break
@@ -864,7 +1005,18 @@ def encode_structured_v2_sample_py(
                 idx_self = last_actor_ev_idx[seat]
                 for step in range(idx_self + 1, l_landed):
                     pev = parsed_evs[step - 1]
-                    t_b = pev["b34"] if pev["type"] == 3 else (tile34(pev["t37"]) if pev["type"] in (8, 9) else -1)
+                    t_b = (
+                        pev["b34"]
+                        if pev["type"] == 3
+                        else (
+                            tile34(pev["t37"])
+                            if (
+                                (pev["type"] == 9 and pev["seat"] != seat)
+                                or (is_kokushi and pev["type"] == 8 and pev["seat"] != seat)
+                            )
+                            else -1
+                        )
+                    )
                     if t_b in wait_set:
                         temp_furiten = True
                         break
@@ -903,7 +1055,7 @@ def encode_structured_v2_sample_py(
             if last_ev["type"] == 5:
                 called, k_suji = CHI_TABLE[last_ev["code"]][2], CHI_TABLE[last_ev["code"]][3]
                 kuikae_forbid_b34.add(tile34(called))
-                if k_suji != 255:
+                if k_suji != TILE37_NONE:
                     kuikae_forbid_b34.add(tile34(k_suji))
             elif last_ev["type"] == 6:
                 kuikae_forbid_b34.add(tile34(last_ev["t37"]))
@@ -1220,7 +1372,7 @@ def encode_structured_v2_sample_py(
                 for t in (c0, c1, called):
                     m34_s[tile34(t)] += 1
                 forbid.add(tile34(called))
-                if k_suji != 255:
+                if k_suji != TILE37_NONE:
                     forbid.add(tile34(k_suji))
                 post_meld_dora = cur_dora + dora34[tile34(called)] + (1 if is_red5_tile37(called) else 0)
             else:
@@ -1286,8 +1438,8 @@ def encode_structured_v2_sample_py(
                 post_d += dora34[tile34(called)] + (1 if is_red5_tile37(called) else 0)
             # note ANKAN & KAKAN tiles are already all in self hand+melds so cur_dora already includes all 4!
             if phase == 0:
-                s_for_kan = _SHANTEN.calculate_shanten(h_closed34)
-                tenp = s_for_kan == 0
+                s_for_kan = _shanten_raw(h_closed34, meld34_counts[seat])
+                tenp = s_for_kan <= 0
             else:
                 s_for_kan = cur_shanten
                 tenp = len(cur_waits) > 0
@@ -1350,7 +1502,7 @@ def encode_structured_v2_sample_py(
             cand_dyn[ci, 5] = 1.0 if end_g else 0.0
             cand_dyn[ci, 6] = 1.0 if riichi_declared[seat] else 0.0
         elif cm == 6:  # KYUSHU_DRAW_EVAL
-            s_cur_k = _SHANTEN.calculate_shanten(h_closed34)
+            s_cur_k = _shanten_raw(h_closed34, meld34_counts[seat])
             cand_dyn[ci, 0] = min(1.0, max(0, s_cur_k) / 8.0)
             cand_dyn[ci, 1] = distinct_yaochuu / 13.0
             cand_dyn[ci, 2] = min(2.0, cur_dora / 8.0)
@@ -1373,6 +1525,21 @@ def encode_structured_v2_sample_py(
     }
 
 
+def _checked_int32_numpy_py(val: Any, name: str) -> np.ndarray:
+    if hasattr(val, "detach") and hasattr(val, "cpu") and hasattr(val, "numpy"):
+        arr = val.detach().cpu().numpy()
+    else:
+        arr = np.asarray(val)
+    if arr.ndim != 2:
+        raise ValueError(f"{name}: expected 2D array, got {arr.ndim}D.")
+    if arr.dtype not in (np.dtype(np.int32), np.dtype(np.int64)):
+        raise ValueError(f"{name}: expected signed int32/int64 array, got {arr.dtype}.")
+    if arr.dtype == np.dtype(np.int64) and arr.size > 0:
+        if int(arr.min()) < -(1 << 31) or int(arr.max()) > (1 << 31) - 1:
+            raise ValueError(f"{name}: integer entry out of int32 range.")
+    return np.ascontiguousarray(arr, dtype=np.int32)
+
+
 def derive_structured_v2_batch_py(
     sparse,
     numeric,
@@ -1383,11 +1550,23 @@ def derive_structured_v2_batch_py(
     reward_weights: tuple[float, float, float, float] = (1.5, 0.5, -0.5, -1.5),
 ):
     """Batched pure-Python reference implementation returning padded arrays."""
-    sp = np.asarray(sparse, dtype=np.int32)
-    nu = np.asarray(numeric, dtype=np.int32)
-    pr = np.asarray(progression, dtype=np.int32)
-    ca = np.asarray(candidates, dtype=np.int32)
+    sp = _checked_int32_numpy_py(sparse, "sparse")
+    nu = _checked_int32_numpy_py(numeric, "numeric")
+    pr = _checked_int32_numpy_py(progression, "progression")
+    ca = _checked_int32_numpy_py(candidates, "candidates")
     bsz = sp.shape[0]
+    if bsz == 0:
+        return {
+            "v2_tile_feats": np.empty((0, 34, TILE_FEATS_DIM), dtype=np.float32),
+            "v2_events": np.empty((0, 1, EVENT_BYTES), dtype=np.uint8),
+            "v2_event_len": np.empty((0,), dtype=np.int32),
+            "v2_global_feats": np.empty((0, GLOBAL_FEATS_DIM), dtype=np.float32),
+            "v2_player_feats": np.empty((0, 4, PLAYER_FEATS_DIM), dtype=np.float32),
+            "v2_cand_ids": np.empty((0, MAX_CANDIDATES), dtype=np.int32),
+            "v2_cand_mask": np.empty((0, MAX_CANDIDATES), dtype=bool),
+            "v2_cand_mode": np.empty((0, MAX_CANDIDATES), dtype=np.uint8),
+            "v2_cand_dyn": np.empty((0, MAX_CANDIDATES, CAND_DYN_DIM), dtype=np.float32),
+        }
 
     samples = [
         encode_structured_v2_sample_py(
@@ -1399,6 +1578,8 @@ def derive_structured_v2_batch_py(
     ]
     lmax = max(int(s["v2_event_len"]) for s in samples)
     events = np.zeros((bsz, lmax, EVENT_BYTES), dtype=np.uint8)
+    events[:, :, 1:3] = NULL_SOURCE_IDX
+    events[:, :, 3:6] = TILE37_NONE
     for i, s in enumerate(samples):
         le = int(s["v2_event_len"])
         events[i, :le] = s["v2_events"]

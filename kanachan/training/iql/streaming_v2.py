@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
+import torch.distributed as dist
 from tensordict import TensorDict
 from torch import Tensor
 
@@ -24,13 +25,23 @@ from kanachan.constants import (
     SEAT_INDEX,
     SEAT_OFFSET,
 )
-from kanachan.structured_v2 import OFFSETS_136, PAD_ACTION_ID, permute_structured_batch
+from kanachan.structured_v2 import (
+    DEFAULT_REWARD_WEIGHTS,
+    OFFSETS_136,
+    PAD_ACTION_ID,
+    permute_raw_four_fields,
+    permute_structured_batch,
+    validate_reward_weights,
+)
 from kanachan.training.core.dataset_fingerprint import (
     SOURCE_V3_RL_FORMAT_VERSION,
     combine_dataset_identity,
     compute_iql_preprocess_fingerprint,
     compute_reward_plugin_sha256,
     compute_source_data_fingerprint,
+    ddp_sync_local_call,
+    resolve_dataset_source_files,
+    resolve_dataset_source_with_manifest,
 )
 from kanachan.training.core.offline_rl.data_iterator import DataIterator
 from kanachan.training.core.ranking import scores_to_ranks
@@ -61,27 +72,103 @@ def _block_owner_perm(seed: int, block_idx: int, world_size: int) -> tuple[int, 
 
 
 def _resolve_rl_source_files(source: Path | Sequence[Path]) -> list[Path]:
-    if isinstance(source, (str, Path)):
-        p = Path(source)
-        if p.is_file():
-            return [p]
-        if p.is_dir():
-            files = sorted(
-                item
-                for item in p.iterdir()
-                if item.is_file() and (item.name.endswith(".tsv") or item.name.endswith(".tsv.gz"))
-            )
-            if not files:
-                raise FileNotFoundError(f"No .tsv/.tsv.gz files found in RL source directory {p}.")
-            return files
-        raise FileNotFoundError(f"RL source path does not exist: {p}")
-    files = [Path(p) for p in source]
-    if not files:
-        raise ValueError("Empty RL source file sequence.")
-    for f in files:
-        if not f.is_file():
-            raise FileNotFoundError(f"RL source file does not exist: {f}")
+    files, _ = resolve_dataset_source_files(source, kind="rl", split="train")
     return files
+
+
+def _extract_raw_seat(sparse_col: str, *, loc: str) -> int:
+    tokens = sparse_col.split(",")
+    if len(tokens) <= SEAT_INDEX:
+        raise RuntimeError(f"Malformed sparse column (too short for seat) at {loc}.")
+    try:
+        seat_val = int(tokens[SEAT_INDEX]) - SEAT_OFFSET
+    except ValueError as exc:
+        raise RuntimeError(f"Non-integer seat token in sparse column at {loc}.") from exc
+    if not 0 <= seat_val < 4:
+        raise RuntimeError(
+            f"Invalid observer seat {seat_val} (token={tokens[SEAT_INDEX]!r}) at {loc}."
+        )
+    return seat_val
+
+
+def _extract_raw_temporal_meta(
+    cols: list[str], *, loc: str
+) -> tuple[int, tuple[int, int, int], list[int], int, int]:
+    """Parse ``(seat, (chang, ju, ben), prog_tokens, left_tiles, is_own_turn)`` before rewrite."""
+    sp_toks = cols[1].split(",")
+    nu_toks = cols[2].split(",")
+    if len(sp_toks) < 10 or len(nu_toks) < 1:
+        raise RuntimeError(f"Malformed sparse/numeric header at {loc}.")
+    try:
+        seat_val = int(sp_toks[SEAT_INDEX]) - SEAT_OFFSET
+        chang = int(sp_toks[7]) - 75
+        ju = int(sp_toks[8]) - 78
+        left_tiles = int(sp_toks[9]) - 82
+        ben = int(nu_toks[0])
+        prog_tokens = [int(t) for t in cols[3].split(",") if t != ""]
+        cand_tokens = [int(t) for t in cols[4].split(",") if t != ""]
+    except ValueError as exc:
+        raise RuntimeError(f"Non-integer token in RL state columns at {loc}.") from exc
+    if not (0 <= seat_val < 4 and 0 <= chang < 3 and 0 <= ju < 4 and 0 <= left_tiles <= 69 and ben >= 0):
+        raise RuntimeError(
+            f"Invalid RL temporal header at {loc}: seat={seat_val}, round=({chang},{ju},{ben}), left={left_tiles}."
+        )
+    if not prog_tokens or not cand_tokens:
+        raise RuntimeError(f"Empty progression or candidates at {loc}.")
+    is_own_turn = 1 if any(0 <= c < 221 for c in cand_tokens) else 0
+    return seat_val, (chang, ju, ben), prog_tokens, left_tiles, is_own_turn
+
+
+def _validate_rl_source_prefix(
+    source_files: Sequence[Path],
+    *,
+    allow_all_terminal_stream: bool,
+    require_nonempty_uuid: bool,
+    max_scan_rows_per_file: int = 256,
+) -> None:
+    """Fast per-file prefix guard rejecting BC datasets or duplicated (uuid, seat) terminals early."""
+    for fpath in source_files:
+        scanned_rows = 0
+        non_terminal_rows = 0
+        seen_terminal_keys: set[tuple[str, int]] = set()
+        with _open_rl_text(fpath) as fp:
+            for line_no, raw_line in enumerate(fp, start=1):
+                if scanned_rows >= max_scan_rows_per_file:
+                    break
+                stripped = raw_line.rstrip("\r\n")
+                if not stripped:
+                    break
+                cols = stripped.split("\t")
+                if len(cols) not in (8, 10, 12):
+                    break
+                try:
+                    seat = _extract_raw_seat(cols[1], loc=f"{fpath}:{line_no}")
+                except RuntimeError:
+                    break
+                row_uuid = cols[0]
+                if require_nonempty_uuid and not row_uuid.strip():
+                    raise RuntimeError(
+                        f"Empty game UUID at {fpath}:{line_no} while require_nonempty_uuid=True."
+                    )
+                scanned_rows += 1
+                if len(cols) == 8:
+                    if row_uuid.strip():
+                        key = (row_uuid, seat)
+                        if key in seen_terminal_keys:
+                            raise RuntimeError(
+                                f"Duplicate terminal row for (uuid={row_uuid!r}, seat={seat}) "
+                                f"at {fpath}:{line_no} — likely a BC dataset passed to StreamingIQLDataset."
+                            )
+                        seen_terminal_keys.add(key)
+                else:
+                    non_terminal_rows += 1
+        if not allow_all_terminal_stream and scanned_rows >= 8 and non_terminal_rows == 0:
+            raise RuntimeError(
+                f"Prefix of {scanned_rows} rows in {fpath} contains only 8-column "
+                "terminal rows with zero 10/12-column RL transitions — likely a BC dataset passed "
+                "to StreamingIQLDataset. Pass allow_all_terminal_stream=True only for verified "
+                "all-single-step RL streams."
+            )
 
 
 def _open_rl_text(path: Path):
@@ -125,11 +212,30 @@ def _apply_suit_perm_transition(
     p_nxt = permute_structured_batch(nxt_dict, perm_idx)
 
     done_col = nxt["done"].bool()
+    sp_p, _, pr_p, _, _ = permute_raw_four_fields(
+        td["sparse"], td["numeric"], td["progression"], td["candidates"], perm_idx
+    )
+    nxt_sp = nxt["sparse"].clone()
+    nxt_pr = nxt["progression"].clone()
+    if bool((~done_col).any().item()):
+        act_idx = (~done_col).nonzero(as_tuple=False).squeeze(-1)
+        sub_sp, _, sub_pr, _, _ = permute_raw_four_fields(
+            nxt["sparse"][act_idx],
+            nxt["numeric"][act_idx],
+            nxt["progression"][act_idx],
+            nxt["candidates"][act_idx],
+            perm_idx,
+        )
+        nxt_sp[act_idx] = sub_sp
+        nxt_pr[act_idx] = sub_pr
+    nxt_cands = torch.where(
+        done_col.unsqueeze(-1), nxt["candidates"], p_nxt["v2_cand_ids"]
+    )
     nxt_out: dict[str, Tensor] = {
-        "sparse": nxt["sparse"],
+        "sparse": nxt_sp,
         "numeric": nxt["numeric"],
-        "progression": nxt["progression"],
-        "candidates": p_nxt["v2_cand_ids"],
+        "progression": nxt_pr,
+        "candidates": nxt_cands,
         "reward": nxt["reward"],
         "discount": nxt["discount"],
         "done": nxt["done"],
@@ -158,9 +264,9 @@ def _apply_suit_perm_transition(
             nxt_out[k] = nxt[k]
 
     out_map: dict[str, Any] = {
-        "sparse": td["sparse"],
+        "sparse": sp_p,
         "numeric": td["numeric"],
-        "progression": td["progression"],
+        "progression": pr_p,
         "candidates": p_cur["v2_cand_ids"],
         "action": p_cur["action"],
         "next": nxt_out,
@@ -276,7 +382,20 @@ class _CompactTransitionReservoir:
         if self.length <= 0:
             raise RuntimeError("Cannot sample from empty RL transition reservoir.")
         if self.length >= batch_size:
-            idx = torch.randperm(self.length, generator=rng)[:batch_size]
+            if batch_size * 4 < self.length:
+                # O(batch_size) exact uniform ordered sampling without replacement (sparse Fisher-Yates).
+                swaps: dict[int, int] = {}
+                picked: list[int] = []
+                n = self.length
+                for i in range(batch_size):
+                    j = int(torch.randint(i, n, (1,), generator=rng).item())
+                    val_j = swaps.get(j, j)
+                    val_i = swaps.get(i, i)
+                    picked.append(val_j)
+                    swaps[j] = val_i
+                idx = torch.tensor(picked, dtype=torch.long)
+            else:
+                idx = torch.randperm(self.length, generator=rng)[:batch_size]
         else:
             idx = torch.randint(0, self.length, (batch_size,), generator=rng)
         return {k: v[idx].clone() for k, v in self._bufs.items()}
@@ -346,10 +465,14 @@ class StreamingIQLDataset:
         suit_augmentation: bool = False,
         aug_seed: int = 1337,
         enable_early_shape_hint: bool = False,
+        reward_weights: tuple[float, float, float, float] | None = None,
         max_prefetch: int = 2,
         max_games: int | None = None,
         max_batches: int | None = None,
         schema_version: str | None = None,
+        allow_all_terminal_stream: bool = False,
+        require_nonempty_uuid: bool = False,
+        verify_source_per_rank: bool = False,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1.")
@@ -358,7 +481,14 @@ class StreamingIQLDataset:
         if max_prefetch < 0:
             raise ValueError("max_prefetch must be >= 0.")
 
-        self.source_files = _resolve_rl_source_files(source)
+        is_ddp = bool(
+            int(world_size) > 1 and dist.is_available() and dist.is_initialized()
+        )
+        self.source_files, manifest_entries = ddp_sync_local_call(
+            lambda: resolve_dataset_source_with_manifest(source, kind="rl", split="train"),
+            is_ddp=is_ddp,
+            phase="iql_resolve_source",
+        )
         self.batch_size = int(batch_size)
         self.reservoir_size = int(reservoir_size)
         self.warmup_transitions = (
@@ -383,10 +513,24 @@ class StreamingIQLDataset:
         self.max_games = max_games
         self.max_batches = max_batches
         self.schema_version = str(schema_version or SOURCE_V3_RL_FORMAT_VERSION)
+        self.allow_all_terminal_stream = bool(allow_all_terminal_stream)
+        self.require_nonempty_uuid = bool(require_nonempty_uuid)
+
+        ddp_sync_local_call(
+            lambda: _validate_rl_source_prefix(
+                self.source_files,
+                allow_all_terminal_stream=self.allow_all_terminal_stream,
+                require_nonempty_uuid=self.require_nonempty_uuid,
+            ),
+            is_ddp=is_ddp,
+            phase="iql_validate_prefix",
+        )
 
         self.grp: FrozenGRP | None = None
         if reward_fn is not None:
             self.reward_fn = reward_fn
+            if isinstance(reward_fn, FrozenGRPPBRSReward):
+                self.grp = reward_fn.frozen_grp
         elif self.reward_scheme == "grp_pbrs":
             grp_obj = load_frozen_grp(Path(grp), require_gate=True) if isinstance(grp, (str, Path)) else grp
             if not isinstance(grp_obj, FrozenGRP):
@@ -403,6 +547,34 @@ class StreamingIQLDataset:
                 grp=self.grp,
             )
 
+        if self.reward_scheme == "grp_pbrs" or isinstance(self.reward_fn, FrozenGRPPBRSReward):
+            if not math.isclose(float(self.discount_factor), 1.0, rel_tol=0.0, abs_tol=1e-9):
+                raise ValueError(
+                    "FrozenGRPPBRSReward requires discount_factor=1.0 for exact PBRS telescoping."
+                )
+
+        if reward_weights is not None:
+            self.reward_weights: tuple[float, float, float, float] = validate_reward_weights(
+                reward_weights
+            )
+            if self.grp is not None:
+                grp_rw = validate_reward_weights(self.grp.rank_payoffs)
+                rw_f32 = tuple(float(torch.tensor(x, dtype=torch.float32).item()) for x in self.reward_weights)
+                grp_f32 = tuple(float(torch.tensor(x, dtype=torch.float32).item()) for x in grp_rw)
+                if rw_f32 != grp_f32:
+                    raise ValueError(
+                        f"Explicit reward_weights={self.reward_weights} disagrees with "
+                        f"FrozenGRP rank_payoffs={grp_rw} (Fail-Closed)."
+                    )
+                self.reward_weights = grp_f32
+        elif self.grp is not None:
+            self.reward_weights = tuple(
+                float(torch.tensor(x, dtype=torch.float32).item())
+                for x in validate_reward_weights(self.grp.rank_payoffs)
+            )
+        else:
+            self.reward_weights = DEFAULT_REWARD_WEIGHTS
+
         reward_plugin_sha = (
             compute_reward_plugin_sha256(reward_fn, reward_plugin_path)
             if (reward_fn is not None or reward_plugin_path is not None)
@@ -412,6 +584,9 @@ class StreamingIQLDataset:
             self.source_files,
             source_format=self.schema_version,
             max_items=self.max_games,
+            shared_across_ranks=is_ddp,
+            verify_source_per_rank=bool(verify_source_per_rank),
+            expected_manifest_entries=manifest_entries,
         )
         self.preprocess_recipe_sha256 = compute_iql_preprocess_fingerprint(
             enable_early_shape_hint=self.enable_early_shape_hint,
@@ -431,6 +606,7 @@ class StreamingIQLDataset:
             suit_augmentation=self.suit_augmentation,
             aug_seed=self.aug_seed,
             schema_version=self.schema_version,
+            reward_weights=self.reward_weights,
         )
         self.data_sha256 = combine_dataset_identity(
             self.source_data_sha256, self.preprocess_recipe_sha256
@@ -459,6 +635,8 @@ class StreamingIQLDataset:
         self._line_in_file: int = 0
         self._fp: Any = None
         self._game_idx: int = 0
+        self._cur_game_uuid: str = ""
+        self._cur_game_term_mask: int = 0
         self._eof: bool = False
         self.pass_index: int = 0
         self.pass_transitions_seen: int = 0
@@ -472,6 +650,9 @@ class StreamingIQLDataset:
         self._stop_event: threading.Event | None = None
         self._worker: threading.Thread | None = None
         self._worker_error: BaseException | None = None
+        self._error_raised: bool = False
+        self._owned_games_in_pass: int = 0
+        self._rank_has_zero_games: bool = False
         self._last_batch: TensorDict | None = None
         self._cached_zero_ghost: TensorDict | None = None
 
@@ -505,8 +686,18 @@ class StreamingIQLDataset:
     def _read_next_owned_game(self) -> dict[str, Tensor] | None:
         """Stream lines cleanly across files until rank's next complete observer game ends."""
         cur_rows: list[tuple[Tensor, ...]] = []
+        non_owned_in_progress = False
+        cur_uuid: str | None = None
+        cur_seat: int | None = None
+        expected_next_raw: tuple[str, str, str, str] | None = None
+        prev_round_key: tuple[int, int, int] | None = None
+        prev_prog: list[int] | None = None
+        prev_left_tiles: int | None = None
+        prev_is_own: int | None = None
+        prev_was_eor: bool = False
         while not self._eof:
             if self.max_games is not None and self._game_idx >= int(self.max_games):
+                self._close_fp()
                 self._eof = True
                 break
             if not self._open_current_file():
@@ -516,22 +707,104 @@ class StreamingIQLDataset:
             line = self._fp.readline()
             if not line:
                 self._close_fp()
-                if cur_rows:
+                if cur_rows or non_owned_in_progress:
                     raise RuntimeError("Incomplete episode at the end of contiguous RL replay data.")
                 self._file_idx += 1
                 self._line_in_file = 0
                 continue
 
             self._line_in_file += 1
+            loc = f"{self.source_files[self._file_idx]}:{self._line_in_file}"
             stripped = line.rstrip("\r\n")
             if not stripped:
-                raise RuntimeError(f"Blank line at {self.source_files[self._file_idx]}:{self._line_in_file}.")
-            n_tabs = stripped.count("\t")
-            if n_tabs not in (7, 9, 11):
-                raise RuntimeError(
-                    f"Expected 8, 10, or 12 columns at {self.source_files[self._file_idx]}:{self._line_in_file}, got {n_tabs + 1}."
-                )
-            is_eog = n_tabs == 7
+                raise RuntimeError(f"Blank line at {loc}.")
+            cols = stripped.split("\t")
+            n_cols = len(cols)
+            if n_cols not in (8, 10, 12):
+                raise RuntimeError(f"Expected 8, 10, or 12 columns at {loc}, got {n_cols}.")
+
+            row_uuid = cols[0]
+            if self.require_nonempty_uuid and not row_uuid.strip():
+                raise RuntimeError(f"Empty game UUID at {loc} while require_nonempty_uuid=True.")
+            row_seat, round_key, prog_tokens, left_tiles, is_own = _extract_raw_temporal_meta(
+                cols, loc=loc
+            )
+
+            if cur_uuid is not None:
+                if row_uuid != cur_uuid:
+                    raise RuntimeError(
+                        f"RL trajectory UUID changed mid-episode at {loc}: {row_uuid!r} != {cur_uuid!r}."
+                    )
+                if row_seat != cur_seat:
+                    raise RuntimeError(
+                        f"RL trajectory crossed observer seats at {loc}: {row_seat} != {cur_seat}."
+                    )
+                if expected_next_raw is not None and tuple(cols[1:5]) != expected_next_raw:
+                    raise RuntimeError(
+                        f"RL transition discontinuity at {loc}: next-state features do not match current state."
+                    )
+                assert prev_round_key is not None and prev_prog is not None
+                assert prev_left_tiles is not None and prev_is_own is not None
+                if prev_was_eor:
+                    if round_key <= prev_round_key:
+                        raise RuntimeError(
+                            f"RL round_key did not advance across end-of-round at {loc}: "
+                            f"{prev_round_key} -> {round_key}."
+                        )
+                else:
+                    if round_key != prev_round_key:
+                        raise RuntimeError(
+                            f"RL round_key changed without end-of-round at {loc}: "
+                            f"{prev_round_key} -> {round_key}."
+                        )
+                    if len(prog_tokens) < len(prev_prog) or prog_tokens[: len(prev_prog)] != prev_prog:
+                        raise RuntimeError(
+                            f"RL intra-round progression is not a valid monotonic prefix at {loc}."
+                        )
+                    if len(prog_tokens) == len(prev_prog):
+                        if left_tiles > prev_left_tiles:
+                            raise RuntimeError(
+                                f"RL intra-round remaining wall tiles increased at {loc} "
+                                f"({prev_left_tiles} -> {left_tiles}); reversed RL dataset ordering detected. "
+                                "Run tools/repair_rl_ordering.py to fix."
+                            )
+                        if left_tiles == prev_left_tiles and is_own <= prev_is_own:
+                            raise RuntimeError(
+                                f"RL duplicate or reversed decision at identical progression and left_tiles at {loc}."
+                            )
+            else:
+                cur_uuid = row_uuid
+                cur_seat = row_seat
+
+            is_eog = n_cols == 8
+            if is_eog:
+                if row_uuid.strip():
+                    seat_bit = 1 << row_seat
+                    if row_uuid == self._cur_game_uuid:
+                        if (self._cur_game_term_mask & seat_bit) != 0:
+                            raise RuntimeError(
+                                f"Duplicate terminal trajectory for (uuid={row_uuid!r}, seat={row_seat}) at {loc}."
+                            )
+                        self._cur_game_term_mask |= seat_bit
+                    else:
+                        self._cur_game_uuid = row_uuid
+                        self._cur_game_term_mask = seat_bit
+                expected_next_raw = None
+                cur_uuid = None
+                cur_seat = None
+                prev_round_key = None
+                prev_prog = None
+                prev_left_tiles = None
+                prev_is_own = None
+                prev_was_eor = False
+            else:
+                expected_next_raw = (cols[6], cols[7], cols[8], cols[9])
+                prev_round_key = round_key
+                prev_prog = prog_tokens
+                prev_left_tiles = left_tiles
+                prev_is_own = is_own
+                prev_was_eor = n_cols == 12
+
             owned = self._game_owner_rank(self._game_idx) == self.rank
 
             if owned:
@@ -539,11 +812,16 @@ class StreamingIQLDataset:
                 cur_rows.append(row)
                 if is_eog:
                     self._game_idx += 1
+                    self._owned_games_in_pass += 1
                     return self._finalize_game(cur_rows)
-            elif is_eog:
-                self._game_idx += 1
+            else:
+                if is_eog:
+                    non_owned_in_progress = False
+                    self._game_idx += 1
+                else:
+                    non_owned_in_progress = True
 
-        if cur_rows:
+        if cur_rows or non_owned_in_progress:
             raise RuntimeError("Incomplete episode at EOF of RL replay stream.")
         return None
 
@@ -630,12 +908,16 @@ class StreamingIQLDataset:
             "file_idx": self._file_idx,
             "line_in_file": self._line_in_file,
             "game_idx": self._game_idx,
+            "cur_game_uuid": self._cur_game_uuid,
+            "cur_game_term_mask": self._cur_game_term_mask,
             "eof": self._eof,
             "pass_index": self.pass_index,
             "pass_transitions_seen": self.pass_transitions_seen,
             "pass_target_batches": self.pass_target_batches,
             "pass_batches_emitted": self.pass_batches_emitted,
             "total_batches_emitted": self.total_batches_emitted,
+            "owned_games_in_pass": self._owned_games_in_pass,
+            "rank_has_zero_games": self._rank_has_zero_games,
             "res_len": self._reservoir.length,
             "res_seen": self._reservoir.total_seen,
             "ingest_rng": self._ingest_rng.get_state().clone(),
@@ -664,6 +946,8 @@ class StreamingIQLDataset:
                     self.pass_target_batches = self.pass_transitions_seen // self.batch_size
                 else:
                     self.pass_target_batches = math.ceil(self.pass_transitions_seen / self.batch_size)
+                if self.pass_target_batches == 0:
+                    self._rank_has_zero_games = True
 
             if self._eof and self.pass_target_batches is not None:
                 if self.pass_batches_emitted >= self.pass_target_batches or self._reservoir.length == 0:
@@ -709,7 +993,9 @@ class StreamingIQLDataset:
             device=torch.device("cpu"),
         )
         td = attach_structured_v2_transition_features(
-            td, enable_early_shape_hint=self.enable_early_shape_hint
+            td,
+            enable_early_shape_hint=self.enable_early_shape_hint,
+            reward_weights=self.reward_weights,
         )
         perm_idx = int(raw["perm_idx"].item()) if "perm_idx" in raw else 0
         if perm_idx != 0:
@@ -725,12 +1011,16 @@ class StreamingIQLDataset:
         self._file_idx = int(snap["file_idx"])
         self._line_in_file = int(snap["line_in_file"])
         self._game_idx = int(snap["game_idx"])
+        self._cur_game_uuid = str(snap.get("cur_game_uuid", ""))
+        self._cur_game_term_mask = int(snap.get("cur_game_term_mask", 0))
         self._eof = bool(snap["eof"])
         self.pass_index = int(snap["pass_index"])
         self.pass_transitions_seen = int(snap["pass_transitions_seen"])
         self.pass_target_batches = snap["pass_target_batches"]
         self.pass_batches_emitted = int(snap["pass_batches_emitted"])
         self.total_batches_emitted = int(snap["total_batches_emitted"])
+        self._owned_games_in_pass = int(snap.get("owned_games_in_pass", 0))
+        self._rank_has_zero_games = bool(snap.get("rank_has_zero_games", False))
         self._ingest_rng.set_state(snap["ingest_rng"])
         self._sample_rng.set_state(snap["sample_rng"])
         self._aug_rng.set_state(snap["aug_rng"])
@@ -742,10 +1032,11 @@ class StreamingIQLDataset:
         raise_worker_error: bool = True,
     ) -> None:
         if self._worker is None:
-            if raise_worker_error:
+            if raise_worker_error and not self._error_raised:
                 with self._lock:
                     err = self._worker_error
                 if err is not None:
+                    self._error_raised = True
                     raise err
             return
         assert self._stop_event is not None and self._prefetch_queue is not None
@@ -784,10 +1075,11 @@ class StreamingIQLDataset:
         self._worker = None
         self._prefetch_queue = None
         self._stop_event = None
-        if raise_worker_error:
+        if raise_worker_error and not self._error_raised:
             with self._lock:
                 err = self._worker_error
             if err is not None:
+                self._error_raised = True
                 raise err
 
     def _ensure_prefetcher_started(self) -> None:
@@ -847,7 +1139,9 @@ class StreamingIQLDataset:
         if self.max_prefetch > 0:
             with self._lock:
                 err = self._worker_error
-            if err is not None:
+            if err is not None and (self._error_raised or self._prefetch_queue is None):
+                self._stop_prefetcher(rollback_queued=False, raise_worker_error=False)
+                self._error_raised = True
                 raise err
             self._ensure_prefetcher_started()
             assert self._prefetch_queue is not None
@@ -860,7 +1154,8 @@ class StreamingIQLDataset:
                     with self._lock:
                         if self._worker_error is None:
                             self._worker_error = item[1]
-                    self._stop_prefetcher(rollback_queued=False, raise_worker_error=True)
+                    self._stop_prefetcher(rollback_queued=False, raise_worker_error=False)
+                    self._error_raised = True
                     raise item[1]
                 td = item[1]
                 self._last_batch = td
@@ -947,12 +1242,16 @@ class StreamingIQLDataset:
                 "file_idx": self._file_idx,
                 "line_in_file": self._line_in_file,
                 "game_idx": self._game_idx,
+                "cur_game_uuid": self._cur_game_uuid,
+                "cur_game_term_mask": self._cur_game_term_mask,
                 "eof": self._eof,
                 "pass_index": self.pass_index,
                 "pass_transitions_seen": self.pass_transitions_seen,
                 "pass_target_batches": self.pass_target_batches,
                 "pass_batches_emitted": self.pass_batches_emitted,
                 "total_batches_emitted": self.total_batches_emitted,
+                "owned_games_in_pass": self._owned_games_in_pass,
+                "rank_has_zero_games": self._rank_has_zero_games,
                 "ingest_rng": self._ingest_rng.get_state().clone(),
                 "sample_rng": self._sample_rng.get_state().clone(),
                 "aug_rng": self._aug_rng.get_state().clone(),
@@ -963,6 +1262,7 @@ class StreamingIQLDataset:
         self._stop_prefetcher(rollback_queued=False, raise_worker_error=False)
         with self._lock:
             self._worker_error = None
+            self._error_raised = False
             if state.get("format") != "kanachan_iql_stream_v2":
                 raise ValueError("Invalid StreamingIQLDataset checkpoint state format (expected v2).")
             if state.get("source_data_sha256") != self.source_data_sha256:
@@ -983,12 +1283,16 @@ class StreamingIQLDataset:
             self._file_idx = int(state["file_idx"])
             self._line_in_file = int(state["line_in_file"])
             self._game_idx = int(state["game_idx"])
+            self._cur_game_uuid = str(state.get("cur_game_uuid", ""))
+            self._cur_game_term_mask = int(state.get("cur_game_term_mask", 0))
             self._eof = bool(state["eof"])
             self.pass_index = int(state["pass_index"])
             self.pass_transitions_seen = int(state["pass_transitions_seen"])
             self.pass_target_batches = state["pass_target_batches"]
             self.pass_batches_emitted = int(state["pass_batches_emitted"])
             self.total_batches_emitted = int(state["total_batches_emitted"])
+            self._owned_games_in_pass = int(state.get("owned_games_in_pass", 0))
+            self._rank_has_zero_games = bool(state.get("rank_has_zero_games", False))
             self._ingest_rng.set_state(state["ingest_rng"].cpu())
             self._sample_rng.set_state(state["sample_rng"].cpu())
             self._aug_rng.set_state(state["aug_rng"].cpu())
@@ -999,14 +1303,22 @@ class StreamingIQLDataset:
         self._stop_prefetcher(rollback_queued=False, raise_worker_error=False)
         with self._lock:
             self._worker_error = None
+            self._error_raised = False
             self._close_fp()
             self._file_idx = 0
             self._line_in_file = 0
             self._game_idx = 0
-            self._eof = False
+            self._cur_game_uuid = ""
+            self._cur_game_term_mask = 0
+            self._owned_games_in_pass = 0
+            if self._rank_has_zero_games:
+                self._eof = True
+                self.pass_target_batches = 0
+            else:
+                self._eof = False
+                self.pass_target_batches = None
             self.pass_index += 1
             self.pass_transitions_seen = 0
-            self.pass_target_batches = None
             self.pass_batches_emitted = 0
 
     def close(self) -> None:

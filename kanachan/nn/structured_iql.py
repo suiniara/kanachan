@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import math
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -23,8 +24,13 @@ from kanachan.nn.structured_dual_decoder import (
     StructuredDualDecoder,
     StructuredStateHead,
     _init_linear,
+    structured_v2_schema,
 )
-from kanachan.structured_v2 import PAD_ACTION_ID
+from kanachan.structured_v2 import (
+    DEFAULT_REWARD_WEIGHTS,
+    PAD_ACTION_ID,
+    validate_reward_weights,
+)
 from kanachan.training.core.ranking import scores_to_ranks
 from kanachan.training.online.state import atomic_save
 
@@ -349,8 +355,10 @@ def quantile_cql_loss(
         if not math.isfinite(alpha_f) or alpha_f < 0.0:
             raise ValueError(f"alpha must be finite and non-negative, got {alpha_f}.")
         temp_f = float(temperature)
-        if not math.isfinite(temp_f) or temp_f <= 0.0:
-            raise ValueError(f"temperature must be finite and positive, got {temp_f}.")
+        if not math.isfinite(temp_f) or temp_f < 1e-6:
+            raise ValueError(
+                f"temperature must be finite and >= 1e-6 for FP32 numerical stability, got {temp_f}."
+            )
         if kappa_f > 0.0:
             huber_norm = torch.where(
                 abs_d <= kappa_f,
@@ -385,9 +393,11 @@ def quantile_cql_loss(
         q_mean = q_f.mean(dim=-1)  # [B, 32]
         masked_q = q_mean.masked_fill(~cand_mask, -torch.inf)
         q_sa = q_mean[b_idx, act_l]
+        max_q = masked_q.max(dim=-1, keepdim=True).values.detach()
+        scaled_q = (masked_q - max_q) / temp_f
         cql_gap = (
-            temp_f * torch.logsumexp(masked_q / temp_f, dim=-1) - q_sa
-        )
+            max_q.squeeze(-1) + temp_f * torch.logsumexp(scaled_q, dim=-1)
+        ) - q_sa
         has_choice = cand_mask.sum(dim=-1) >= 2
         choice_w = has_choice.float() * row_w
         cql_num = (cql_gap * choice_w).sum()
@@ -508,6 +518,7 @@ class JointStructuredIQLModule(nn.Module):
         cand_self_attn: bool = True,
         head_type: str | None = None,
         enable_early_shape_hint: bool = False,
+        reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
         rope_base: float = 10000.0,
         checkpointing: bool = False,
         final_rank: bool = False,
@@ -541,6 +552,7 @@ class JointStructuredIQLModule(nn.Module):
             cand_self_attn=cand_self_attn,
             head_type=head_type,
             enable_early_shape_hint=enable_early_shape_hint,
+            reward_weights=reward_weights,
             rope_base=rope_base,
             checkpointing=checkpointing,
             device=device,
@@ -589,7 +601,12 @@ class JointStructuredIQLModule(nn.Module):
         self.awr_max_weight = float(awr_max_weight)
         self.kl_coef = float(kl_coef)
         self.quantile_cql_alpha = float(quantile_cql_alpha)
-        self.cql_temperature = float(cql_temperature)
+        cql_temp_f = float(cql_temperature)
+        if not math.isfinite(cql_temp_f) or cql_temp_f < 1e-6:
+            raise ValueError(
+                f"cql_temperature must be finite and >= 1e-6 for FP32 numerical stability, got {cql_temp_f}."
+            )
+        self.cql_temperature = cql_temp_f
         self.target_ema_tau = float(target_ema_tau)
         self.final_rank_weight: float = 0.0
         self.freeze_decoder1: bool = False
@@ -611,10 +628,14 @@ class JointStructuredIQLModule(nn.Module):
         *,
         device: torch.device | None = None,
         dtype: torch.dtype | None = None,
+        reward_weights: Sequence[float] | None = None,
     ) -> None:
         ref = next(self.backbone.parameters())
         dev = device if device is not None else ref.device
         dt = dtype if dtype is not None else ref.dtype
+        anchor_rw = validate_reward_weights(
+            reward_weights if reward_weights is not None else self.backbone.reward_weights
+        )
         self.bc_anchor_backbone = StructuredDualDecoder(
             preset=self.backbone.preset,
             dimension=self.backbone.dimension,
@@ -626,6 +647,7 @@ class JointStructuredIQLModule(nn.Module):
             cand_self_attn=self.backbone.cand_self_attn,
             head_type=self.backbone.head_type,
             enable_early_shape_hint=self.backbone.enable_early_shape_hint,
+            reward_weights=anchor_rw,
             rope_base=self.backbone.rope_base,
             checkpointing=False,
             device=dev,
@@ -673,18 +695,40 @@ class JointStructuredIQLModule(nn.Module):
             raise ValueError("Structured V2 BC and IQL policy head configurations differ.")
         ref = next(self.backbone.parameters())
         self.backbone.load_state_dict(
-            {k: v.to(device=ref.device, dtype=ref.dtype) for k, v in bc_backbone.state_dict().items()},
+            {
+                k: (
+                    v.to(device=ref.device, dtype=ref.dtype)
+                    if v.is_floating_point()
+                    else v.to(device=ref.device)
+                )
+                for k, v in bc_backbone.state_dict().items()
+            },
             strict=True,
         )
         p_ref = next(self.policy_head.parameters())
         self.policy_head.load_state_dict(
-            {k: v.to(device=p_ref.device, dtype=p_ref.dtype) for k, v in bc_policy_head.state_dict().items()},
+            {
+                k: (
+                    v.to(device=p_ref.device, dtype=p_ref.dtype)
+                    if v.is_floating_point()
+                    else v.to(device=p_ref.device)
+                )
+                for k, v in bc_policy_head.state_dict().items()
+            },
             strict=True,
         )
         self.value_head.zero_output()
         if keep_bc_anchor or self.kl_coef > 0.0:
             if self.bc_anchor_backbone is None or self.bc_anchor_head is None:
-                self._instantiate_bc_anchor(device=ref.device, dtype=ref.dtype)
+                self._instantiate_bc_anchor(
+                    device=ref.device,
+                    dtype=ref.dtype,
+                    reward_weights=bc_backbone.reward_weights,
+                )
+            else:
+                self.bc_anchor_backbone.reward_weights = validate_reward_weights(
+                    bc_backbone.reward_weights
+                )
             assert self.bc_anchor_backbone is not None and self.bc_anchor_head is not None
             self.bc_anchor_backbone.load_state_dict(self.backbone.state_dict(), strict=True)
             self.bc_anchor_head.load_state_dict(self.policy_head.state_dict(), strict=True)
@@ -709,6 +753,8 @@ class JointStructuredIQLModule(nn.Module):
         self.final_rank_weight = float(final_rank_weight)
 
         tile_ids = {id(p) for p in self.backbone.tile_emb.parameters()}
+        for p in self.backbone.parameters():
+            p.requires_grad_(True)
         for p in self.backbone.decoder1.parameters():
             if id(p) in tile_ids:
                 continue
@@ -725,35 +771,7 @@ class JointStructuredIQLModule(nn.Module):
 
     def static_inactive_param_ids(self) -> set[int]:
         """Return parameter IDs statically bypassed by preset architecture flags."""
-        inactive: set[int] = set()
-        bb = self.backbone
-        if bb.head_type == "flat546":
-            inactive.update(
-                {
-                    id(bb.decoder2.null_tile_emb),
-                    id(bb.decoder2.null_source_emb),
-                    id(bb.decoder2.action_type_emb.weight),
-                }
-            )
-        if bb.n_d1_layers == 0:
-            shared_d2_tile_ids = {
-                id(p)
-                for p in (
-                    *bb.tile_emb.suit_emb.parameters(),
-                    *bb.tile_emb.rank_emb.parameters(),
-                )
-            }
-            active_d1_ids = (
-                {id(p) for p in bb.decoder1.disabled_d1_mem.parameters()}
-                if bb.decoder1.disabled_d1_mem is not None
-                else set()
-            )
-            inactive.add(id(bb.tile_emb.red5_emb.weight))
-            for param in bb.decoder1.parameters():
-                pid = id(param)
-                if pid not in active_d1_ids and pid not in shared_d2_tile_ids:
-                    inactive.add(pid)
-        return inactive
+        return self.backbone.static_inactive_param_ids(use_d1_seq=False)
 
     def parameter_groups(
         self,
@@ -763,6 +781,14 @@ class JointStructuredIQLModule(nn.Module):
         decoder1_lr_scale: float = 0.25,
     ) -> list[dict[str, Any]]:
         """Split AdamW groups with _no_weight_decay_param_ids and decoder1_lr_scale."""
+        if not math.isfinite(float(base_lr)) or float(base_lr) < 0.0:
+            raise ValueError(f"base_lr must be finite and non-negative, got {base_lr}.")
+        if not math.isfinite(float(weight_decay)) or float(weight_decay) < 0.0:
+            raise ValueError(f"weight_decay must be finite and non-negative, got {weight_decay}.")
+        if not math.isfinite(float(decoder1_lr_scale)) or float(decoder1_lr_scale) < 0.0:
+            raise ValueError(
+                f"decoder1_lr_scale must be finite and non-negative, got {decoder1_lr_scale}."
+            )
         no_decay: set[int] = {
             id(p)
             for layer in self.modules()
@@ -826,15 +852,15 @@ class JointStructuredIQLModule(nn.Module):
                 return
             for src, tgt in self._target_pairs():
                 for ps, pt in zip(src.parameters(), tgt.parameters(), strict=True):
-                    pt.data.mul_(1.0 - t).add_(ps.data, alpha=t)
+                    pt.mul_(1.0 - t).add_(ps, alpha=t)
             return
 
         valid_b = valid.detach().bool()
         for src, tgt in self._target_pairs():
             for ps, pt in zip(src.parameters(), tgt.parameters(), strict=True):
                 vb = valid_b.to(device=pt.device)
-                updated = pt.data * (1.0 - t) + ps.data * t
-                pt.data.copy_(torch.where(vb, updated, pt.data))
+                updated = pt * (1.0 - t) + ps * t
+                pt.copy_(torch.where(vb, updated, pt))
 
     @torch.no_grad()
     def sync_targets_ddp(self) -> None:
@@ -858,14 +884,25 @@ class JointStructuredIQLModule(nn.Module):
         return_metric_stats: bool = False,
     ) -> dict[str, Tensor]:
         device = next(self.parameters()).device
-        is_amp = (
-            amp_dtype is not None
-            and device.type == "cuda"
-            and amp_dtype != self.policy_head.mlp[0].weight.dtype
-            if self.policy_head.mlp is not None
-            else (amp_dtype is not None and device.type == "cuda")
+        wt_dtype = next(self.policy_head.parameters()).dtype
+        outer_amp = torch.is_autocast_enabled(device.type)
+        outer_amp_dtype = torch.get_autocast_dtype(device.type) if outer_amp else None
+        eff_amp_dtype = amp_dtype if amp_dtype is not None else outer_amp_dtype
+        eff_amp_enabled = (
+            eff_amp_dtype in (torch.float16, torch.bfloat16)
+            and eff_amp_dtype != wt_dtype
+            and (
+                device.type == "cuda"
+                or (outer_amp and (amp_dtype is None or amp_dtype == outer_amp_dtype))
+            )
         )
-        encode, cands = _encode_current_from_batch(self.backbone, batch)
+        with torch.autocast(
+            device_type=device.type,
+            dtype=eff_amp_dtype if eff_amp_enabled else None,
+            enabled=bool(eff_amp_enabled),
+            cache_enabled=False,
+        ):
+            encode, cands = _encode_current_from_batch(self.backbone, batch)
         action = batch["action"].long()
         nxt = batch["next"]
         done = nxt["done"].bool()
@@ -890,7 +927,6 @@ class JointStructuredIQLModule(nn.Module):
         # No-grad target Q, next-state V(s_{t+1}), and QR-DQN target distribution (zero GPU sync).
         with torch.no_grad(), torch.autocast(
             device_type=encode.device.type,
-            dtype=amp_dtype or torch.float32,
             enabled=False,
             cache_enabled=False,
         ):
@@ -906,8 +942,8 @@ class JointStructuredIQLModule(nn.Module):
             if need_next:
                 with torch.autocast(
                     device_type=encode.device.type,
-                    dtype=amp_dtype or torch.float32,
-                    enabled=bool(is_amp),
+                    dtype=eff_amp_dtype if eff_amp_enabled else None,
+                    enabled=bool(eff_amp_enabled),
                     cache_enabled=False,
                 ):
                     next_enc, next_cands = _encode_next_states_zero_sync(
@@ -950,13 +986,33 @@ class JointStructuredIQLModule(nn.Module):
                 and self.bc_anchor_backbone is not None
                 and self.bc_anchor_head is not None
             ):
+                anchor_batch: Any = batch
+                if (
+                    "v2_global_feats" in batch
+                    and self.bc_anchor_backbone.reward_weights != self.backbone.reward_weights
+                ):
+                    gf_orig = batch["v2_global_feats"]
+                    gf_anchor = gf_orig.clone()
+                    rw_t = torch.tensor(
+                        self.bc_anchor_backbone.reward_weights,
+                        device=gf_anchor.device,
+                        dtype=gf_anchor.dtype,
+                    )
+                    gf_anchor[..., 44:48] = rw_t
+                    anchor_batch = {
+                        k: (gf_anchor if k == "v2_global_feats" else batch[k])
+                        for k in V2_OBS_KEYS
+                        if k in batch
+                    }
+                    if "candidates" in batch:
+                        anchor_batch["candidates"] = batch["candidates"]
                 with torch.autocast(
                     device_type=encode.device.type,
-                    dtype=amp_dtype or torch.float32,
-                    enabled=bool(is_amp),
+                    dtype=eff_amp_dtype if eff_amp_enabled else None,
+                    enabled=bool(eff_amp_enabled),
                     cache_enabled=False,
                 ):
-                    bc_enc, _ = _encode_current_from_batch(self.bc_anchor_backbone, batch)
+                    bc_enc, _ = _encode_current_from_batch(self.bc_anchor_backbone, anchor_batch)
                 bc_logits = self.bc_anchor_head(cands, bc_enc).float()
                 cm_bc = cands < NUM_TYPES_OF_ACTIONS
                 bc_lp = F.log_softmax(bc_logits.masked_fill(~cm_bc, -torch.inf), dim=-1)
@@ -1185,9 +1241,13 @@ class JointStructuredIQLModule(nn.Module):
                                 "cand_self_attn": self.backbone.cand_self_attn,
                                 "head_type": self.backbone.head_type,
                                 "enable_early_shape_hint": self.backbone.enable_early_shape_hint,
+                                "reward_weights": tuple(
+                                    float(x) for x in self.backbone.reward_weights
+                                ),
                                 "include_room_level": False,
                                 "rope_base": self.backbone.rope_base,
                                 "checkpointing": False,
+                                "schema": structured_v2_schema(),
                                 "device": torch.device("cpu"),
                                 "dtype": save_dtype,
                             },

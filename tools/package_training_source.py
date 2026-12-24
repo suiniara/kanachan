@@ -17,6 +17,8 @@ REQUIRED = (
     "kanachan/training/iql/decision-decoder.md",
     "examples/training/iql-placement-reward.py",
     "tools/verify_mc_cql.py",
+    "tools/repair_rl_ordering.py",
+    "bin/annotation/rl/rl.py",
     "kanachan/candidate_features.py",
     "kanachan/structured_v2.py",
     "kanachan/structured_v2_ref.py",

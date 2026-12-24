@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import logging
 import math
+import uuid
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any, Sequence
@@ -29,6 +31,11 @@ from kanachan.structured_v2 import (
     PLAYER_FEATS_DIM,
     TILE_FEATS_DIM,
     derive_structured_v2_batch,
+    validate_reward_weights,
+)
+from kanachan.training.core.dataset_fingerprint import (
+    ddp_sync_local_call,
+    sha256_file_bytes,
 )
 from kanachan.training.core.optimizers import (
     OptimizerCoverageError,
@@ -48,6 +55,7 @@ def derive_next_structured_v2_batch(
     done: Tensor,
     *,
     enable_early_shape_hint: bool = False,
+    reward_weights: tuple[float, float, float, float] = (1.5, 0.5, -0.5, -1.5),
 ) -> dict[str, Tensor]:
     """Precompute CPU ``v2_*`` features for RL ``next`` observations safely across terminal rows."""
     done_cpu = done.detach().to(device="cpu", dtype=torch.bool)
@@ -65,6 +73,7 @@ def derive_next_structured_v2_batch(
             next_obs["progression"][active_idx],
             next_obs["candidates"][active_idx],
             enable_early_shape_hint=enable_early_shape_hint,
+            reward_weights=reward_weights,
             include_room_level=False,
         )
         lmax = max(1, int(sub_feats["v2_events"].shape[1]))
@@ -94,6 +103,7 @@ def attach_structured_v2_transition_features(
     batch: TensorDict,
     *,
     enable_early_shape_hint: bool = False,
+    reward_weights: tuple[float, float, float, float] = (1.5, 0.5, -0.5, -1.5),
 ) -> TensorDict:
     """Attach CPU-precomputed ``v2_*`` features to both ``batch`` and ``batch['next']``."""
     out = batch.clone(recurse=False)
@@ -104,6 +114,7 @@ def attach_structured_v2_transition_features(
             out["progression"],
             out["candidates"],
             enable_early_shape_hint=enable_early_shape_hint,
+            reward_weights=reward_weights,
             include_room_level=False,
         )
         for key, val in cur_feats.items():
@@ -113,7 +124,9 @@ def attach_structured_v2_transition_features(
             out["next"],
             out["next", "done"],
             enable_early_shape_hint=enable_early_shape_hint,
+            reward_weights=reward_weights,
         )
+        out["next"] = out["next"].clone(recurse=False)
         for key, val in nxt_feats.items():
             out["next", key] = val
     return out
@@ -152,6 +165,8 @@ def build_joint_iql_recipe(
         iql_cfg["cql_temperature"] = float(module.cql_temperature)
     if module.backbone.head_type == "flat546":
         iql_cfg["q_head_mode"] = "flat546_global"
+    if module.bc_anchor_backbone is not None:
+        iql_cfg["bc_anchor_reward_weights"] = list(module.bc_anchor_backbone.reward_weights)
     recipe_obj: dict[str, Any] = {
         "format_version": 2,
         "architecture": ARCHITECTURE_ID,
@@ -168,6 +183,7 @@ def build_joint_iql_recipe(
             "cand_self_attn": module.backbone.cand_self_attn,
             "head_type": module.backbone.head_type,
             "enable_early_shape_hint": module.backbone.enable_early_shape_hint,
+            "reward_weights": list(module.backbone.reward_weights),
             "include_room_level": False,
             "rope_base": module.backbone.rope_base,
         },
@@ -192,6 +208,7 @@ def build_joint_iql_optimizer(
     *,
     base_lr: float,
     weight_decay: float,
+    eps: float = 1e-8,
     decoder1_lr_scale: float = 0.25,
     device: torch.device | None = None,
     fused: bool | None = None,
@@ -204,7 +221,7 @@ def build_joint_iql_optimizer(
         weight_decay=weight_decay,
         decoder1_lr_scale=decoder1_lr_scale,
     )
-    opt = torch.optim.AdamW(groups, fused=use_fused)
+    opt = torch.optim.AdamW(groups, eps=float(eps), fused=use_fused)
     validate_optimizer_parameter_coverage(
         module,
         opt,
@@ -226,8 +243,10 @@ def save_joint_iql_checkpoint(
     grad_scaler: GradScaler | None = None,
     numerical_stats: dict[str, int] | None = None,
     stream_state: Any | None = None,
+    export_actor: bool = True,
+    shard_stream_states: bool | None = None,
 ) -> Path:
-    """Rank-0 exclusive checkpoint/actor write with per-rank RNG/stream gather and error broadcast."""
+    """Rank-0 exclusive checkpoint/actor write with sharded per-rank stream state and error sync."""
     raw = module.module if isinstance(module, DistributedDataParallel) else module
     assert isinstance(raw, JointStructuredIQLModule)
     is_dist = dist.is_available() and dist.is_initialized()
@@ -237,23 +256,131 @@ def save_joint_iql_checkpoint(
     if is_dist and world_size > 1:
         consolidate_optimizer_state(optimizer)
 
-    local_rng = capture_rng()
+    ckpt_device = next(raw.parameters()).device
+    local_rng = capture_rng(include_cuda=(ckpt_device.type == "cuda"))
     if is_dist:
         rng_by_rank: list[Any] = [None] * world_size
-        stream_by_rank: list[Any] = [None] * world_size
         dist.all_gather_object(rng_by_rank, local_rng)
-        dist.all_gather_object(stream_by_rank, stream_state)
     else:
         rng_by_rank = [local_rng]
-        stream_by_rank = [stream_state]
 
-    ckpt_path = ckpt_dir / f"joint-iql-{step}.pt"
-    actor_path = ckpt_dir / f"model.{step}.kanachan"
+    local_has_stream = stream_state is not None
+    local_res_size = (
+        int(stream_state.get("reservoir_size", 0))
+        if isinstance(stream_state, dict)
+        else 0
+    )
+    use_sharded = bool(
+        local_has_stream
+        and (
+            shard_stream_states is True
+            or (
+                shard_stream_states is None
+                and (world_size > 1 or local_res_size >= 8192)
+            )
+        )
+    )
+    if is_dist and world_size > 1:
+        mode_flags: list[Any] = [None] * world_size
+        dist.all_gather_object(mode_flags, (local_has_stream, use_sharded, shard_stream_states is False))
+        any_stream = any(bool(m[0]) for m in mode_flags)
+        all_stream = all(bool(m[0]) for m in mode_flags)
+        if any_stream and not all_stream:
+            raise RuntimeError("Inconsistent streaming state presence across DDP ranks during checkpoint save.")
+        if any_stream and any(bool(m[2]) for m in mode_flags):
+            raise ValueError(
+                "Multi-rank DDP streaming IQL checkpoints require sharded per-rank stream states; "
+                "shard_stream_states=False is not supported for world_size > 1."
+            )
+        use_sharded = any(bool(m[1]) for m in mode_flags)
+        if any_stream and not use_sharded:
+            raise ValueError(
+                "Multi-rank DDP streaming IQL checkpoints require sharded per-rank stream states."
+            )
+    else:
+        any_stream = local_has_stream
+
+    gen_id = uuid.uuid4().hex[:12]
+    if is_dist and world_size > 1:
+        sync_dir_gen: list[Any] = [
+            str(Path(ckpt_dir).resolve()) if rank == 0 else "",
+            gen_id if rank == 0 else "",
+        ]
+        dist.broadcast_object_list(sync_dir_gen, src=0)
+        target_ckpt_dir = Path(sync_dir_gen[0])
+        gen_id = str(sync_dir_gen[1])
+    else:
+        target_ckpt_dir = Path(ckpt_dir)
+
+    stream_by_rank: list[Any] | None = None
+    stream_shards: list[dict[str, Any]] | None = None
+    written_shard_path: Path | None = None
+    if any_stream:
+        if use_sharded:
+            shard_name = f"joint-iql-{step}.{gen_id}.stream.rank{rank}.pt"
+            shard_path = target_ckpt_dir / shard_name
+
+            def _write_local_shard() -> dict[str, Any]:
+                target_ckpt_dir.mkdir(parents=True, exist_ok=True)
+                shard_payload = {
+                    "format": "kanachan_iql_stream_shard_v1",
+                    "step": int(step),
+                    "generation": gen_id,
+                    "rank": int(rank),
+                    "world_size": int(world_size),
+                    "stream_state": stream_state,
+                }
+                atomic_save(shard_path, shard_payload)
+                sz, digest = sha256_file_bytes(shard_path)
+                return {
+                    "rank": int(rank),
+                    "generation": gen_id,
+                    "filename": shard_name,
+                    "bytes": int(sz),
+                    "sha256": str(digest),
+                }
+
+            try:
+                local_meta = ddp_sync_local_call(
+                    _write_local_shard,
+                    is_ddp=(is_dist and world_size > 1),
+                    phase="iql_save_stream_shard",
+                )
+                written_shard_path = shard_path
+            except BaseException:
+                shard_path.unlink(missing_ok=True)
+                raise
+            if is_dist and world_size > 1:
+                gathered_meta: list[Any] = [None] * world_size
+                dist.all_gather_object(gathered_meta, local_meta)
+                stream_shards = [dict(m) for m in gathered_meta]
+            else:
+                stream_shards = [dict(local_meta)]
+        else:
+            stream_by_rank = [stream_state]
+
+    ckpt_path = target_ckpt_dir / f"joint-iql-{step}.pt"
+    actor_path = target_ckpt_dir / f"model.{step}.kanachan"
     err_holder: list[str | None] = [None]
+    committed_main = False
 
     if rank == 0:
         try:
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
+            target_ckpt_dir.mkdir(parents=True, exist_ok=True)
+            if stream_shards is not None:
+                for m in stream_shards:
+                    sp = target_ckpt_dir / str(m["filename"])
+                    if not sp.is_file():
+                        raise FileNotFoundError(
+                            f"Stream checkpoint shard written by rank {m['rank']} is not visible to rank 0 at {sp}; "
+                            "multi-rank sharded IQL checkpoints require a shared filesystem directory."
+                        )
+                    actual_sz = sp.stat().st_size
+                    if actual_sz != int(m["bytes"]):
+                        raise RuntimeError(
+                            f"Stream checkpoint shard size mismatch on rank 0 for {sp}: "
+                            f"expected {m['bytes']}, observed {actual_sz}."
+                        )
             stats_clean = {str(k): int(v) for k, v in (numerical_stats or {}).items()}
             payload = {
                 "step": int(step),
@@ -269,21 +396,72 @@ def save_joint_iql_checkpoint(
                 else None,
                 "rng": rng_by_rank[0],
                 "rng_by_rank": rng_by_rank,
-                "stream_state_by_rank": stream_by_rank
-                if any(s is not None for s in stream_by_rank)
-                else None,
+                "stream_state_by_rank": stream_by_rank,
+                "stream_state_shards": stream_shards,
             }
+            prev_shard_names: set[str] = set()
+            if stream_shards is not None and ckpt_path.is_file():
+                try:
+                    prev_payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
+                    if isinstance(prev_payload, dict) and isinstance(prev_payload.get("stream_state_shards"), list):
+                        for prev_m in prev_payload["stream_state_shards"]:
+                            if isinstance(prev_m, dict) and isinstance(prev_m.get("filename"), str):
+                                fn = prev_m["filename"]
+                                if fn and Path(fn).name == fn:
+                                    prev_shard_names.add(fn)
+                    del prev_payload
+                except Exception:  # noqa: BLE001
+                    prev_shard_names.clear()
             atomic_save(ckpt_path, payload)
-            raw.dump_actor(actor_path)
+            committed_main = True
+            if stream_shards is not None and prev_shard_names:
+                keep_names = {str(m["filename"]) for m in stream_shards}
+                for old_name in prev_shard_names - keep_names:
+                    try:
+                        (target_ckpt_dir / old_name).unlink(missing_ok=True)
+                    except OSError:
+                        pass
+            if export_actor:
+                raw.dump_actor(actor_path)
         except BaseException as exc:  # noqa: BLE001
             err_holder[0] = f"{type(exc).__name__}: {exc}"
 
+    commit_flag: list[bool] = [committed_main]
     if is_dist:
         # Synchronizes all ranks after Rank-0 write AND propagates failures without hanging.
         dist.broadcast_object_list(err_holder, src=0)
+        dist.broadcast_object_list(commit_flag, src=0)
     if err_holder[0] is not None:
+        if not commit_flag[0] and written_shard_path is not None:
+            try:
+                written_shard_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise RuntimeError(f"Rank-0 checkpoint save failed: {err_holder[0]}")
     return ckpt_path
+
+
+def peek_joint_iql_checkpoint_anchor_reward_weights(
+    ckpt_or_payload: Path | Mapping[str, Any],
+) -> tuple[float, float, float, float] | None:
+    """Read validated `bc_anchor_reward_weights` from a Joint IQL checkpoint path or preloaded payload."""
+    payload = (
+        ckpt_or_payload
+        if isinstance(ckpt_or_payload, Mapping)
+        else torch.load(ckpt_or_payload, map_location="cpu", weights_only=True)
+    )
+    if not isinstance(payload, Mapping):
+        raise ValueError("Joint IQL checkpoint payload must be a dictionary.")
+    saved_recipe = payload.get("recipe")
+    if not isinstance(saved_recipe, dict):
+        raise ValueError("Joint IQL checkpoint missing valid recipe dictionary (Fail-Closed).")
+    iql_cfg = saved_recipe.get("iql")
+    if not isinstance(iql_cfg, dict) or "bc_anchor_reward_weights" not in iql_cfg:
+        return None
+    val = iql_cfg.get("bc_anchor_reward_weights")
+    if val is None:
+        return None
+    return validate_reward_weights(val)
 
 
 def load_joint_iql_checkpoint(
@@ -297,74 +475,164 @@ def load_joint_iql_checkpoint(
     map_location: torch.device | str = "cpu",
     stats_out: dict[str, int] | None = None,
     stream_state_out: list[Any] | None = None,
+    preloaded_payload: dict[str, Any] | None = None,
 ) -> tuple[int, int]:
-    """Fail-closed restore preserving Target Q Polyak lag, DDP sync, and per-rank RNG/stream."""
+    """Fail-closed restore preserving Target Q Polyak lag, DDP sync, and per-rank RNG/sharded stream."""
     del map_location  # Load on CPU first, then place optimizer state beside module parameters.
-    payload = torch.load(ckpt_path, map_location="cpu", weights_only=True)
-    saved_recipe = payload.get("recipe")
-    if not isinstance(saved_recipe, dict):
-        raise ValueError("Joint IQL checkpoint missing valid recipe dictionary (Fail-Closed).")
-    if saved_recipe.get("source_data_sha256") != expected_recipe.get("source_data_sha256"):
-        raise ValueError("Joint IQL resume source_data_sha256 differs (Fail-Closed).")
-    if saved_recipe.get("preprocess_recipe_sha256") != expected_recipe.get("preprocess_recipe_sha256"):
-        raise ValueError("Joint IQL resume preprocess_recipe_sha256 differs (Fail-Closed).")
-    if (
-        expected_recipe.get("backbone", {}).get("head_type") == "flat546"
-        and saved_recipe.get("iql", {}).get("q_head_mode")
-        != expected_recipe.get("iql", {}).get("q_head_mode")
-    ):
-        raise ValueError(
-            "Joint IQL checkpoint uses an incompatible legacy flat546 Q-head layout "
-            f"(saved q_head_mode={saved_recipe.get('iql', {}).get('q_head_mode')!r} != "
-            f"{expected_recipe.get('iql', {}).get('q_head_mode')!r}); "
-            "refusing to load mismatched Q-head parameters (Fail-Closed)."
-        )
-    if saved_recipe != expected_recipe:
-        raise ValueError("Joint IQL resume recipe/manifest/GRP differs (Fail-Closed).")
-    raw = module.module if isinstance(module, DistributedDataParallel) else module
-    assert isinstance(raw, JointStructuredIQLModule)
-    raw.load_state_dict(payload["model"], strict=True)
-    # Preserve Target Q EMA lag across DDP ranks!
-    raw.sync_targets_ddp()
-    optimizer.load_state_dict(payload["optimizer"])
-    move_optimizer_state(optimizer)
-    if scheduler is not None and payload.get("scheduler") is not None:
-        scheduler.load_state_dict(payload["scheduler"])
-    if grad_scaler is not None and grad_scaler.is_enabled() and payload.get("grad_scaler") is not None:
-        grad_scaler.load_state_dict(payload["grad_scaler"])
-
-    if stats_out is not None:
-        stats_out.clear()
-        for k, v in (payload.get("numerical_stats") or {}).items():
-            stats_out[str(k)] = int(v)
-
     is_dist = dist.is_available() and dist.is_initialized()
     rank = dist.get_rank() if is_dist else 0
     world_size = dist.get_world_size() if is_dist else 1
-    if "world_size" in payload and int(payload["world_size"]) != world_size:
-        raise ValueError(
-            f"Checkpoint world_size={payload['world_size']} does not match current world_size={world_size}."
-        )
-    if payload.get("rng_by_rank") is not None:
-        rng_list = payload["rng_by_rank"]
-        if len(rng_list) != world_size:
-            raise ValueError(
-                f"Checkpoint world_size={len(rng_list)} does not match current world_size={world_size}."
-            )
-        restore_rng(rng_list[rank])
-    elif payload.get("rng") is not None:
-        if world_size > 1:
-            raise ValueError("Multi-rank DDP resume requires per-rank 'rng_by_rank' state.")
-        restore_rng(payload["rng"])
+    raw = module.module if isinstance(module, DistributedDataParallel) else module
+    assert isinstance(raw, JointStructuredIQLModule)
 
-    if stream_state_out is not None and payload.get("stream_state_by_rank") is not None:
-        ss_list = payload["stream_state_by_rank"]
-        if len(ss_list) != world_size:
+    def _load_and_validate_local() -> tuple[dict[str, Any], Any | None]:
+        payload = (
+            preloaded_payload
+            if preloaded_payload is not None
+            else torch.load(ckpt_path, map_location="cpu", weights_only=True)
+        )
+        if not isinstance(payload, dict):
+            raise ValueError("Joint IQL checkpoint payload must be a dictionary.")
+        saved_recipe = payload.get("recipe")
+        if not isinstance(saved_recipe, dict):
+            raise ValueError("Joint IQL checkpoint missing valid recipe dictionary (Fail-Closed).")
+        if saved_recipe.get("source_data_sha256") != expected_recipe.get("source_data_sha256"):
+            raise ValueError("Joint IQL resume source_data_sha256 differs (Fail-Closed).")
+        if saved_recipe.get("preprocess_recipe_sha256") != expected_recipe.get("preprocess_recipe_sha256"):
+            raise ValueError("Joint IQL resume preprocess_recipe_sha256 differs (Fail-Closed).")
+        if (
+            expected_recipe.get("backbone", {}).get("head_type") == "flat546"
+            and saved_recipe.get("iql", {}).get("q_head_mode")
+            != expected_recipe.get("iql", {}).get("q_head_mode")
+        ):
             raise ValueError(
-                f"Checkpoint world_size={len(ss_list)} does not match current world_size={world_size}."
+                "Joint IQL checkpoint uses an incompatible legacy flat546 Q-head layout "
+                f"(saved q_head_mode={saved_recipe.get('iql', {}).get('q_head_mode')!r} != "
+                f"{expected_recipe.get('iql', {}).get('q_head_mode')!r}); "
+                "refusing to load mismatched Q-head parameters (Fail-Closed)."
             )
-        stream_state_out[:] = [ss_list[rank]]
-    return int(payload["step"]), int(payload["cursor"])
+        if saved_recipe != expected_recipe:
+            raise ValueError("Joint IQL resume recipe/manifest/GRP differs (Fail-Closed).")
+        if "world_size" in payload and int(payload["world_size"]) != world_size:
+            raise ValueError(
+                f"Checkpoint world_size={payload['world_size']} does not match current world_size={world_size}."
+            )
+        saved_sched = payload.get("scheduler")
+        if (scheduler is not None) != (saved_sched is not None):
+            raise ValueError(
+                "Joint IQL resume scheduler configuration differs from checkpoint (Fail-Closed)."
+            )
+        saved_scaler = payload.get("grad_scaler")
+        live_scaler_active = bool(grad_scaler is not None and grad_scaler.is_enabled())
+        ckpt_scaler_active = bool(saved_scaler)
+        if live_scaler_active != ckpt_scaler_active:
+            raise ValueError(
+                "Joint IQL resume GradScaler enabled state differs from checkpoint (Fail-Closed)."
+            )
+        if payload.get("rng_by_rank") is not None:
+            if len(payload["rng_by_rank"]) != world_size:
+                raise ValueError(
+                    f"Checkpoint world_size={len(payload['rng_by_rank'])} does not match current world_size={world_size}."
+                )
+        elif payload.get("rng") is not None and world_size > 1:
+            raise ValueError("Multi-rank DDP resume requires per-rank 'rng_by_rank' state.")
+
+        loaded_stream: Any | None = None
+        if stream_state_out is not None:
+            if payload.get("stream_state_shards") is not None:
+                shards = payload["stream_state_shards"]
+                if not isinstance(shards, list) or len(shards) != world_size:
+                    raise ValueError(
+                        f"Checkpoint stream_state_shards length does not match world_size={world_size}."
+                    )
+                meta = shards[rank]
+                if not isinstance(meta, dict) or int(meta.get("rank", -1)) != rank:
+                    raise ValueError(f"Invalid stream shard metadata for rank {rank}.")
+                shard_fname = str(meta.get("filename", ""))
+                if not shard_fname or Path(shard_fname).name != shard_fname:
+                    raise ValueError(f"Invalid stream shard filename for rank {rank}: {shard_fname!r}.")
+                shard_path = Path(ckpt_path).parent / shard_fname
+                if not shard_path.is_file():
+                    raise FileNotFoundError(
+                        f"Missing per-rank stream checkpoint shard for rank {rank}: {shard_path}"
+                    )
+                actual_sz, actual_sha = sha256_file_bytes(shard_path)
+                if int(meta["bytes"]) != actual_sz or str(meta["sha256"]).lower() != actual_sha.lower():
+                    raise RuntimeError(
+                        f"Stream shard integrity check failed for {shard_path}: "
+                        f"expected ({meta['bytes']}, {meta['sha256']}), got ({actual_sz}, {actual_sha})."
+                    )
+                shard_obj = torch.load(shard_path, map_location="cpu", weights_only=True)
+                expected_gen = meta.get("generation")
+                if (
+                    not isinstance(shard_obj, dict)
+                    or shard_obj.get("format") != "kanachan_iql_stream_shard_v1"
+                    or int(shard_obj.get("rank", -1)) != rank
+                    or int(shard_obj.get("world_size", -1)) != world_size
+                    or int(shard_obj.get("step", -1)) != int(payload["step"])
+                    or (expected_gen is not None and shard_obj.get("generation") != expected_gen)
+                ):
+                    raise ValueError(f"Corrupted or mismatched stream shard header in {shard_path}.")
+                loaded_stream = shard_obj.get("stream_state")
+            elif payload.get("stream_state_by_rank") is not None:
+                ss_list = payload["stream_state_by_rank"]
+                if len(ss_list) != world_size:
+                    raise ValueError(
+                        f"Checkpoint world_size={len(ss_list)} does not match current world_size={world_size}."
+                    )
+                loaded_stream = ss_list[rank]
+        return payload, loaded_stream
+
+    payload, loaded_stream = ddp_sync_local_call(
+        _load_and_validate_local,
+        is_ddp=(is_dist and world_size > 1),
+        phase="iql_load_checkpoint_validate",
+    )
+
+    def _apply_model_local() -> None:
+        saved_recipe = payload["recipe"]
+        raw.load_state_dict(payload["model"], strict=True)
+        saved_anchor_rw = saved_recipe.get("iql", {}).get("bc_anchor_reward_weights")
+        if raw.bc_anchor_backbone is not None and saved_anchor_rw is not None:
+            raw.bc_anchor_backbone.reward_weights = validate_reward_weights(saved_anchor_rw)
+
+    ddp_sync_local_call(
+        _apply_model_local,
+        is_ddp=(is_dist and world_size > 1),
+        phase="iql_load_checkpoint_apply_model",
+    )
+    # Preserve Target Q EMA lag across DDP ranks!
+    raw.sync_targets_ddp()
+
+    def _apply_rest_local() -> tuple[int, int]:
+        optimizer.load_state_dict(payload["optimizer"])
+        move_optimizer_state(optimizer)
+        saved_sched = payload.get("scheduler")
+        if scheduler is not None and saved_sched is not None:
+            scheduler.load_state_dict(saved_sched)
+        saved_scaler = payload.get("grad_scaler")
+        if grad_scaler is not None and grad_scaler.is_enabled() and saved_scaler is not None:
+            grad_scaler.load_state_dict(saved_scaler)
+
+        if stats_out is not None:
+            stats_out.clear()
+            for k, v in (payload.get("numerical_stats") or {}).items():
+                stats_out[str(k)] = int(v)
+
+        if payload.get("rng_by_rank") is not None:
+            restore_rng(payload["rng_by_rank"][rank])
+        elif payload.get("rng") is not None:
+            restore_rng(payload["rng"])
+
+        if stream_state_out is not None and loaded_stream is not None:
+            stream_state_out[:] = [loaded_stream]
+        return int(payload["step"]), int(payload["cursor"])
+
+    return ddp_sync_local_call(
+        _apply_rest_local,
+        is_ddp=(is_dist and world_size > 1),
+        phase="iql_load_checkpoint_apply_state",
+    )
 
 
 def _compute_grad_norm_and_nonfinite(
@@ -500,6 +768,52 @@ def _grad_scaler_reset_optimizer_state(
         per_states.pop(id(optimizer), None)
 
 
+def _ensure_grad_scaler_unscaled_for_ddp_fatal(
+    scaler: GradScaler,
+    optimizer: torch.optim.Optimizer,
+    device: torch.device,
+) -> None:
+    """Ensure `GradScaler` has a valid UNSCALED optimizer state before DDP fatal skip/update."""
+    if not scaler.is_enabled():
+        return
+    per_states = getattr(scaler, "_per_optimizer_states", None)
+    opt_key = id(optimizer)
+    cur_state = per_states.get(opt_key) if isinstance(per_states, Mapping) else None
+    if (
+        isinstance(cur_state, Mapping)
+        and cur_state.get("stage") is OptState.UNSCALED
+        and cur_state.get("found_inf_per_device")
+    ):
+        return
+    first_param: Tensor | None = None
+    has_any_grad = False
+    for group in optimizer.param_groups:
+        for p in group["params"]:
+            if first_param is None:
+                first_param = p
+            if p.grad is not None:
+                has_any_grad = True
+                break
+        if has_any_grad:
+            break
+    if not has_any_grad:
+        if first_param is None:
+            raise RuntimeError(
+                "GradScaler is enabled under DDP fatal recovery, but optimizer has no parameters."
+            )
+        first_param.grad = torch.zeros_like(first_param)
+    if (
+        getattr(scaler, "_scale", None) is None
+        or getattr(scaler, "_growth_tracker", None) is None
+    ):
+        scale_dev = first_param.device if first_param is not None else device
+        scaler.scale(torch.zeros((), device=scale_dev, dtype=torch.float32))
+    if isinstance(cur_state, Mapping) and cur_state.get("stage") is not OptState.READY:
+        _grad_scaler_reset_optimizer_state(scaler, optimizer)
+    scaler.unscale_(optimizer)
+    _validate_grad_scaler_optimizer_state(scaler, optimizer, require_unscaled=True)
+
+
 def _collect_reachable_autograd_param_ids(loss: Tensor) -> tuple[set[int], bool]:
     """Walk `loss.grad_fn` with zero CUDA sync to find reachable `AccumulateGrad` parameters."""
     root = loss.grad_fn
@@ -597,32 +911,47 @@ def _sync_iql_microgroup_pull_and_denoms(
     micro_batches: Sequence[TensorDict | Mapping[str, Any]],
     *,
     local_pull_fatal: bool,
+    local_exhausted: bool = False,
     is_dist: bool,
     world_size: int,
     device: torch.device,
-) -> tuple[dict[str, float] | None, bool, int]:
-    """Synchronize non-stream pull errors and global microgroup denominators in one collective."""
+) -> tuple[dict[str, float] | None, bool, int, bool, bool]:
+    """Synchronize non-stream pull errors, exhaustion, microgroup length parity, and global denominators in one collective."""
     trans_den, choice_den = _local_iql_microgroup_denoms(micro_batches)
-    has_data = 1 if micro_batches else 0
+    n_micro = len(micro_batches)
+    has_data = 1 if n_micro > 0 else 0
     if not (is_dist and world_size > 1):
         den = (
             {"trans_den": float(trans_den), "choice_den": float(choice_den)}
-            if len(micro_batches) > 1
+            if n_micro > 1
             else None
         )
-        return den, bool(local_pull_fatal), has_data
+        return den, bool(local_pull_fatal), has_data, bool(local_exhausted), False
     sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
     vec = torch.tensor(
-        [trans_den, choice_den, 1.0 if local_pull_fatal else 0.0, float(has_data)],
+        [
+            trans_den,
+            choice_den,
+            1.0 if local_pull_fatal else 0.0,
+            float(has_data),
+            1.0 if local_exhausted else 0.0,
+            float(n_micro),
+            float(n_micro * n_micro),
+        ],
         device=sync_dev,
         dtype=torch.float64,
     )
     dist.all_reduce(vec, op=dist.ReduceOp.SUM)
-    g_trans, g_choice, fatal_cnt, active_cnt = vec.cpu().tolist()
+    g_trans, g_choice, fatal_cnt, active_cnt, exhausted_cnt, sum_n, sum_n_sq = vec.cpu().tolist()
+    sum_n_i = int(round(sum_n))
+    sum_n_sq_i = int(round(sum_n_sq))
+    micro_len_mismatch = (sum_n_sq_i * int(world_size)) != (sum_n_i * sum_n_i)
     return (
         {"trans_den": float(g_trans), "choice_den": float(g_choice)},
         (int(round(fatal_cnt)) > 0),
         int(round(active_cnt)),
+        (int(round(exhausted_cnt)) >= world_size),
+        micro_len_mismatch,
     )
 
 
@@ -698,20 +1027,31 @@ def train_joint_iql_batches(
     ckpt_dir: Path | None = None,
     checkpoint_every: int = 0,
     resume_from: Path | None = None,
+    preloaded_resume_payload: dict[str, Any] | list[dict[str, Any]] | None = None,
     ddp_wrapped: DistributedDataParallel | None = None,
     log_interval: int = 50,
     check_finite_interval: int = 50,
     max_nonfinite_steps: int | None = None,
+    max_consecutive_nonfinite_steps: int | None = None,
+    require_optimizer_progress: bool = False,
     loss_transform: Callable[[Tensor, int], Tensor] | None = None,
     post_backward_hook: Callable[[torch.nn.Module, torch.optim.Optimizer, int], None] | None = None,
     max_steps: int | None = None,
     grad_accum_steps: int = 1,
+    summary_writer: Any | None = None,
+    log_prefix: str = "iql_v2",
 ) -> dict[str, Any]:
     """Train JointStructuredIQLModule with strict autograd, DDP, streaming, and pre-update safety guards."""
     import contextlib
 
     if grad_accum_steps < 1:
         raise ValueError("grad_accum_steps must be >= 1.")
+    if max_nonfinite_steps is not None and int(max_nonfinite_steps) < 0:
+        raise ValueError(f"max_nonfinite_steps must be >= 0, got {max_nonfinite_steps}.")
+    if max_consecutive_nonfinite_steps is not None and int(max_consecutive_nonfinite_steps) < 0:
+        raise ValueError(
+            f"max_consecutive_nonfinite_steps must be >= 0, got {max_consecutive_nonfinite_steps}."
+        )
 
     raw = module.module if isinstance(module, DistributedDataParallel) else module
     assert isinstance(raw, JointStructuredIQLModule)
@@ -741,6 +1081,18 @@ def train_joint_iql_batches(
         raise ValueError(
             "StreamingIQLDataset data_sha256 disagrees with Joint IQL recipe (Fail-Closed)."
         )
+    stream_rw = getattr(batches, "reward_weights", None)
+    if stream_rw is not None:
+        stream_rw_t = tuple(float(x) for x in stream_rw)
+        if stream_rw_t != raw.backbone.reward_weights:
+            raise ValueError(
+                f"StreamingIQLDataset reward_weights={stream_rw_t} disagrees with "
+                f"JointStructuredIQLModule backbone reward_weights={raw.backbone.reward_weights} (Fail-Closed)."
+            )
+
+    is_dist = dist.is_available() and dist.is_initialized()
+    rank = dist.get_rank() if is_dist else 0
+    world_size = dist.get_world_size() if is_dist else 1
 
     is_amp = amp_dtype is not None and device.type == "cuda" and amp_dtype != torch.float32
     scaler = grad_scaler or GradScaler("cuda", enabled=(is_amp and amp_dtype == torch.float16))
@@ -751,6 +1103,11 @@ def train_joint_iql_batches(
     stats_restored: dict[str, int] = {}
     stream_restored: list[Any] = []
     if resume_from is not None:
+        resume_payload_obj: dict[str, Any] | None
+        if isinstance(preloaded_resume_payload, list):
+            resume_payload_obj = preloaded_resume_payload.pop() if preloaded_resume_payload else None
+        else:
+            resume_payload_obj = preloaded_resume_payload
         start_step, cursor = load_joint_iql_checkpoint(
             resume_from,
             raw,
@@ -761,12 +1118,36 @@ def train_joint_iql_batches(
             map_location=device,
             stats_out=stats_restored,
             stream_state_out=stream_restored,
+            preloaded_payload=resume_payload_obj,
         )
-        if is_stream and stream_restored:
-            batches.load_state_dict(stream_restored[0])
+        resume_payload_obj = None
+        preloaded_resume_payload = None
+
+        def _restore_stream_local() -> None:
+            if is_stream:
+                if not stream_restored:
+                    raise ValueError(
+                        "Joint IQL resume with StreamingIQLDataset requires stream_state "
+                        "(stream_state_shards or stream_state_by_rank) in checkpoint (Fail-Closed)."
+                    )
+                batches.load_state_dict(stream_restored[0])
+                stream_restored.clear()
+            elif stream_restored:
+                stream_restored.clear()
+                raise ValueError(
+                    "Joint IQL checkpoint contains StreamingIQLDataset state, but live batch source is non-streaming (Fail-Closed)."
+                )
+
+        ddp_sync_local_call(
+            _restore_stream_local,
+            is_ddp=(is_dist and world_size > 1),
+            phase="iql_restore_stream_state",
+        )
 
     runner = ddp_wrapped if ddp_wrapped is not None else module
     ddp_runner = isinstance(runner, DistributedDataParallel)
+    orig_ddp_broadcast_buffers = getattr(runner, "broadcast_buffers", None)
+    has_bn_buffers = any(isinstance(m, torch.nn.modules.batchnorm._BatchNorm) for m in raw.modules())
     runner.train()
 
     inactive_ids = expected_inactive_iql_param_ids(raw)
@@ -786,9 +1167,6 @@ def train_joint_iql_batches(
             "[train_joint_iql_batches] No trainable parameters remain active in model/optimizer."
         )
 
-    is_dist = dist.is_available() and dist.is_initialized()
-    rank = dist.get_rank() if is_dist else 0
-    world_size = dist.get_world_size() if is_dist else 1
     can_gpu_fused_guard = (
         device.type == "cuda"
         and bool(optimizer.param_groups)
@@ -799,12 +1177,18 @@ def train_joint_iql_batches(
     )
     one_f32 = torch.ones((), device=device, dtype=torch.float32)
     zero_f32 = torch.zeros((), device=device, dtype=torch.float32)
+    zero_i64 = torch.zeros((), device=device, dtype=torch.int64)
     zero_b = torch.zeros((), device=device, dtype=torch.bool)
     one_b = torch.ones((), device=device, dtype=torch.bool)
     clip_f32 = torch.full((), float(max_grad_norm), device=device, dtype=torch.float32)
 
+    start_optimizer_steps = int(stats_restored.get("optimizer_steps", 0))
+    init_consec = int(stats_restored.get("consecutive_nonfinite_steps", 0))
+    init_peak_consec = int(
+        stats_restored.get("peak_consecutive_nonfinite_steps", init_consec)
+    )
     optimizer_steps_t = torch.full(
-        (), int(stats_restored.get("optimizer_steps", 0)), device=device, dtype=torch.int64
+        (), start_optimizer_steps, device=device, dtype=torch.int64
     )
     skipped_steps_t = torch.full(
         (), int(stats_restored.get("skipped_steps", 0)), device=device, dtype=torch.int64
@@ -815,6 +1199,10 @@ def train_joint_iql_batches(
     nonfinite_grad_steps_t = torch.full(
         (), int(stats_restored.get("nonfinite_grad_steps", 0)), device=device, dtype=torch.int64
     )
+    consecutive_bad_t = torch.full((), init_consec, device=device, dtype=torch.int64)
+    peak_consecutive_bad_t = torch.full(
+        (), max(init_consec, init_peak_consec), device=device, dtype=torch.int64
+    )
     fatal_steps_t = torch.zeros((), device=device, dtype=torch.int64)
 
     zero_stats_f64 = torch.zeros((13,), device=device, dtype=torch.float64)
@@ -822,14 +1210,18 @@ def train_joint_iql_batches(
     step = start_step
     last_metrics: dict[str, float] = {}
     last_stats: dict[str, int] = {
-        "optimizer_steps": int(stats_restored.get("optimizer_steps", 0)),
+        "optimizer_steps": start_optimizer_steps,
         "skipped_steps": int(stats_restored.get("skipped_steps", 0)),
         "nonfinite_loss_steps": int(stats_restored.get("nonfinite_loss_steps", 0)),
         "nonfinite_grad_steps": int(stats_restored.get("nonfinite_grad_steps", 0)),
+        "consecutive_nonfinite_steps": init_consec,
+        "peak_consecutive_nonfinite_steps": max(init_consec, init_peak_consec),
     }
     last_step_stats: Tensor | None = None
     last_flushed_step: int = start_step
+    last_saved_ckpt_step: int | None = None
     last_fatal_msg = ""
+    last_fatal_exc: BaseException | None = None
 
     def _flush_metrics(stats_t: Tensor) -> tuple[dict[str, float], dict[str, int]]:
         header_t = torch.stack(
@@ -839,6 +1231,8 @@ def train_joint_iql_batches(
                 nonfinite_loss_steps_t.double(),
                 nonfinite_grad_steps_t.double(),
                 fatal_steps_t.double(),
+                consecutive_bad_t.double(),
+                peak_consecutive_bad_t.double(),
             ]
         )
         stats_dev = stats_t.detach().to(device=device, dtype=torch.float64)
@@ -852,22 +1246,27 @@ def train_joint_iql_batches(
                 agg_dev = stats_dev.clone()
                 dist.all_reduce(agg_dev, op=dist.ReduceOp.SUM)
                 packed = torch.cat([header_t, agg_dev]).cpu().tolist()
-                header_vals = packed[:5]
-                agg_vals = packed[5:]
+                header_vals = packed[:7]
+                agg_vals = packed[7:]
         else:
             packed = torch.cat([header_t, stats_dev]).cpu().tolist()
-            header_vals = packed[:5]
-            agg_vals = packed[5:]
+            header_vals = packed[:7]
+            agg_vals = packed[7:]
         if int(round(header_vals[4])) > 0:
-            raise RuntimeError(
+            msg = (
                 last_fatal_msg
                 or "Fatal autograd/disconnected-graph error synchronized across DDP ranks."
             )
+            if last_fatal_exc is not None:
+                raise RuntimeError(msg) from last_fatal_exc
+            raise RuntimeError(msg)
         stats = {
             "optimizer_steps": int(round(header_vals[0])),
             "skipped_steps": int(round(header_vals[1])),
             "nonfinite_loss_steps": int(round(header_vals[2])),
             "nonfinite_grad_steps": int(round(header_vals[3])),
+            "consecutive_nonfinite_steps": int(round(header_vals[5])),
+            "peak_consecutive_nonfinite_steps": int(round(header_vals[6])),
         }
         if max_nonfinite_steps is not None and stats["skipped_steps"] > int(max_nonfinite_steps):
             raise RuntimeError(
@@ -875,12 +1274,60 @@ def train_joint_iql_batches(
                 f"(nonfinite_loss={stats['nonfinite_loss_steps']}, "
                 f"nonfinite_grad={stats['nonfinite_grad_steps']})."
             )
+        if (
+            max_consecutive_nonfinite_steps is not None
+            and stats["peak_consecutive_nonfinite_steps"] > int(max_consecutive_nonfinite_steps)
+        ):
+            raise RuntimeError(
+                f"Exceeded max_consecutive_nonfinite_steps={max_consecutive_nonfinite_steps}: "
+                f"peak_consecutive={stats['peak_consecutive_nonfinite_steps']}, "
+                f"current_consecutive={stats['consecutive_nonfinite_steps']} "
+                f"(skipped={stats['skipped_steps']})."
+            )
         metrics_f = _metrics_from_iql_step_stats(
             agg_vals,
             has_qr=(raw.quantile_q_head is not None),
             qr_cql_alpha=raw.quantile_cql_alpha,
         )
         return metrics_f, stats
+
+    tb_disabled = False
+
+    def _emit_step_telemetry(
+        metrics_f: dict[str, float], stats_d: dict[str, int], cur_step: int
+    ) -> None:
+        nonlocal tb_disabled
+        if rank != 0:
+            return
+        lr = float(optimizer.param_groups[0]["lr"]) if optimizer.param_groups else 0.0
+        if summary_writer is not None and not tb_disabled:
+            try:
+                for k, v in metrics_f.items():
+                    if math.isfinite(float(v)):
+                        summary_writer.add_scalar(f"{log_prefix}/{k}", float(v), int(cur_step))
+                summary_writer.add_scalar(f"{log_prefix}/lr", lr, int(cur_step))
+                for k, v in stats_d.items():
+                    summary_writer.add_scalar(f"{log_prefix}/{k}", float(v), int(cur_step))
+            except Exception as exc:  # noqa: BLE001
+                tb_disabled = True
+                logging.warning(
+                    "%s: Disabling Rank-0 TensorBoard logging after write error at step=%d: %s",
+                    log_prefix,
+                    int(cur_step),
+                    exc,
+                )
+        logging.info(
+            "%s step=%d loss=%.6f loss_v=%.6f loss_q=%.6f loss_pi=%.6f opt_steps=%d skipped=%d lr=%.3e",
+            log_prefix,
+            int(cur_step),
+            float(metrics_f.get("loss", 0.0)),
+            float(metrics_f.get("loss_v", 0.0)),
+            float(metrics_f.get("loss_q", 0.0)),
+            float(metrics_f.get("loss_pi", 0.0)),
+            int(stats_d.get("optimizer_steps", 0)),
+            int(stats_d.get("skipped_steps", 0)),
+            lr,
+        )
 
     seq_len = len(batches) if (not is_stream and isinstance(batches, Sequence)) else None
     seq_cursor = cursor
@@ -949,6 +1396,8 @@ def train_joint_iql_batches(
     remote_fatal_msg: str | None = None
     close_exc: BaseException | None = None
     try:
+        if ddp_runner and orig_ddp_broadcast_buffers and not has_bn_buffers:
+            runner.broadcast_buffers = False
         while max_steps is None or step < max_steps:
             micro_group: list[TensorDict] = []
             reached_end = False
@@ -981,9 +1430,10 @@ def train_joint_iql_batches(
                     break
                 if not micro_group and step_pull_exc is None:
                     break
-                denom_overrides, any_ghost_fatal, _ = _sync_iql_microgroup_pull_and_denoms(
+                denom_overrides, any_ghost_fatal, _, _, _ = _sync_iql_microgroup_pull_and_denoms(
                     micro_group,
                     local_pull_fatal=(step_pull_exc is not None),
+                    local_exhausted=False,
                     is_dist=is_dist,
                     world_size=world_size,
                     device=device,
@@ -996,14 +1446,21 @@ def train_joint_iql_batches(
                     break
             else:
                 if is_dist and world_size > 1:
-                    denom_overrides, any_pull_fatal, active_ranks = (
-                        _sync_iql_microgroup_pull_and_denoms(
-                            micro_group,
-                            local_pull_fatal=(step_pull_exc is not None),
-                            is_dist=True,
-                            world_size=world_size,
-                            device=device,
-                        )
+                    assert seq_len is not None
+                    local_exhausted = bool(max_steps is None and seq_cursor >= seq_len)
+                    (
+                        denom_overrides,
+                        any_pull_fatal,
+                        active_ranks,
+                        all_exhausted,
+                        micro_len_mismatch,
+                    ) = _sync_iql_microgroup_pull_and_denoms(
+                        micro_group,
+                        local_pull_fatal=(step_pull_exc is not None),
+                        local_exhausted=local_exhausted,
+                        is_dist=True,
+                        world_size=world_size,
+                        device=device,
                     )
                     if any_pull_fatal:
                         if step_pull_exc is not None:
@@ -1013,11 +1470,13 @@ def train_joint_iql_batches(
                         break
                     if active_ranks == 0:
                         break
-                    if active_ranks != world_size:
+                    if active_ranks != world_size or micro_len_mismatch:
                         body_exc = RuntimeError(
-                            f"IQL DDP rank batch exhaustion mismatch: active_ranks={active_ranks} != world_size={world_size}."
+                            f"IQL DDP rank batch exhaustion mismatch: active_ranks={active_ranks} != world_size={world_size}, "
+                            f"micro_len_mismatch={micro_len_mismatch}."
                         )
                         break
+                    reached_end = bool(all_exhausted)
                 else:
                     if step_pull_fatal:
                         assert step_pull_exc is not None
@@ -1037,7 +1496,9 @@ def train_joint_iql_batches(
             local_fatal = False
             skipped_forward = bool(last_fatal_msg)
             last_forward_armed_reducer = False
+            backward_started_on_last_micro = False
             local_fatal_msg = last_fatal_msg
+            local_fatal_exc: BaseException | None = None
             loss_bad = zero_b
             step_stats = zero_stats_f64
 
@@ -1045,85 +1506,100 @@ def train_joint_iql_batches(
                 local_fatal = True
             else:
                 for m_idx, batch_cpu in enumerate(micro_group):
-                    batch = batch_cpu.to(device=device, non_blocking=True)
-                    is_last_micro = m_idx == len(micro_group) - 1
-                    sync_ctx = (
-                        runner.no_sync()
-                        if (ddp_runner and not is_last_micro)
-                        else contextlib.nullcontext()
-                    )
-                    with sync_ctx:
-                        with torch.autocast(
-                            device_type=device.type,
-                            dtype=amp_dtype or torch.float32,
-                            enabled=bool(is_amp),
-                            cache_enabled=False,
-                        ):
-                            out = runner(
-                                batch,
-                                amp_dtype=amp_dtype,
-                                denom_overrides=denom_overrides,
-                                ddp_world_size=world_size,
-                                return_metric_stats=True,
-                            )
-                        if ddp_runner and is_last_micro:
-                            last_forward_armed_reducer = True
-                        mb_stats = out["_metric_stats"]
-                        if m_idx == 0:
-                            step_stats = mb_stats.clone()
-                        else:
-                            step_stats.add_(mb_stats)
-                        loss = out["loss"]
-                        if loss_transform is not None:
-                            loss = loss_transform(loss, step)
+                    try:
+                        batch = batch_cpu.to(device=device, non_blocking=True)
+                        is_last_micro = m_idx == len(micro_group) - 1
+                        sync_ctx = (
+                            runner.no_sync()
+                            if (ddp_runner and not is_last_micro)
+                            else contextlib.nullcontext()
+                        )
+                        with sync_ctx:
+                            with torch.autocast(
+                                device_type=device.type,
+                                dtype=amp_dtype or torch.float32,
+                                enabled=bool(is_amp),
+                                cache_enabled=False,
+                            ):
+                                out = runner(
+                                    batch,
+                                    amp_dtype=amp_dtype,
+                                    denom_overrides=denom_overrides,
+                                    ddp_world_size=world_size,
+                                    return_metric_stats=True,
+                                )
+                            if ddp_runner and is_last_micro:
+                                last_forward_armed_reducer = True
+                            mb_stats = out["_metric_stats"]
+                            if m_idx == 0:
+                                step_stats = mb_stats.clone()
+                            else:
+                                step_stats.add_(mb_stats)
+                            loss = out["loss"]
+                            if loss_transform is not None:
+                                loss = loss_transform(loss, step)
 
-                        if (
-                            not isinstance(loss, Tensor)
-                            or loss.numel() != 1
-                            or not loss.requires_grad
-                            or loss.grad_fn is None
-                        ):
-                            local_fatal = True
-                            local_fatal_msg = (
-                                "Training loss has no autograd graph (requires_grad=False or grad_fn is None); "
-                                "aborting before backward/optimizer update."
-                            )
-                            break
-
-                        reachable_ids, has_reentrant_ckpt = _collect_reachable_autograd_param_ids(loss)
-                        opt_reach = any(id(p) in reachable_ids for _, p in expected_active_named)
-                        if not opt_reach:
-                            local_fatal = True
-                            local_fatal_msg = (
-                                "Disconnected computation graph detected before backward: trainable parameters "
-                                "not connected to loss (<no optimizer parameters connected to loss>)."
-                            )
-                            break
-                        if not has_reentrant_ckpt:
-                            pre_disc = [
-                                n for n, p in expected_active_named if id(p) not in reachable_ids
-                            ]
-                            if pre_disc:
+                            if (
+                                not isinstance(loss, Tensor)
+                                or loss.numel() != 1
+                                or not loss.requires_grad
+                                or loss.grad_fn is None
+                            ):
                                 local_fatal = True
                                 local_fatal_msg = (
-                                    "Disconnected computation graph detected before backward: trainable parameters "
-                                    f"not connected to loss ({pre_disc[:8]}{'...' if len(pre_disc) > 8 else ''})."
+                                    "Training loss has no autograd graph (requires_grad=False or grad_fn is None); "
+                                    "aborting before backward/optimizer update."
                                 )
                                 break
 
-                        loss_bad = loss_bad | (~torch.isfinite(loss.detach())).reshape(())
-                        scaler.scale(loss).backward()
+                            reachable_ids, has_reentrant_ckpt = _collect_reachable_autograd_param_ids(loss)
+                            opt_reach = any(id(p) in reachable_ids for _, p in expected_active_named)
+                            if not opt_reach:
+                                local_fatal = True
+                                local_fatal_msg = (
+                                    "Disconnected computation graph detected before backward: trainable parameters "
+                                    "not connected to loss (<no optimizer parameters connected to loss>)."
+                                )
+                                break
+                            if not has_reentrant_ckpt:
+                                pre_disc = [
+                                    n for n, p in expected_active_named if id(p) not in reachable_ids
+                                ]
+                                if pre_disc:
+                                    local_fatal = True
+                                    local_fatal_msg = (
+                                        "Disconnected computation graph detected before backward: trainable parameters "
+                                        f"not connected to loss ({pre_disc[:8]}{'...' if len(pre_disc) > 8 else ''})."
+                                    )
+                                    break
+
+                            loss_bad = loss_bad | (~torch.isfinite(loss.detach())).reshape(())
+                            if ddp_runner and is_last_micro:
+                                backward_started_on_last_micro = True
+                            scaler.scale(loss).backward()
+                    except BaseException as exc:  # noqa: BLE001
+                        if not (is_dist and world_size > 1) or backward_started_on_last_micro:
+                            raise
+                        local_fatal = True
+                        local_fatal_exc = exc
+                        local_fatal_msg = f"{type(exc).__name__}: {exc}"
+                        break
 
             if local_fatal:
                 last_fatal_msg = local_fatal_msg
+                if last_fatal_exc is None and local_fatal_exc is not None:
+                    last_fatal_exc = local_fatal_exc
                 optimizer.zero_grad(set_to_none=True)
                 if not (is_dist and world_size > 1):
                     _grad_scaler_reset_optimizer_state(scaler, optimizer)
+                    if local_fatal_exc is not None:
+                        raise RuntimeError(local_fatal_msg) from local_fatal_exc
                     raise RuntimeError(local_fatal_msg)
                 # Participate in DDP Reducer AllReduce cleanly via zero-grad dummy backward.
                 dummy_ddp_zero_loss(
                     runner, device, prepare_reducer=(ddp_runner and not last_forward_armed_reducer)
                 ).backward()
+                _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
                 loss_bad = zero_b
                 grad_bad = zero_b
                 grad_norm = zero_f32
@@ -1137,34 +1613,52 @@ def train_joint_iql_batches(
                         f"no gradients ({post_disc[:8]}{'...' if len(post_disc) > 8 else ''})."
                     )
                     last_fatal_msg = local_fatal_msg
+                    optimizer.zero_grad(set_to_none=True)
                     if not (is_dist and world_size > 1):
-                        optimizer.zero_grad(set_to_none=True)
                         _grad_scaler_reset_optimizer_state(scaler, optimizer)
                         raise RuntimeError(local_fatal_msg)
+                    _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
                     loss_bad = zero_b
                     grad_bad = zero_b
                     grad_norm = zero_f32
                     params_with_grad = []
                 else:
                     if post_backward_hook is not None:
-                        post_backward_hook(runner, optimizer, step)
-                    if scaler.is_enabled():
-                        scaler.unscale_(optimizer)
+                        try:
+                            post_backward_hook(runner, optimizer, step)
+                        except BaseException as exc:  # noqa: BLE001
+                            if not (is_dist and world_size > 1):
+                                raise
+                            local_fatal = True
+                            local_fatal_exc = exc
+                            local_fatal_msg = f"{type(exc).__name__}: {exc}"
+                            last_fatal_msg = local_fatal_msg
+                            if last_fatal_exc is None:
+                                last_fatal_exc = exc
+                            optimizer.zero_grad(set_to_none=True)
+                            _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
+                            loss_bad = zero_b
+                            grad_bad = zero_b
+                            grad_norm = zero_f32
+                            params_with_grad = []
+                    if not local_fatal:
+                        if scaler.is_enabled():
+                            scaler.unscale_(optimizer)
 
-                    params_with_grad = []
-                    grads: list[Tensor] = []
-                    for group in optimizer.param_groups:
-                        for p in group["params"]:
-                            if p.grad is not None:
-                                params_with_grad.append(p)
-                                grads.append(p.grad)
+                        params_with_grad = []
+                        grads: list[Tensor] = []
+                        for group in optimizer.param_groups:
+                            for p in group["params"]:
+                                if p.grad is not None:
+                                    params_with_grad.append(p)
+                                    grads.append(p.grad)
 
-                    grad_norm, grad_bad = _compute_grad_norm_and_nonfinite(grads, device=device)
-                    if scaler.is_enabled():
-                        scaler_bad = _grad_scaler_detect_nonfinite(
-                            scaler, optimizer, device=device, zero_f32=zero_f32
-                        )
-                        grad_bad = grad_bad | scaler_bad
+                        grad_norm, grad_bad = _compute_grad_norm_and_nonfinite(grads, device=device)
+                        if scaler.is_enabled():
+                            scaler_bad = _grad_scaler_detect_nonfinite(
+                                scaler, optimizer, device=device, zero_f32=zero_f32
+                            )
+                            grad_bad = grad_bad | scaler_bad
 
             fatal_any, loss_bad, grad_bad = sync_ddp_step_status(
                 one_b if local_fatal else zero_b,
@@ -1186,9 +1680,10 @@ def train_joint_iql_batches(
                         if (is_dist and world_size > 1 and not local_fatal)
                         else ""
                     )
-                    raise RuntimeError(
-                        (last_fatal_msg or "Fatal autograd/disconnected-graph error detected") + suffix
-                    )
+                    err_msg = (last_fatal_msg or "Fatal autograd/disconnected-graph error detected") + suffix
+                    if last_fatal_exc is not None:
+                        raise RuntimeError(err_msg) from last_fatal_exc
+                    raise RuntimeError(err_msg)
                 if params_with_grad and max_grad_norm > 0.0:
                     safe_norm = torch.where(step_bad, clip_f32, grad_norm)
                     torch.nn.utils.clip_grads_with_norm_(
@@ -1246,6 +1741,12 @@ def train_joint_iql_batches(
             optimizer_steps_t.add_(1 - step_bad_i)
             nonfinite_loss_steps_t.add_(loss_bad.to(dtype=torch.int64))
             nonfinite_grad_steps_t.add_(grad_bad.to(dtype=torch.int64))
+            consecutive_bad_t.copy_(
+                torch.where(count_bad, consecutive_bad_t + 1, zero_i64)
+            )
+            peak_consecutive_bad_t.copy_(
+                torch.maximum(peak_consecutive_bad_t, consecutive_bad_t)
+            )
 
             at_end = (max_steps is not None and step >= max_steps) or reached_end
             need_ckpt = ckpt_dir is not None and checkpoint_every > 0 and step % checkpoint_every == 0
@@ -1259,6 +1760,7 @@ def train_joint_iql_batches(
             if need_sync:
                 last_metrics, last_stats = _flush_metrics(step_stats)
                 last_flushed_step = step
+                _emit_step_telemetry(last_metrics, last_stats, step)
             if need_ckpt:
                 assert ckpt_dir is not None
                 cur_stream_state = None
@@ -1298,7 +1800,13 @@ def train_joint_iql_batches(
                     grad_scaler=scaler,
                     numerical_stats=last_stats,
                     stream_state=cur_stream_state,
+                    export_actor=(
+                        not require_optimizer_progress
+                        or last_stats["optimizer_steps"] > 0
+                    ),
                 )
+                cur_stream_state = None
+                last_saved_ckpt_step = step
             if reached_end and max_steps is None:
                 break
         if (
@@ -1309,9 +1817,12 @@ def train_joint_iql_batches(
         ):
             last_metrics, last_stats = _flush_metrics(last_step_stats)
             last_flushed_step = step
+            _emit_step_telemetry(last_metrics, last_stats, step)
     except BaseException as exc:  # noqa: BLE001
         body_exc = exc
     finally:
+        if ddp_runner and orig_ddp_broadcast_buffers is not None:
+            runner.broadcast_buffers = orig_ddp_broadcast_buffers
         if is_stream and hasattr(batches, "_stop_prefetcher"):
             try:
                 batches._stop_prefetcher(rollback_queued=True, raise_worker_error=True)
@@ -1329,12 +1840,29 @@ def train_joint_iql_batches(
         phase="iql_train",
     )
 
+    had_training_work = (max_steps is None) or (start_step < int(max_steps))
+    if require_optimizer_progress and had_training_work:
+        delta_opt_steps = int(last_stats["optimizer_steps"]) - start_optimizer_steps
+        if delta_opt_steps <= 0:
+            raise RuntimeError(
+                "Joint IQL completed with zero effective optimizer updates "
+                f"(delta_optimizer_steps=0, step={start_step}->{step}, "
+                f"skipped_steps={last_stats['skipped_steps']}, "
+                f"nonfinite_loss={last_stats['nonfinite_loss_steps']}, "
+                f"nonfinite_grad={last_stats['nonfinite_grad_steps']}). "
+                "Check dataset size, drop_last, and numerical stability."
+            )
+
     return {
         "step": step,
+        "last_flushed_step": last_flushed_step,
+        "last_saved_ckpt_step": last_saved_ckpt_step,
         "optimizer_steps": last_stats["optimizer_steps"],
         "skipped_steps": last_stats["skipped_steps"],
         "nonfinite_loss_steps": last_stats["nonfinite_loss_steps"],
         "nonfinite_grad_steps": last_stats["nonfinite_grad_steps"],
+        "consecutive_nonfinite_steps": last_stats["consecutive_nonfinite_steps"],
+        "peak_consecutive_nonfinite_steps": last_stats["peak_consecutive_nonfinite_steps"],
         "cursor": cursor,
         "metrics": last_metrics,
     }
@@ -1347,6 +1875,7 @@ __all__ = [
     "derive_next_structured_v2_batch",
     "expected_inactive_iql_param_ids",
     "load_joint_iql_checkpoint",
+    "peek_joint_iql_checkpoint_anchor_reward_weights",
     "save_joint_iql_checkpoint",
     "train_joint_iql_batches",
 ]

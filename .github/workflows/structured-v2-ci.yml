@@ -111,8 +111,8 @@ jobs:
           else
             rm -rf "$DEPS_DIR/nyanten-prefix"
             cmake -S "$DEPS_DIR/nyanten" -B "$RUNNER_TEMP/nyanten-build" -G Ninja
-            cmake --install "$DEPS_DIR/nyanten" --prefix "$DEPS_DIR/nyanten-prefix" || \
-              cmake --install "$RUNNER_TEMP/nyanten-build" --prefix "$DEPS_DIR/nyanten-prefix"
+            cmake --install "$RUNNER_TEMP/nyanten-build" --prefix "$DEPS_DIR/nyanten-prefix" || \
+              cmake --install "$DEPS_DIR/nyanten" --prefix "$DEPS_DIR/nyanten-prefix"
             NYANTEN_ROOT="$DEPS_DIR/nyanten-prefix/include"
           fi
           test -f "$NYANTEN_ROOT/nyanten/replacement_number.hpp"
@@ -148,7 +148,10 @@ jobs:
             test.training.test_structured_v2_audit \
             test.training.test_structured_v2_readiness \
             test.training.test_structured_v2_streaming_integrity \
-            test.training.test_structured_v2_final_fixes
+            test.training.test_structured_v2_final_fixes \
+            test.training.test_structured_v2_review_fixes \
+            test.training.test_structured_v2_followup_fixes \
+            test.training.test_structured_v2_audit_fixes
 
       - name: Verify training source packaging completeness
         run: |

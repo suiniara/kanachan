@@ -11,6 +11,40 @@ import torch
 
 
 STRUCTURED_V2_SCHEMA_ID = "kanachan_structured_v2_70_10_48_32_8"
+STRUCTURED_V2_FEATURE_VERSION = 2
+DEFAULT_REWARD_WEIGHTS: tuple[float, float, float, float] = (1.5, 0.5, -0.5, -1.5)
+
+
+def validate_reward_weights(
+    reward_weights: Any | None,
+) -> tuple[float, float, float, float]:
+    """Validate and normalize 4-player rank payoff weights into a finite float32-safe tuple."""
+    if reward_weights is None:
+        return DEFAULT_REWARD_WEIGHTS
+    try:
+        vals = list(reward_weights)
+    except TypeError as exc:
+        raise ValueError(
+            f"reward_weights must be a length-4 numeric sequence, got {type(reward_weights).__name__}."
+        ) from exc
+    if len(vals) != 4:
+        raise ValueError(f"reward_weights must have length 4, got {len(vals)}.")
+    out: list[float] = []
+    for idx, v in enumerate(vals):
+        if isinstance(v, (bool, np.bool_)):
+            raise ValueError(f"reward_weights[{idx}] must be a real number, got bool.")
+        try:
+            fv = float(v)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(
+                f"reward_weights[{idx}] must be a real number, got {v!r}."
+            ) from exc
+        if not np.isfinite(fv) or not np.isfinite(np.float32(fv)):
+            raise ValueError(
+                f"reward_weights[{idx}]={fv!r} must be finite in float32."
+            )
+        out.append(fv)
+    return (out[0], out[1], out[2], out[3])
 NUM_TYPES_OF_ACTIONS = 546
 PAD_ACTION_ID = 546
 NULL_TILE_IDX = 34
@@ -396,44 +430,10 @@ def _build_suit_permutation_tables() -> tuple[
 ) = _build_suit_permutation_tables()
 
 
-def permute_raw_four_fields(
-    sparse: torch.Tensor,
-    numeric: torch.Tensor,
-    progression: torch.Tensor,
-    candidates: torch.Tensor,
-    perm_idx: int | torch.Tensor,
-    chosen_cand_idx: torch.Tensor | None = None,
-) -> tuple[
-    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None
-]:
-    """Apply S_3 suit permutation(s) to raw 4-field tensors (and action index).
-
-    Supported shapes: unbatched [29]/[6]/[L_p]/[32] or batched [B, ...].
-    """
-    was_1d = sparse.dim() == 1
-    if was_1d:
-        sparse = sparse.unsqueeze(0)
-        numeric = numeric.unsqueeze(0)
-        progression = progression.unsqueeze(0)
-        candidates = candidates.unsqueeze(0)
-        if chosen_cand_idx is not None and chosen_cand_idx.dim() == 0:
-            chosen_cand_idx = chosen_cand_idx.unsqueeze(0)
-
+def _permute_raw_sparse(sparse: torch.Tensor, p_t37: torch.Tensor) -> torch.Tensor:
     bsz = sparse.shape[0]
     device = sparse.device
-    if isinstance(perm_idx, int):
-        p_vec = torch.full((bsz,), perm_idx, dtype=torch.long, device=device)
-    else:
-        p_vec = perm_idx.to(device=device, dtype=torch.long)
-
-    p_t37 = torch.from_numpy(PERM_TILE37.copy()).to(device=device, dtype=torch.long)[p_vec]
-    p_b34 = torch.from_numpy(PERM_BASE34.copy()).to(device=device, dtype=torch.long)[p_vec]
-    p_chi = torch.from_numpy(PERM_CHI_ENCODE.copy()).to(device=device, dtype=torch.long)[p_vec]
-    p_pon = torch.from_numpy(PERM_PENG_ENCODE.copy()).to(device=device, dtype=torch.long)[p_vec]
-    p_act = torch.from_numpy(PERM_ACTION_ID.copy()).to(device=device, dtype=torch.long)[p_vec]
     offsets_t = torch.tensor(OFFSETS_136, device=device, dtype=torch.long)
-
-    # Precompute 136 -> t37 and copy offset
     idx136_to_t37 = torch.empty(136, dtype=torch.long, device=device)
     idx136_to_off = torch.empty(136, dtype=torch.long, device=device)
     for idx in range(136):
@@ -479,8 +479,16 @@ def permute_raw_four_fields(
             row_tail = row[10:].clone()
             row_tail[hand_positions] = vals
             out_sparse[b, 10:] = row_tail
+    return out_sparse
 
-    # Progression permutation
+
+def _permute_raw_prog(
+    progression: torch.Tensor,
+    p_t37: torch.Tensor,
+    p_b34: torch.Tensor,
+    p_chi: torch.Tensor,
+    p_pon: torch.Tensor,
+) -> torch.Tensor:
     prog = progression.long()
     out_prog = prog.clone()
     m_dahai = (prog >= 5) & (prog < 597)
@@ -549,7 +557,72 @@ def permute_raw_four_fields(
             2017 + seat * 37 + torch.gather(p_t37, 1, t37),
             out_prog,
         )
-    out_prog = out_prog.to(progression.dtype)
+    return out_prog.to(progression.dtype)
+
+
+def _remap_action_indices(act_t: torch.Tensor, order: torch.Tensor) -> torch.Tensor:
+    was_2d = act_t.ndim == 2
+    if was_2d:
+        if act_t.shape[1] != 1:
+            raise ValueError(f"Expected action shape [B] or [B, 1], got {tuple(act_t.shape)}.")
+        act = act_t.squeeze(1).long()
+    elif act_t.ndim == 1:
+        act = act_t.long()
+    else:
+        raise ValueError(f"Expected 1D or 2D action tensor, got {tuple(act_t.shape)}.")
+    ncand = int(order.shape[1])
+    inv_order = torch.empty_like(order)
+    inv_order.scatter_(
+        1,
+        order,
+        torch.arange(ncand, device=order.device, dtype=torch.long).expand_as(order),
+    )
+    valid = (act >= 0) & (act < ncand)
+    safe_act = torch.where(valid, act, torch.zeros_like(act))
+    remapped = torch.gather(inv_order, 1, safe_act.unsqueeze(1)).squeeze(1)
+    out = torch.where(valid, remapped, act).to(act_t.dtype)
+    return out.unsqueeze(1) if was_2d else out
+
+
+def permute_raw_four_fields(
+    sparse: torch.Tensor,
+    numeric: torch.Tensor,
+    progression: torch.Tensor,
+    candidates: torch.Tensor,
+    perm_idx: int | torch.Tensor,
+    chosen_cand_idx: torch.Tensor | None = None,
+) -> tuple[
+    torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor | None
+]:
+    """Apply S_3 suit permutation(s) to raw 4-field tensors (and action index).
+
+    Supported shapes: unbatched [29]/[6]/[L_p]/[32] or batched [B, ...].
+    """
+    was_1d = sparse.dim() == 1
+    if was_1d:
+        sparse = sparse.unsqueeze(0)
+        numeric = numeric.unsqueeze(0)
+        progression = progression.unsqueeze(0)
+        candidates = candidates.unsqueeze(0)
+        if chosen_cand_idx is not None and chosen_cand_idx.dim() == 0:
+            chosen_cand_idx = chosen_cand_idx.unsqueeze(0)
+
+    bsz = sparse.shape[0]
+    device = sparse.device
+    if isinstance(perm_idx, int):
+        p_vec = torch.full((bsz,), perm_idx, dtype=torch.long, device=device)
+    else:
+        p_t = perm_idx.to(device=device, dtype=torch.long)
+        p_vec = p_t.expand(bsz) if p_t.ndim == 0 else p_t
+
+    p_t37 = torch.from_numpy(PERM_TILE37.copy()).to(device=device, dtype=torch.long)[p_vec]
+    p_b34 = torch.from_numpy(PERM_BASE34.copy()).to(device=device, dtype=torch.long)[p_vec]
+    p_chi = torch.from_numpy(PERM_CHI_ENCODE.copy()).to(device=device, dtype=torch.long)[p_vec]
+    p_pon = torch.from_numpy(PERM_PENG_ENCODE.copy()).to(device=device, dtype=torch.long)[p_vec]
+    p_act = torch.from_numpy(PERM_ACTION_ID.copy()).to(device=device, dtype=torch.long)[p_vec]
+
+    out_sparse = _permute_raw_sparse(sparse, p_t37)
+    out_prog = _permute_raw_prog(progression, p_t37, p_b34, p_chi, p_pon)
 
     # Candidates mapping + ascending re-sort + chosen_cand_idx realignment
     mapped_cands = torch.gather(p_act, 1, candidates.long())
@@ -558,18 +631,7 @@ def permute_raw_four_fields(
 
     out_action = None
     if chosen_cand_idx is not None:
-        inv_order = torch.empty_like(sort_order)
-        inv_order.scatter_(
-            1,
-            sort_order,
-            torch.arange(
-                sort_order.shape[1], device=device, dtype=torch.long
-            ).expand_as(sort_order),
-        )
-        out_action = torch.gather(
-            inv_order, 1, chosen_cand_idx.long().unsqueeze(1)
-        ).squeeze(1)
-        out_action = out_action.to(chosen_cand_idx.dtype)
+        out_action = _remap_action_indices(chosen_cand_idx, sort_order)
 
     if was_1d:
         out_sparse = out_sparse.squeeze(0)
@@ -593,25 +655,79 @@ def permute_structured_batch(
     batch: Any,
     perm_idx: int | torch.Tensor,
 ) -> Any:
-    """Apply S_3 suit permutation directly on precomputed structured_v2 tensors (§4.1.4)."""
-    ref = batch["v2_tile_feats"] if "v2_tile_feats" in batch else batch["tile_feats"]
+    """Apply S_3 suit permutation directly on precomputed structured_v2 (and coexisting raw) tensors (§4.1.4)."""
+    ref = None
+    for ref_k in (
+        "v2_tile_feats",
+        "tile_feats",
+        "v2_cand_ids",
+        "cand_ids",
+        "candidates",
+        "sparse",
+        "progression",
+        "v2_events",
+        "events",
+        "v2_round_events",
+        "round_events",
+        "oracle_tile",
+        "v2_oracle_tile",
+        "opp_waits",
+        "opp_hand_counts",
+        "exact_dealin_now",
+        "next_v2_tile_feats",
+        "next_tile_feats",
+        "next_v2_cand_ids",
+        "next_cand_ids",
+        "next_candidates",
+        "next_v2_events",
+        "next_events",
+        "next_oracle_tile",
+        "next_v2_oracle_tile",
+    ):
+        if ref_k in batch:
+            ref = batch[ref_k]
+            break
+
+    out = batch.clone(recurse=False) if not isinstance(batch, dict) and hasattr(batch, "clone") else dict(batch)
+    if ref is None:
+        if "next" in batch and batch["next"] is not None:
+            out["next"] = permute_structured_batch(batch["next"], perm_idx)
+        return out
+
     bsz = ref.shape[0]
     device = ref.device
 
     if isinstance(perm_idx, int):
         p_vec = torch.full((bsz,), perm_idx, dtype=torch.long, device=device)
     else:
-        p_vec = perm_idx.to(device=device, dtype=torch.long)
+        p_t = perm_idx.to(device=device, dtype=torch.long)
+        p_vec = p_t.expand(bsz) if p_t.ndim == 0 else p_t
 
     inv_b34 = torch.from_numpy(INV_PERM_BASE34.copy()).to(device=device, dtype=torch.long)[p_vec, :34]
     p_t37 = torch.from_numpy(PERM_TILE37.copy()).to(device=device, dtype=torch.long)[p_vec]
     p_act = torch.from_numpy(PERM_ACTION_ID.copy()).to(device=device, dtype=torch.long)[p_vec]
 
-    out = batch.clone(recurse=False) if not isinstance(batch, dict) and hasattr(batch, "clone") else dict(batch)
     if "next" in batch and batch["next"] is not None:
         out["next"] = permute_structured_batch(batch["next"], p_vec)
 
-    for key in ("v2_tile_feats", "tile_feats", "oracle_tile", "v2_oracle_tile"):
+    if "sparse" in out:
+        out["sparse"] = _permute_raw_sparse(out["sparse"], p_t37)
+    if "progression" in out:
+        p_b34 = torch.from_numpy(PERM_BASE34.copy()).to(device=device, dtype=torch.long)[p_vec]
+        p_chi = torch.from_numpy(PERM_CHI_ENCODE.copy()).to(device=device, dtype=torch.long)[p_vec]
+        p_pon = torch.from_numpy(PERM_PENG_ENCODE.copy()).to(device=device, dtype=torch.long)[p_vec]
+        out["progression"] = _permute_raw_prog(out["progression"], p_t37, p_b34, p_chi, p_pon)
+
+    for key in (
+        "v2_tile_feats",
+        "tile_feats",
+        "oracle_tile",
+        "v2_oracle_tile",
+        "next_v2_tile_feats",
+        "next_tile_feats",
+        "next_oracle_tile",
+        "next_v2_oracle_tile",
+    ):
         if key in out:
             out[key] = _gather_tile34_dim(out[key], inv_b34, dim=1)
 
@@ -624,7 +740,14 @@ def permute_structured_batch(
             out["exact_dealin_now"], inv_b34, dim=1
         )
 
-    for key in ("v2_events", "events", "v2_round_events", "round_events"):
+    for key in (
+        "v2_events",
+        "events",
+        "v2_round_events",
+        "round_events",
+        "next_v2_events",
+        "next_events",
+    ):
         if key in out:
             ev = out[key].clone()
             ev_t = ev[..., 3:6].long()
@@ -641,8 +764,6 @@ def permute_structured_batch(
     def _remap_cand_group(prefix: str, action_key: str | None = None) -> None:
         id_key = f"{prefix}cand_ids"
         if id_key not in out:
-            if action_key and "candidates" in out:
-                pass
             return
         cids = out[id_key]
         mapped = torch.gather(p_act, 1, cids.long())
@@ -657,16 +778,7 @@ def permute_structured_batch(
             order_exp = order.unsqueeze(-1).expand(-1, -1, out[dyn_k].shape[-1])
             out[dyn_k] = torch.gather(out[dyn_k], 1, order_exp)
         if action_key and action_key in out:
-            act = out[action_key].long()
-            inv_order = torch.empty_like(order)
-            inv_order.scatter_(
-                1,
-                order,
-                torch.arange(order.shape[1], device=device, dtype=torch.long).expand_as(order),
-            )
-            out[action_key] = torch.gather(inv_order, 1, act.unsqueeze(1)).squeeze(1).to(
-                out[action_key].dtype
-            )
+            out[action_key] = _remap_action_indices(out[action_key], order)
 
     _remap_cand_group("v2_", action_key="action")
     if "cand_ids" in out and "v2_cand_ids" not in out:
@@ -681,18 +793,71 @@ def permute_structured_batch(
         sorted_cids, order = torch.sort(mapped, dim=-1, stable=True)
         out["candidates"] = sorted_cids.to(cids.dtype)
         if "action" in out and "v2_cand_ids" not in out and "cand_ids" not in out:
-            act = out["action"].long()
-            inv_order = torch.empty_like(order)
-            inv_order.scatter_(
-                1,
-                order,
-                torch.arange(order.shape[1], device=device, dtype=torch.long).expand_as(order),
-            )
-            out["action"] = torch.gather(inv_order, 1, act.unsqueeze(1)).squeeze(1).to(
-                out["action"].dtype
-            )
+            out["action"] = _remap_action_indices(out["action"], order)
+
+    if "next_candidates" in out:
+        ncids = out["next_candidates"]
+        nmapped = torch.gather(p_act, 1, ncids.long())
+        nsorted_cids, norder = torch.sort(nmapped, dim=-1, stable=True)
+        out["next_candidates"] = nsorted_cids.to(ncids.dtype)
+        if "next_action" in out and "next_v2_cand_ids" not in out and "next_cand_ids" not in out:
+            out["next_action"] = _remap_action_indices(out["next_action"], norder)
 
     return out
+
+
+_VERIFIED_NATIVE_MANIFEST_KEYS: set[tuple[int, int]] = set()
+_NATIVE_MANIFEST_KEEPALIVE: list[Any] = []
+
+
+def _verify_native_structured_v2_backend(mod: Any) -> None:
+    schema_id = getattr(mod, "STRUCTURED_V2_SCHEMA_ID", None)
+    if schema_id != STRUCTURED_V2_SCHEMA_ID:
+        raise RuntimeError(
+            f"Native _candidate_features STRUCTURED_V2_SCHEMA_ID mismatch: "
+            f"{schema_id!r} != {STRUCTURED_V2_SCHEMA_ID!r}"
+        )
+    feature_version = getattr(mod, "STRUCTURED_V2_FEATURE_VERSION", None)
+    if (
+        isinstance(feature_version, bool)
+        or not isinstance(feature_version, int)
+        or feature_version != STRUCTURED_V2_FEATURE_VERSION
+    ):
+        raise RuntimeError(
+            f"Native _candidate_features STRUCTURED_V2_FEATURE_VERSION mismatch: "
+            f"{feature_version!r} != {STRUCTURED_V2_FEATURE_VERSION!r}. "
+            "Rebuild _candidate_features from the current source tree."
+        )
+    manifest_fn = getattr(mod, "action_manifest", None)
+    if not callable(manifest_fn):
+        raise RuntimeError(
+            "Native _candidate_features module is missing callable action_manifest()."
+        )
+    cache_key = (id(mod), id(manifest_fn))
+    if cache_key in _VERIFIED_NATIVE_MANIFEST_KEYS:
+        return
+    raw = manifest_fn()
+    if isinstance(raw, np.ndarray):
+        raw_bytes = np.ascontiguousarray(raw, dtype=np.int32).tobytes(order="C")
+    else:
+        raw_bytes = bytes(raw)
+    digest = hashlib.sha256(raw_bytes).hexdigest()
+    if digest != KANACHAN_ACTION_MANIFEST_SHA256:
+        raise RuntimeError(
+            f"Native _candidate_features action_manifest SHA-256 mismatch: "
+            f"{digest} != {KANACHAN_ACTION_MANIFEST_SHA256}"
+        )
+    if len(_NATIVE_MANIFEST_KEEPALIVE) < 8:
+        _VERIFIED_NATIVE_MANIFEST_KEYS.add(cache_key)
+        _NATIVE_MANIFEST_KEEPALIVE.append((mod, manifest_fn))
+
+
+def _checked_int_numpy_cpp(tensor: torch.Tensor, name: str) -> np.ndarray:
+    if not isinstance(tensor, torch.Tensor):
+        raise TypeError(f"{name}: expected torch.Tensor, got {type(tensor).__name__}.")
+    if tensor.dtype not in (torch.int32, torch.int64):
+        raise ValueError(f"{name}: expected signed int32/int64 tensor, got {tensor.dtype}.")
+    return np.ascontiguousarray(tensor.detach().cpu().numpy())
 
 
 def derive_structured_v2_batch(
@@ -702,19 +867,22 @@ def derive_structured_v2_batch(
     candidates: torch.Tensor,
     *,
     enable_early_shape_hint: bool = False,
-    reward_weights: tuple[float, float, float, float] = (1.5, 0.5, -0.5, -1.5),
+    reward_weights: tuple[float, float, float, float] = DEFAULT_REWARD_WEIGHTS,
     include_room_level: bool = False,
 ) -> dict[str, torch.Tensor]:
     """Encode raw 4-field tensors into structured_v2 tensors via native C++ backend."""
     if include_room_level:
         raise ValueError("structured_v2 Phase 1 requires include_room_level=False")
+    reward_weights = validate_reward_weights(reward_weights)
     from kanachan import _candidate_features
 
+    _verify_native_structured_v2_backend(_candidate_features)
+
     target_device = sparse.device
-    sp_cpu = np.ascontiguousarray(sparse.detach().cpu().numpy(), dtype=np.int32)
-    nu_cpu = np.ascontiguousarray(numeric.detach().cpu().numpy(), dtype=np.int32)
-    pr_cpu = np.ascontiguousarray(progression.detach().cpu().numpy(), dtype=np.int32)
-    ca_cpu = np.ascontiguousarray(candidates.detach().cpu().numpy(), dtype=np.int32)
+    sp_cpu = _checked_int_numpy_cpp(sparse, "sparse")
+    nu_cpu = _checked_int_numpy_cpp(numeric, "numeric")
+    pr_cpu = _checked_int_numpy_cpp(progression, "progression")
+    ca_cpu = _checked_int_numpy_cpp(candidates, "candidates")
     rw = tuple(float(x) for x in reward_weights)
 
     tile_b, ev_b, ev_len_b, glob_b, play_b, cmode_b, cdyn_b, lmax = (
@@ -741,7 +909,7 @@ def derive_structured_v2_batch(
     player_feats = _from_ba(play_b, torch.float32, (bsz, 4, PLAYER_FEATS_DIM))
     cand_mode = _from_ba(cmode_b, torch.uint8, (bsz, MAX_CANDIDATES))
     cand_dyn = _from_ba(cdyn_b, torch.float32, (bsz, MAX_CANDIDATES, CAND_DYN_DIM))
-    cand_ids = torch.from_numpy(ca_cpu).clone()
+    cand_ids = torch.from_numpy(ca_cpu.astype(np.int32, copy=False)).clone()
     cand_mask = cand_ids != PAD_ACTION_ID
 
     out = {
@@ -769,6 +937,7 @@ __all__ = [
     "CAND_MODE_NAMES",
     "CHI_ENCODE_MAP",
     "CHI_TABLE",
+    "DEFAULT_REWARD_WEIGHTS",
     "EVENT_BYTES",
     "GLOBAL_FEATS_DIM",
     "HAS_SLOT_FLAGS",
@@ -796,6 +965,7 @@ __all__ = [
     "PON_TABLE",
     "REL_BIAS_NUM_CLASSES",
     "STATIC_FLAGS",
+    "STRUCTURED_V2_FEATURE_VERSION",
     "STRUCTURED_V2_SCHEMA_ID",
     "SUIT_PERMS",
     "TILE37_NONE",
@@ -805,6 +975,7 @@ __all__ = [
     "base34_to_tile37",
     "decode_action_tuple",
     "derive_structured_v2_batch",
+    "validate_reward_weights",
     "encode_action_tuple",
     "idx136_to_tile37",
     "is_red5_tile37",

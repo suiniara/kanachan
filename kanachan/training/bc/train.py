@@ -128,39 +128,159 @@ def run_v2_trajectory_bc(
         raise ValueError("allow_unlabeled=True conflicts with use_final_rank_head=True and final_rank_weight > 0.")
     if not math.isfinite(config.label_smoothing) or not 0.0 <= config.label_smoothing < 1.0:
         raise ValueError(f"Invalid label_smoothing={config.label_smoothing}.")
+    if bool(config.start_new_epoch):
+        raise ValueError(
+            "training_mode='v2_trajectory' does not support start_new_epoch=True; use resume_from."
+        )
+    if config.resume_from is None and config.max_steps is not None and int(config.max_steps) <= 0:
+        raise ValueError(f"max_steps must be positive for a fresh run, got {config.max_steps}.")
+    ddp_timeout_seconds = int(getattr(config, "ddp_timeout_seconds", 7200))
+    if ddp_timeout_seconds <= 0:
+        raise ValueError(
+            f"ddp_timeout_seconds must be positive, got {ddp_timeout_seconds}."
+        )
+    prepare_spool_only = bool(getattr(config, "prepare_spool_only", False))
+    verify_source_per_rank = bool(getattr(config, "verify_source_per_rank", False))
+    require_optimizer_progress = bool(
+        getattr(config, "require_optimizer_progress", True)
+    )
+
+    if prepare_spool_only:
+        if world_size != 1 or rank != 0:
+            raise ValueError(
+                f"prepare_spool_only=True requires single-process execution "
+                f"(world_size=1, rank=0), got world_size={world_size}, rank={rank}."
+            )
+        if config.spool_cache_dir is None:
+            raise ValueError(
+                "prepare_spool_only=True requires an explicit persistent spool_cache_dir."
+            )
+        cache_dir = Path(config.spool_cache_dir)
+        data_source = None
+        sampler = None
+        try:
+            data_source = SpoolingRoundBCDataSource(
+                config.training_data,
+                cache_dir=cache_dir,
+                num_hash_buckets=int(config.spool_num_buckets),
+                max_bucket_bytes=int(config.spool_max_bucket_bytes),
+                max_rounds=config.max_rounds,
+                allow_unlabeled=bool(config.allow_unlabeled),
+                allow_incomplete=bool(config.allow_incomplete),
+                enable_early_shape_hint=bool(
+                    getattr(config.encoder, "enable_early_shape_hint", False)
+                ),
+                suit_augmentation=bool(config.suit_augmentation),
+                aug_seed=int(config.aug_seed),
+                sampler_seed=int(config.sampler_seed),
+                batch_size=int(config.batch_size),
+                drop_last=bool(config.drop_last),
+                verify_source_per_rank=False,
+                spool_workers=max(1, int(config.num_workers or 1)),
+            )
+            sampler = data_source.create_sampler(
+                batch_size=int(config.batch_size),
+                seed=int(config.sampler_seed),
+                rank=0,
+                world_size=1,
+                drop_last=bool(config.drop_last),
+            )
+            summary = {
+                "status": "spool_prepared",
+                "cache_dir": str(cache_dir.resolve()),
+                "num_rounds": int(len(data_source)),
+                "num_games": int(getattr(data_source, "num_games", 0)),
+                "epoch0_batches": int(len(sampler)),
+                "source_data_sha256": str(data_source.source_data_sha256),
+                "spool_recipe_sha256": str(data_source.spool_recipe_sha256),
+                "data_sha256": str(data_source.data_sha256),
+            }
+            logging.info("Prepared BC spool cache: %s", json.dumps(summary, sort_keys=True))
+            return summary
+        finally:
+            if sampler is not None:
+                sampler.close()
+            if data_source is not None:
+                data_source.close()
+
+    _config.decoder.validate_structured_v2_decoder(
+        config.decoder, int(config.encoder.dimension)
+    )
     _config.optimizer.validate(config.optimizer)
+    if bool(config.optimizer.use_zero):
+        raise ValueError("v2_trajectory does not support optimizer.use_zero=True.")
+    if bool(config.optimizer.initialize):
+        raise ValueError(
+            "training_mode='v2_trajectory' does not support optimizer.initialize=True; use resume_from."
+        )
     if config.optimizer.type != "adamw":
         raise ValueError(
             f"v2_trajectory requires optimizer.type='adamw', got {config.optimizer.type!r}."
         )
+    max_nonfinite_steps = getattr(config, "max_nonfinite_steps", None)
+    if max_nonfinite_steps is not None and int(max_nonfinite_steps) < 0:
+        raise ValueError(
+            f"max_nonfinite_steps must be >= 0, got {max_nonfinite_steps}."
+        )
+    max_consecutive_nonfinite_steps = getattr(
+        config, "max_consecutive_nonfinite_steps", 32
+    )
+    if (
+        max_consecutive_nonfinite_steps is not None
+        and int(max_consecutive_nonfinite_steps) < 0
+    ):
+        raise ValueError(
+            "max_consecutive_nonfinite_steps must be >= 0, "
+            f"got {max_consecutive_nonfinite_steps}."
+        )
 
+    initialized_pg = False
     if world_size >= 2 and not torch.distributed.is_initialized():
-        init_process_group(backend="nccl" if device.type == "cuda" else "gloo")
+        init_process_group(
+            backend="nccl" if device.type == "cuda" else "gloo",
+            timeout=datetime.timedelta(seconds=ddp_timeout_seconds),
+        )
+        initialized_pg = True
 
-    output_prefix = Path(HydraConfig.get().runtime.output_dir)
-    ckpt_dir = output_prefix / "snapshots"
-    ckpt_dir.mkdir(parents=True, exist_ok=True)
-    cache_dir = Path(config.spool_cache_dir) if config.spool_cache_dir is not None else (
-        output_prefix / "bc_spool_cache"
-    )
-
-    data_source = SpoolingRoundBCDataSource(
-        config.training_data,
-        cache_dir=cache_dir,
-        num_hash_buckets=int(config.spool_num_buckets),
-        max_bucket_bytes=int(config.spool_max_bucket_bytes),
-        max_rounds=config.max_rounds,
-        allow_unlabeled=bool(config.allow_unlabeled),
-        allow_incomplete=bool(config.allow_incomplete),
-        enable_early_shape_hint=bool(getattr(config.encoder, "enable_early_shape_hint", False)),
-        suit_augmentation=bool(config.suit_augmentation),
-        aug_seed=int(config.aug_seed),
-        sampler_seed=int(config.sampler_seed),
-        batch_size=int(config.batch_size),
-        drop_last=bool(config.drop_last),
-    )
+    data_source = None
     sampler = None
     try:
+        output_prefix = Path(HydraConfig.get().runtime.output_dir)
+        from kanachan.training.core.dataset_fingerprint import ddp_sync_local_call
+
+        ckpt_dir = output_prefix / "snapshots"
+        ddp_sync_local_call(
+            lambda: ckpt_dir.mkdir(parents=True, exist_ok=True) if rank == 0 else None,
+            is_ddp=(world_size >= 2),
+            phase="bc_mkdir_ckpt_dir",
+        )
+        if config.spool_cache_dir is not None:
+            cache_dir = Path(config.spool_cache_dir)
+        else:
+            cache_holder = [
+                str((output_prefix / "bc_spool_cache").resolve()) if rank == 0 else ""
+            ]
+            if world_size >= 2:
+                torch.distributed.broadcast_object_list(cache_holder, src=0)
+            cache_dir = Path(cache_holder[0])
+
+        data_source = SpoolingRoundBCDataSource(
+            config.training_data,
+            cache_dir=cache_dir,
+            num_hash_buckets=int(config.spool_num_buckets),
+            max_bucket_bytes=int(config.spool_max_bucket_bytes),
+            max_rounds=config.max_rounds,
+            allow_unlabeled=bool(config.allow_unlabeled),
+            allow_incomplete=bool(config.allow_incomplete),
+            enable_early_shape_hint=bool(getattr(config.encoder, "enable_early_shape_hint", False)),
+            suit_augmentation=bool(config.suit_augmentation),
+            aug_seed=int(config.aug_seed),
+            sampler_seed=int(config.sampler_seed),
+            batch_size=int(config.batch_size),
+            drop_last=bool(config.drop_last),
+            verify_source_per_rank=verify_source_per_rank,
+            spool_workers=max(1, int(config.num_workers or 1)),
+        )
         sampler = data_source.create_sampler(
             batch_size=int(config.batch_size),
             seed=int(config.sampler_seed),
@@ -198,10 +318,13 @@ def run_v2_trajectory_bc(
         if world_size >= 2:
             if device.type == "cuda":
                 train_model = DistributedDataParallel(
-                    model, device_ids=[local_rank], output_device=local_rank
+                    model,
+                    device_ids=[local_rank],
+                    output_device=local_rank,
+                    broadcast_buffers=False,
                 )
             else:
-                train_model = DistributedDataParallel(model)
+                train_model = DistributedDataParallel(model, broadcast_buffers=False)
 
         optimizer, scheduler = _config.optimizer.create(device.type, config.optimizer, raw_model)
         validate_optimizer_parameter_coverage(
@@ -230,6 +353,7 @@ def run_v2_trajectory_bc(
             "amp_dtype": str(amp_dtype),
             "world_size": int(world_size),
             "optimizer_type": str(config.optimizer.type),
+            "epsilon": float(config.optimizer.epsilon),
             "use_zero": bool(config.optimizer.use_zero),
             "warmup_steps": int(getattr(config.optimizer, "warmup_steps", 0)),
             "annealing_steps": int(getattr(config.optimizer, "annealing_steps", 0)),
@@ -275,11 +399,24 @@ def run_v2_trajectory_bc(
             _config.optimizer.dump(config.optimizer)
 
         tensorboard_path = output_prefix / "tensorboard"
+        summary_writer: SummaryWriter | None = None
         if rank == 0:
-            tensorboard_path.mkdir(parents=True, exist_ok=True)
-        with (SummaryWriter(log_dir=tensorboard_path) if rank == 0 else ExitStack()) as summary_writer:
-            if rank == 0:
-                summary_writer.add_text("architecture/summary", json.dumps(arch_meta, sort_keys=True), 0)
+            try:
+                tensorboard_path.mkdir(parents=True, exist_ok=True)
+                summary_writer = SummaryWriter(log_dir=tensorboard_path)
+            except Exception as exc:  # noqa: BLE001
+                logging.warning(
+                    "bc_v2: Disabling Rank-0 TensorBoard after initialization failure at %s: %s",
+                    tensorboard_path,
+                    exc,
+                )
+                summary_writer = None
+        try:
+            if rank == 0 and summary_writer is not None:
+                try:
+                    summary_writer.add_text("architecture/summary", json.dumps(arch_meta, sort_keys=True), 0)
+                except Exception as exc:  # noqa: BLE001
+                    logging.warning("bc_v2: Failed to write architecture summary to TensorBoard: %s", exc)
             result = train_trajectory_bc_steps(
                 train_model,  # type: ignore[arg-type]
                 data_source,
@@ -304,29 +441,49 @@ def run_v2_trajectory_bc(
                 prefetch_batches=int(config.prefetch_batches),
                 prefetch_workers=max(1, int(config.num_workers or 1)),
                 drop_last=bool(config.drop_last),
+                max_nonfinite_steps=(
+                    int(max_nonfinite_steps) if max_nonfinite_steps is not None else None
+                ),
+                max_consecutive_nonfinite_steps=(
+                    int(max_consecutive_nonfinite_steps)
+                    if max_consecutive_nonfinite_steps is not None
+                    else None
+                ),
+                require_optimizer_progress=require_optimizer_progress,
+                summary_writer=(summary_writer if rank == 0 else None),
+                log_prefix="bc_v2",
             )
-            if rank == 0:
-                for k, v in result.get("metrics", {}).items():
-                    if math.isfinite(float(v)):
-                        summary_writer.add_scalar(f"bc_v2/{k}", float(v), int(result["step"]))
-                summary_writer.flush()
+            if rank == 0 and summary_writer is not None:
+                try:
+                    if int(result.get("last_flushed_step", -1)) != int(result["step"]):
+                        for k, v in result.get("metrics", {}).items():
+                            if math.isfinite(float(v)):
+                                summary_writer.add_scalar(f"bc_v2/{k}", float(v), int(result["step"]))
+                    summary_writer.flush()
+                except Exception as exc:  # noqa: BLE001
+                    logging.warning("bc_v2: Failed to flush final TensorBoard metrics: %s", exc)
+        finally:
+            if summary_writer is not None:
+                try:
+                    summary_writer.close()
+                except Exception as exc:  # noqa: BLE001
+                    logging.warning("bc_v2: Failed to close TensorBoard writer cleanly: %s", exc)
 
         final_step = int(result["step"])
-        final_ckpt = ckpt_dir / f"traj-bc-{final_step}.pt"
-        need_final = [False]
-        if rank == 0:
-            need_final[0] = not final_ckpt.exists()
-        if world_size >= 2:
-            torch.distributed.broadcast_object_list(need_final, src=0)
-        if need_final[0]:
+        if require_optimizer_progress and int(result["optimizer_steps"]) <= 0:
+            raise RuntimeError(
+                "Refusing to save final Trajectory BC checkpoint/Actor with zero cumulative optimizer updates "
+                f"(step={final_step}, skipped_steps={result['skipped_steps']})."
+            )
+        need_final = result.get("last_saved_ckpt_step") != final_step
+        if need_final:
             final_aug_gen: torch.Generator | None = None
             if bool(config.suit_augmentation):
-                sync_seed = (
-                    int(config.aug_seed)
-                    + int(rank) * 1_000_003
-                    + int(sampler.epoch) * 1_000_003
-                    + int(sampler.cursor) * 10_007
-                ) & 0x7FFF_FFFF_FFFF_FFFF
+                from kanachan.training.core.dataset_fingerprint import bc_aug_seed_for_cursor
+
+                sync_seed = bc_aug_seed_for_cursor(
+                    int(config.aug_seed), int(rank), int(sampler.epoch), int(sampler.cursor)
+                )
                 final_aug_gen = torch.Generator(device="cpu").manual_seed(sync_seed)
             save_trajectory_bc_checkpoint(
                 ckpt_dir,
@@ -343,17 +500,32 @@ def run_v2_trajectory_bc(
                     "skipped_steps": int(result["skipped_steps"]),
                     "nonfinite_loss_steps": int(result["nonfinite_loss_steps"]),
                     "nonfinite_grad_steps": int(result["nonfinite_grad_steps"]),
+                    "consecutive_nonfinite_steps": int(
+                        result.get("consecutive_nonfinite_steps", 0)
+                    ),
+                    "peak_consecutive_nonfinite_steps": int(
+                        result.get("peak_consecutive_nonfinite_steps", 0)
+                    ),
                 },
             )
+        dump_err: list[str | None] = [None]
         if rank == 0:
-            raw_model.dump_actor(ckpt_dir / "model.kanachan")
+            try:
+                raw_model.dump_actor(ckpt_dir / "model.kanachan")
+            except BaseException as exc:  # noqa: BLE001
+                dump_err[0] = f"{type(exc).__name__}: {exc}"
         if world_size >= 2:
-            torch.distributed.barrier()
+            torch.distributed.broadcast_object_list(dump_err, src=0)
+        if dump_err[0] is not None:
+            raise RuntimeError(f"Rank-0 Trajectory BC actor export failed: {dump_err[0]}")
         return result
     finally:
         if sampler is not None:
             sampler.close()
-        data_source.close()
+        if data_source is not None:
+            data_source.close()
+        if initialized_pg and torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
 
 
 def _training(
@@ -405,7 +577,9 @@ def _training(
         "dtype": amp_dtype,
         "enabled": is_amp_enabled,
     }
-    grad_scaler = GradScaler("cuda", enabled=is_amp_enabled)
+    grad_scaler = GradScaler(
+        "cuda", enabled=(is_amp_enabled and amp_dtype == torch.float16)
+    )
     if initial_grad_scaler_state is not None and grad_scaler.is_enabled():
         grad_scaler.load_state_dict(initial_grad_scaler_state)
 
@@ -513,20 +687,22 @@ def _training(
                     loss_to_display,
                     gradient_norm,
                 )
-            summary_writer.add_scalar("Loss", loss_to_display, num_samples)
-            summary_writer.add_scalar(
-                "Gradient norm", gradient_norm, num_samples
-            )
-            if scheduler is not None:
-                summary_writer.add_scalar(
-                    "LR", scheduler.get_last_lr()[0], num_samples
-                )
+                if summary_writer is not None:
+                    summary_writer.add_scalar("Loss", loss_to_display, num_samples)
+                    summary_writer.add_scalar(
+                        "Gradient norm", gradient_norm, num_samples
+                    )
+                    if scheduler is not None:
+                        summary_writer.add_scalar(
+                            "LR", scheduler.get_last_lr()[0], num_samples
+                        )
         else:
             if rank == 0:
                 logging.info(
                     "sample = %d, loss = %E", num_samples, loss_to_display
                 )
-            summary_writer.add_scalar("Loss", loss_to_display, num_samples)
+                if summary_writer is not None:
+                    summary_writer.add_scalar("Loss", loss_to_display, num_samples)
 
         if (
             last_snapshot is not None
@@ -566,20 +742,35 @@ def _training(
 
 @hydra.main(version_base=None, config_name="config")
 def _main(config: DictConfig) -> None:
-    (
-        world_size,
-        rank,
-        local_rank,
-        device,
-        dtype,
-        amp_dtype,
-    ) = _config.device.validate(config)
-
     training_mode = str(getattr(config, "training_mode", "single_step"))
     if training_mode not in ("single_step", "v2_trajectory"):
         raise ValueError(
             f"Unknown BC training_mode={training_mode!r}; expected 'single_step' or 'v2_trajectory'."
         )
+    prepare_spool_only = bool(getattr(config, "prepare_spool_only", False))
+    if prepare_spool_only:
+        if training_mode != "v2_trajectory":
+            raise ValueError(
+                "prepare_spool_only=True is only supported when training_mode='v2_trajectory'."
+            )
+        env_ws = int(os.environ.get("WORLD_SIZE", "1"))
+        if env_ws != 1:
+            raise ValueError(
+                f"prepare_spool_only=True must run as a single process (WORLD_SIZE=1), got {env_ws}."
+            )
+        world_size, rank, local_rank = 1, 0, 0
+        device = torch.device("cpu")
+        dtype = torch.float32
+        amp_dtype = torch.float32
+    else:
+        (
+            world_size,
+            rank,
+            local_rank,
+            device,
+            dtype,
+            amp_dtype,
+        ) = _config.device.validate(config)
 
     if not config.training_data.exists():
         errmsg = f"{config.training_data}: Does not exist."
@@ -787,10 +978,10 @@ def _main(config: DictConfig) -> None:
         )
         raise RuntimeError(errmsg)
 
-    if config.max_gradient_norm <= 0.0:
+    if not math.isfinite(config.max_gradient_norm) or config.max_gradient_norm <= 0.0:
         errmsg = (
             f"{config.max_gradient_norm}: `max_gradient_norm` must be a"
-            " positive real value."
+            " finite positive real value."
         )
         raise RuntimeError(errmsg)
 
@@ -951,7 +1142,12 @@ def _main(config: DictConfig) -> None:
             broadcast(_param.data, src=0)
         network_tdm.to(device="cpu")
 
+    from kanachan.nn.structured_dual_decoder import StructuredDualDecoder
+
     network_tdm.requires_grad_(True)
+    for _mod in network_tdm.modules():
+        if isinstance(_mod, StructuredDualDecoder):
+            _mod.freeze_static_inactive_params(use_d1_seq=False)
     network_tdm.train()
     network_tdm = network_tdm.to(device=device, dtype=dtype)
     if world_size >= 2:
@@ -973,6 +1169,9 @@ def _main(config: DictConfig) -> None:
     )
 
     network_tdm_to_save.requires_grad_(True)
+    for _mod in network_tdm_to_save.modules():
+        if isinstance(_mod, StructuredDualDecoder):
+            _mod.freeze_static_inactive_params(use_d1_seq=False)
     network_tdm_to_save.train()
     network_tdm_to_save = network_tdm_to_save.to(device=device, dtype=dtype)
 
@@ -1069,7 +1268,7 @@ def _main(config: DictConfig) -> None:
                             encoder,
                             [],
                             backbone_kwargs(
-                                config.encoder, checkpointing=config.checkpointing, dtype=dtype
+                                config.encoder, checkpointing=False, dtype=dtype
                             ),
                         )
                     ],
@@ -1122,8 +1321,10 @@ def _main(config: DictConfig) -> None:
             ],
             {},
         )
+        from kanachan.training.online.state import cpu_state
+
         torch.save(
-            network_tdm_state, snapshots_path / f"model{infix}.kanachan"
+            cpu_state(network_tdm_state), snapshots_path / f"model{infix}.kanachan"
         )
 
         cursor = (
@@ -1143,12 +1344,17 @@ def _main(config: DictConfig) -> None:
             ),
         )
         decision_checkpoint.save(
-            snapshots_path, infix, decision_recipe, algorithm="bc"
+            snapshots_path,
+            infix,
+            decision_recipe,
+            algorithm="bc",
+            include_cuda=(device.type == "cuda"),
         )
 
     tensorboard_path = output_prefix / "tensorboard"
-    tensorboard_path.mkdir(parents=True, exist_ok=True)
-    with SummaryWriter(log_dir=tensorboard_path) as summary_writer, ExitStack() as loader_resources:
+    if rank == 0:
+        tensorboard_path.mkdir(parents=True, exist_ok=True)
+    with (SummaryWriter(log_dir=tensorboard_path) if rank == 0 else ExitStack()) as summary_writer, ExitStack() as loader_resources:
         if rank == 0:
             summary_writer.add_text(
                 "architecture/summary",
