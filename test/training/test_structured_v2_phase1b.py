@@ -867,8 +867,8 @@ class TestStructuredV2Phase1B(unittest.TestCase):
         pr = torch.tensor(
             [
                 _pad_prog([_dahai(1, 35)]),
-                _pad_prog([_dahai(1, 35), _dahai(2, 36), _dahai(3, 35)]),
-                _pad_prog([_dahai(1, 35), _dahai(2, 36), _dahai(3, 35), _dahai(0, 31), _dahai(1, 36)]),
+                _pad_prog([_dahai(1, 35), _dahai(0, 1), _dahai(3, 35)]),
+                _pad_prog([_dahai(1, 35), _dahai(0, 1), _dahai(3, 35), _dahai(0, 11), _dahai(1, 36)]),
             ],
             dtype=torch.int32,
         )
@@ -1027,7 +1027,7 @@ class TestStructuredV2Phase1B(unittest.TestCase):
             if id(p) not in tile_ids:
                 self.assertAlmostEqual(lrs_by_pid[id(p)], 2.5e-4, places=9)
         for p in joint.backbone.tile_emb.parameters():
-            self.assertAlmostEqual(lrs_by_pid[id(p)], 1e-3, places=9)
+            self.assertAlmostEqual(lrs_by_pid[id(p)], 2.5e-4, places=9)
 
         # Coupled freeze_decoder1 -> auto-freezes shared tile_emb while keeping decoder2 non-shared params trainable
         joint.configure_freeze(freeze_decoder1=True)
@@ -1084,7 +1084,10 @@ class TestStructuredV2Phase1B(unittest.TestCase):
             dtype=torch.int32,
         )
         nu = torch.tensor([[0, 0, 25000, 25000, 25000, 25000]] * 8, dtype=torch.int32)
-        pr = torch.tensor([_pad_prog([_dahai(1, 35)] * ((k % 2) + 1)) for k in range(8)], dtype=torch.int32)
+        pr = torch.tensor([
+            _pad_prog([_dahai(1, 35)] + ([_dahai(k // 2, 1 if k % 4 == 1 else 21)] if k % 2 else []))
+            for k in range(8)
+        ], dtype=torch.int32)
         ca = torch.tensor([_pad_cands([4, 44, 84, 130])] * 8, dtype=torch.int32)
         acts = torch.tensor([k % 4 for k in range(8)], dtype=torch.long)
         rounds = build_round_trajectories_from_raw(sp, nu, pr, ca, acts, [f"r{k // 2}" for k in range(8)])

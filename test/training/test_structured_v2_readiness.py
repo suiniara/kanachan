@@ -638,6 +638,7 @@ class TestStructuredV2Readiness(unittest.TestCase):
                         f"grp_checkpoint={grp_file.as_posix()}",
                         f"bc_initial_model={(root / 'bc_run/snapshots/model.kanachan').as_posix()}",
                         "kl_coef=0.05", "final_rank_weight=0.1", "use_cql_quantile_head=true",
+                        "mc_value_weight=0.05", "awr_warmup_steps=3",
                         "num_quantiles=8", "quantile_cql_alpha=0.1",
                         f"training_data={rl_file.as_posix()}",
                         f"hydra.run.dir={(root / tag).as_posix()}",
@@ -651,6 +652,10 @@ class TestStructuredV2Readiness(unittest.TestCase):
             r_iq = torch.load(root / "iql_res/snapshots/joint-iql-4.pt", map_location="cpu", weights_only=True)
             self.assertEqual(c_iq["recipe"]["architecture"], "mahjong_structured_dual_decoder_v2")
             self.assertIsNotNone(c_iq["recipe"]["grp_sha256"])
+            self.assertEqual(c_iq["recipe"]["training_config"]["sampling_mode"], "shuffle")
+            self.assertEqual(c_iq["recipe"]["iql"]["qr_loss_weight"], 1.0 / 8)
+            self.assertEqual(c_iq["recipe"]["iql"]["mc_value_weight"], 0.05)
+            self.assertEqual(c_iq["recipe"]["iql"]["awr_warmup_steps"], 3)
             for k in c_iq["model"]:
                 torch.testing.assert_close(c_iq["model"][k], r_iq["model"][k], atol=0.0, rtol=0.0)
             self.assertTrue((root / "iql_run/snapshots/model.kanachan").is_file())

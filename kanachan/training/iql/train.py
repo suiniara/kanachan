@@ -65,31 +65,37 @@ def _normalize_rewrite_arg(val: str | int | None, mapping: dict[str, int], *, up
 def _build_optional_scheduler(
     optimizer: Optimizer, optimizer_config: Any
 ) -> LRScheduler | None:
-    warmup_steps = int(getattr(optimizer_config, "warmup_steps", 0))
-    annealing_steps = int(getattr(optimizer_config, "annealing_steps", 0))
-    warmup_sched = (
-        torch.optim.lr_scheduler.LinearLR(
-            optimizer,
-            start_factor=float(optimizer_config.warmup_start_lr) / float(optimizer_config.learning_rate),
-            total_iters=warmup_steps,
+    return _config.optimizer.build_scheduler(optimizer, optimizer_config)
+
+
+def _validate_stage2_start(config: DictConfig) -> None:
+    if (
+        config.bc_initial_model is None and config.resume_from is None
+        and not getattr(config, "allow_from_scratch", False)
+    ):
+        raise ValueError(
+            "v2_joint requires bc_initial_model or resume_from. Set allow_from_scratch=true "
+            "only for an intentional cold start."
         )
-        if warmup_steps > 0
-        else None
-    )
-    anneal_sched = (
-        torch.optim.lr_scheduler.CosineAnnealingWarmRestarts(
-            optimizer,
-            annealing_steps,
-            int(optimizer_config.annealing_steps_factor),
+    warmup = config.warmup_transitions
+    if (
+        getattr(config, "sampling_mode", "shuffle") == "shuffle"
+        and not getattr(config, "prefill_full_pass", False)
+        and warmup is not None and warmup < config.batch_size <= config.replay_buffer_size
+    ):
+        logging.warning("Shuffle warmup_transitions=%d < batch_size=%d limits initial mixing.",
+                        warmup, config.batch_size)
+
+
+def _validate_payoff_scale(weights, *, allow_unscaled_payoffs: bool) -> None:
+    from kanachan.structured_v2 import validate_reward_weights
+
+    weights = validate_reward_weights(weights)
+    if not allow_unscaled_payoffs and max(abs(w) for w in weights) > 5.0:
+        raise ValueError(
+            "Large reward_weights can saturate default AWR at advantage ~1.0. Normalize "
+            "rank payoffs to O(1) or explicitly set allow_unscaled_payoffs=true."
         )
-        if annealing_steps > 0
-        else None
-    )
-    if warmup_sched is not None and anneal_sched is not None:
-        return torch.optim.lr_scheduler.SequentialLR(
-            optimizer, [warmup_sched, anneal_sched], [warmup_sched.total_iters]
-        )
-    return warmup_sched or anneal_sched
 
 
 def run_joint_v2_iql(
@@ -148,6 +154,13 @@ def run_joint_v2_iql(
         raise ValueError(f"Invalid expectile={config.expectile}.")
     if not math.isfinite(config.final_rank_weight) or config.final_rank_weight < 0.0:
         raise ValueError(f"Invalid final_rank_weight={config.final_rank_weight}.")
+    mc_value_weight = float(getattr(config, "mc_value_weight", 0.0))
+    awr_warmup_steps = int(getattr(config, "awr_warmup_steps", 0))
+    zero_init_critics = bool(getattr(config, "zero_init_critics", True))
+    if not math.isfinite(mc_value_weight) or mc_value_weight < 0.0:
+        raise ValueError("mc_value_weight must be finite and nonnegative.")
+    if awr_warmup_steps < 0:
+        raise ValueError("awr_warmup_steps must be nonnegative.")
     if not math.isfinite(config.kl_coef) or config.kl_coef < 0.0:
         raise ValueError(f"Invalid kl_coef={config.kl_coef}.")
     if not math.isfinite(config.awr_inv_temp_beta) or config.awr_inv_temp_beta <= 0.0:
@@ -176,6 +189,11 @@ def run_joint_v2_iql(
         )
     if int(config.num_quantiles) < 1:
         raise ValueError(f"num_quantiles must be >= 1, got {config.num_quantiles}.")
+    qr_loss_weight = getattr(config, "qr_loss_weight", None)
+    if qr_loss_weight is None:
+        qr_loss_weight = 1.0 / int(config.num_quantiles) if config.use_cql_quantile_head else 1.0
+    if not math.isfinite(qr_loss_weight) or qr_loss_weight < 0.0:
+        raise ValueError("qr_loss_weight must be finite and nonnegative.")
     if not math.isfinite(config.target_update_rate) or not 0.0 < config.target_update_rate <= 1.0:
         raise ValueError(f"Invalid target_update_rate={config.target_update_rate}.")
     if config.batch_size <= 0 or config.gradient_accumulation_steps <= 0:
@@ -250,6 +268,12 @@ def run_joint_v2_iql(
         getattr(config, "require_optimizer_progress", True)
     )
 
+    _validate_stage2_start(config)
+    reward_weights = getattr(config, "reward_weights", None)
+    allow_unscaled = bool(getattr(config, "allow_unscaled_payoffs", False))
+    if reward_weights is not None:
+        _validate_payoff_scale(reward_weights, allow_unscaled_payoffs=allow_unscaled)
+
     initialized_pg = False
     if world_size >= 2 and not torch.distributed.is_initialized():
         init_process_group(
@@ -315,6 +339,7 @@ def run_joint_v2_iql(
             warmup_transitions=config.warmup_transitions,
             reward_scheme=reward_scheme,
             reward_fn=custom_reward_fn,
+            reward_weights=tuple(reward_weights) if reward_weights is not None else None,
             reward_plugin_path=reward_plugin_path,
             grp=frozen_grp,
             score_unit=float(config.score_unit),
@@ -336,8 +361,10 @@ def run_joint_v2_iql(
             require_nonempty_uuid=require_nonempty_uuid,
             verify_source_per_rank=verify_source_per_rank,
             prefill_full_pass=bool(getattr(config, "prefill_full_pass", False)),
+            sampling_mode=str(getattr(config, "sampling_mode", "shuffle")),
         )
 
+        _validate_payoff_scale(dataset.reward_weights, allow_unscaled_payoffs=allow_unscaled)
         output_prefix = Path(HydraConfig.get().runtime.output_dir)
 
         if world_size >= 2:
@@ -367,6 +394,7 @@ def run_joint_v2_iql(
             n_d2_layers=int(config.encoder.n_d2_layers),
             use_rel_bias=bool(config.encoder.use_rel_bias),
             cand_self_attn=bool(config.encoder.cand_self_attn),
+            normalize_cand_branches=bool(getattr(config.encoder, "normalize_cand_branches", True)),
             head_type=str(config.encoder.head_type),
             enable_early_shape_hint=bool(getattr(config.encoder, "enable_early_shape_hint", False)),
             reward_weights=dataset.reward_weights,
@@ -374,10 +402,16 @@ def run_joint_v2_iql(
             expectile=float(config.expectile),
             discount_factor=float(config.discount_factor),
             awr_inv_temp_beta=float(config.awr_inv_temp_beta),
+            awr_warmup_steps=awr_warmup_steps,
+            zero_init_critics=zero_init_critics,
+            mc_value_weight=mc_value_weight,
+            qr_loss_weight=float(qr_loss_weight),
             awr_max_weight=float(config.awr_max_weight),
             kl_coef=float(config.kl_coef),
             keep_bc_anchor=bool(config.keep_bc_anchor),
             target_ema_tau=float(config.target_update_rate),
+            ema_backbone=bool(getattr(config, "ema_backbone", True)),
+            mask_overridden_skips=bool(getattr(config, "mask_overridden_skips", True)),
             final_rank=(float(config.final_rank_weight) > 0.0),
             final_rank_weight=float(config.final_rank_weight),
             freeze_decoder1=bool(config.freeze_decoder1),
@@ -393,6 +427,11 @@ def run_joint_v2_iql(
         )
 
         if config.bc_initial_model is not None:
+            from kanachan.training.core.dataset_fingerprint import sha256_file_bytes
+
+            _, bc_model_sha256 = sha256_file_bytes(Path(config.bc_initial_model))
+            if rank == 0:
+                logging.info("bc_model_sha256=%s", bc_model_sha256)
             teacher = load_model(Path(config.bc_initial_model), map_location="cpu")
             bodies = [m for m in teacher.modules() if type(m) is StructuredDualDecoder]
             heads = [m for m in teacher.modules() if type(m) is StructuredActionHead]
@@ -444,6 +483,17 @@ def run_joint_v2_iql(
             preloaded_resume_holder = [preloaded_payload]
             del preloaded_payload
 
+        # Freeze zero-rate parameters before DDP captures its reducer buckets.
+        optimizer = build_joint_iql_optimizer(
+            module,
+            base_lr=float(config.optimizer.learning_rate),
+            weight_decay=float(config.optimizer.weight_decay),
+            eps=float(config.optimizer.epsilon),
+            decoder1_lr_scale=float(config.decoder1_lr_scale),
+            shared_tile_emb_lr_scale=getattr(config, "shared_tile_emb_lr_scale", None),
+            device=device,
+        )
+
         if world_size >= 2:
             module.to(device=device)
             for p in module.parameters():
@@ -462,14 +512,6 @@ def run_joint_v2_iql(
         else:
             ddp_wrapped = None
 
-        optimizer = build_joint_iql_optimizer(
-            module,
-            base_lr=float(config.optimizer.learning_rate),
-            weight_decay=float(config.optimizer.weight_decay),
-            eps=float(config.optimizer.epsilon),
-            decoder1_lr_scale=float(config.decoder1_lr_scale),
-            device=device,
-        )
         validate_optimizer_parameter_coverage(
             module,
             optimizer,
@@ -504,16 +546,21 @@ def run_joint_v2_iql(
             "optimizer_type": str(config.optimizer.type),
             "epsilon": float(config.optimizer.epsilon),
             "warmup_steps": int(getattr(config.optimizer, "warmup_steps", 0)),
+            "annealing_schedule": str(getattr(config.optimizer, "annealing_schedule", "cosine")),
+            "min_lr_ratio": float(getattr(config.optimizer, "min_lr_ratio", 0.05)),
             "annealing_steps": int(getattr(config.optimizer, "annealing_steps", 0)),
             "annealing_steps_factor": int(getattr(config.optimizer, "annealing_steps_factor", 1)),
             "warmup_start_lr": float(getattr(config.optimizer, "warmup_start_lr", 0.0)),
         }
+        if dataset.sampling_mode != "reservoir":
+            training_cfg["sampling_mode"] = dataset.sampling_mode
         resolved_grp = dataset.grp if dataset.grp is not None else frozen_grp
         recipe = build_joint_iql_recipe(
             module,
             base_lr=float(config.optimizer.learning_rate),
             weight_decay=float(config.optimizer.weight_decay),
             decoder1_lr_scale=float(config.decoder1_lr_scale),
+            shared_tile_emb_lr_scale=getattr(config, "shared_tile_emb_lr_scale", None),
             grp=resolved_grp,
             data_sha256=dataset.data_sha256,
             source_data_sha256=dataset.source_data_sha256,
@@ -529,6 +576,11 @@ def run_joint_v2_iql(
             "grp_sha256": recipe["grp_sha256"],
             "use_cql_quantile_head": recipe["iql"]["use_cql_quantile_head"],
             "final_rank_weight": recipe["iql"]["final_rank_weight"],
+            "sampling_mode": dataset.sampling_mode,
+            "zero_init_critics": zero_init_critics,
+            "mc_value_weight": mc_value_weight,
+            "awr_warmup_steps": awr_warmup_steps,
+            "qr_loss_weight": qr_loss_weight,
             "kl_coef": recipe["iql"]["kl_coef"],
             "data_sha256": recipe["data_sha256"],
             "source_data_sha256": dataset.source_data_sha256,
@@ -538,6 +590,16 @@ def run_joint_v2_iql(
         }
         if rank == 0:
             logging.info("Model type: implicit Q-learning V2 joint (v2_joint)")
+            if dataset.prefill_full_pass:
+                logging.warning(
+                    "prefill_full_pass=True selects legacy reservoir sampling. "
+                    "First-pass training is limited to the buffer size. "
+                    "For full coverage use sampling_mode=shuffle prefill_full_pass=false."
+                )
+            logging.info(
+                "Sampling mode=%s, buffer=%d, prefill_full_pass=%s",
+                dataset.sampling_mode, dataset.reservoir_size, dataset.prefill_full_pass,
+            )
             logging.info("Architecture: %s (preset=%s, reward=%s)", arch_meta["architecture"], arch_meta["preset"], reward_scheme)
             _config.device.dump(
                 world_size=world_size,
@@ -586,6 +648,11 @@ def run_joint_v2_iql(
                 resume_from=config.resume_from,
                 preloaded_resume_payload=preloaded_resume_holder,
                 ddp_wrapped=ddp_wrapped,
+                log_interval=int(getattr(config, "log_interval", 50)),
+                verify_initial_anchor=(
+                    config.bc_initial_model is not None and config.resume_from is None
+                    and module.bc_anchor_backbone is not None
+                ),
                 max_steps=config.max_steps,
                 grad_accum_steps=int(config.gradient_accumulation_steps),
                 max_nonfinite_steps=(

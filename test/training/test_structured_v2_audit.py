@@ -640,7 +640,10 @@ class TestPreUpdateNumericalSafety(unittest.TestCase):
         closed = {1: 1, 2: 1, 3: 1, 11: 1, 12: 1, 13: 1, 21: 1, 22: 1, 23: 1, 31: 2, 32: 2}
         sp = torch.tensor([_make_sparse(seat=0, left=44 - k, closed37=closed, zimo=32) for k in range(4)], dtype=torch.int32)
         nu = torch.tensor([[0, 0, 25000, 25000, 25000, 25000]] * 4, dtype=torch.int32)
-        pr = torch.tensor([[0, 16, 2165] + [2165] * 106, [0, 16, 28, 2165] + [2165] * 105] * 2, dtype=torch.int32)
+        pr = torch.tensor([
+            [0, 164] + [2165] * 107, [0, 164, 9] + [2165] * 106,
+            [0, 164] + [2165] * 107, [0, 164, 89] + [2165] * 106,
+        ], dtype=torch.int32)
         ca = torch.tensor([[4, 44, 84, 130] + [PAD_ACTION_ID] * 28] * 4, dtype=torch.int32)
         rounds = build_round_trajectories_from_raw(
             sp, nu, pr, ca, torch.tensor([0, 1, 2, 3]), ["r0", "r0", "r1", "r1"],
@@ -1384,20 +1387,20 @@ class TestCompleteRoundTrajectoryReconstruction(unittest.TestCase):
             # South-3 (1, 2, 0): exhaustive draw where seat 0 declares Riichi -> leaves 1 kyotaku & rotates to South-4 (1, 3, 1)!
             s3_scores = h_posts[5]
             s3_post = (22000, 25000, 27000, 25000)
-            tok_d2 = 5 + 2 * 148 + 4 * 27 + 2
-            tok_d3 = 5 + 3 * 148 + 4 * 28 + 2
+            tok_d2 = 5 + 2 * 148 + 4 * 1
+            tok_d3 = 5 + 3 * 148 + 4 * 11
             tok_d0_r = 5 + 0 * 148 + 4 * 32 + 2 + 1
             kyot_rows.extend(
                 [
                     _make_rule_row(
                         "draw-kyot", game_mode=6, seat=2, chang=1, ju=2, ben=0, kyot_cur=0, left=69,
-                        scores=s3_scores, pr=[0], ca=[4, 44, 84, 130], act=3,
+                        scores=s3_scores, pr=[0], ca=[4, 44, 84, 130], act=0,
                         rs=(17, 20, 22, 26), delta=(-1000, 0, 0, 0),
                         next_ben=1, next_kyot=1, post_scores=s3_post, final_scores=h_fin_valid,
                     ),
                     _make_rule_row(
                         "draw-kyot", game_mode=6, seat=3, chang=1, ju=2, ben=0, kyot_cur=0, left=68,
-                        scores=s3_scores, pr=[0, tok_d2], ca=[4, 44, 84, 130], act=3,
+                        scores=s3_scores, pr=[0, tok_d2], ca=[4, 44, 84, 130], act=1,
                         rs=(17, 20, 22, 26), delta=(-1000, 0, 0, 0),
                         next_ben=1, next_kyot=1, post_scores=s3_post, final_scores=h_fin_valid,
                     ),
@@ -1426,7 +1429,7 @@ class TestCompleteRoundTrajectoryReconstruction(unittest.TestCase):
                 ),
                 _make_rule_row(
                     "draw-kyot", game_mode=6, seat=0, chang=1, ju=3, ben=1, kyot_cur=1, left=0,
-                    scores=s3_post, pr=[0, 5 + 3 * 148 + 4 * 27 + 2], ca=[4, 44, 84, 130], act=0,
+                    scores=s3_post, pr=[0, 5 + 3 * 148 + 4 * 1], ca=[4, 44, 84, 130], act=0,
                     rs=(16, 19, 22, 25), delta=(8000, 5000, -7000, -6000),
                     next_ben=0, next_kyot=1, post_scores=s4_post, final_scores=h_fin_valid,
                 ),
@@ -1455,9 +1458,9 @@ class TestCompleteRoundTrajectoryReconstruction(unittest.TestCase):
         pr = torch.tensor(
             [
                 [0, 16, 2165] + [2165] * 106,
-                [0, 16, 28, 2165] + [2165] * 105,
+                [0, 16, 9, 2165] + [2165] * 105,
                 [0, 16, 2165] + [2165] * 106,
-                [0, 16, 28, 2165] + [2165] * 105,
+                [0, 16, 9, 2165] + [2165] * 105,
             ],
             dtype=torch.int32,
         )
@@ -1543,8 +1546,8 @@ class TestParityExportInferenceAndSimulate(unittest.TestCase):
         pr = torch.tensor(
             [
                 [0] + [2165] * 108,  # zero non-DORA events -> exercises no_event_seat_emb!
-                [0, 16, 2165] + [2165] * 106,
-                [0, 16, 28, 52, 2165] + [2165] * 104,
+                [0, 9, 2165] + [2165] * 106,
+                [0, 9, 49, 52, 2165] + [2165] * 104,
             ],
             dtype=torch.int32,
         )
@@ -1666,7 +1669,7 @@ class TestParityExportInferenceAndSimulate(unittest.TestCase):
             closed = {1: 1, 2: 1, 3: 1, 11: 1, 12: 1, 13: 1, 21: 1, 22: 1, 23: 1, 31: 2, 32: 2}
             sp = torch.tensor([_make_sparse(seat=0, left=44 - k, closed37=closed, zimo=32) for k in range(2)], dtype=torch.int32)
             nu = torch.tensor([[0, 0, 25000, 25000, 25000, 25000]] * 2, dtype=torch.int32)
-            pr = torch.tensor([[0, 16, 2165] + [2165] * 106, [0, 16, 28, 2165] + [2165] * 105], dtype=torch.int32)
+            pr = torch.tensor([[0, 16, 2165] + [2165] * 106, [0, 16, 9, 2165] + [2165] * 105], dtype=torch.int32)
             ca = torch.tensor([[4, 44, 84, 130] + [PAD_ACTION_ID] * 28] * 2, dtype=torch.int32)
             rounds = build_round_trajectories_from_raw(sp, nu, pr, ca, torch.tensor([0, 1]), ["r0", "r0"])
             bm = TrajectoryBCModel(
@@ -1745,7 +1748,10 @@ class TestNonDifferentiableAndGraphSafety(unittest.TestCase):
         closed = {1: 1, 2: 1, 3: 1, 11: 1, 12: 1, 13: 1, 21: 1, 22: 1, 23: 1, 31: 2, 32: 2}
         sp = torch.tensor([_make_sparse(seat=0, left=44 - k, closed37=closed, zimo=32) for k in range(4)], dtype=torch.int32)
         nu = torch.tensor([[0, 0, 25000, 25000, 25000, 25000]] * 4, dtype=torch.int32)
-        pr = torch.tensor([[0, 16, 2165] + [2165] * 106, [0, 16, 28, 2165] + [2165] * 105] * 2, dtype=torch.int32)
+        pr = torch.tensor([
+            [0, 164] + [2165] * 107, [0, 164, 9] + [2165] * 106,
+            [0, 164] + [2165] * 107, [0, 164, 89] + [2165] * 106,
+        ], dtype=torch.int32)
         ca = torch.tensor([[4, 44, 84, 130] + [PAD_ACTION_ID] * 28] * 4, dtype=torch.int32)
         rounds = build_round_trajectories_from_raw(
             sp, nu, pr, ca, torch.tensor([0, 1, 2, 3]), ["r0", "r0", "r1", "r1"],

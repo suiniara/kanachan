@@ -93,6 +93,35 @@ def validate_bc(lines, metadata):
     return seats
 
 
+def check_terminal_identity(uuid, seat, scores, previous=None):
+    """Return updated seat mask and scores for one UUID."""
+    scores = tuple(scores)
+    if len(scores) != 4 or not 0 <= seat < 4:
+        raise ValueError("Expected one seat and four terminal scores.")
+    mask, expected = previous or (0, scores)
+    if mask & (1 << seat):
+        raise ValueError(f"Duplicate terminal trajectory for (uuid={uuid!r}, seat={seat}).")
+    if scores != expected:
+        raise ValueError(f"Inconsistent cross-seat terminal scores for uuid={uuid!r}.")
+    return mask | (1 << seat), scores
+
+
+def validate_rl_terminals(lines):
+    """Audit an arbitrary stream of shards, including non-adjacent duplicate UUIDs."""
+    games = {}
+    for line in lines:
+        fields = line.rstrip("\r\n").split("\t")
+        if len(fields) in (10, 12):
+            continue
+        if len(fields) != 8 or not fields[0].strip():
+            raise ValueError("Expected a source-v3 RL terminal with a nonempty UUID.")
+        uuid = fields[0]
+        seat = integers(fields[1])[c.SEAT_INDEX] - c.SEAT_OFFSET
+        results = integers(fields[-1])
+        games[uuid] = check_terminal_identity(uuid, seat, results[10:14], games.get(uuid))
+    return len(games)
+
+
 def validate_rl(lines, metadata, expected_rows, expected_seats):
     terminal = Counter()
     rows = 0

@@ -507,6 +507,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
                 self.assertEqual(train.call_args.kwargs["prefetch_workers"], 1)
 
             iql = config(JointV2Config, Path(tmp) / "train.rl.tsv")
+            iql.allow_from_scratch = True
             with mock.patch("kanachan.training.iql.streaming_v2.StreamingIQLDataset", side_effect=StopIteration) as data:
                 with self.assertRaises(StopIteration):
                     run_joint_v2_iql(iql, **runtime)
@@ -1182,6 +1183,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
 
             env = dict(os.environ, PYTHONPATH=str(REPO_ROOT), TORCHDYNAMO_DISABLE="1", HYDRA_FULL_ERROR="1")
             common_iql = [
+                "allow_from_scratch=true",
                 "device=cpu",
                 "encoder=v2_tiny",
                 "encoder.dimension=64",
@@ -1973,9 +1975,14 @@ class AuditFixesRegressionTests(unittest.TestCase):
         )
         bc_fp.backbone.register_buffer("test_int_buf", torch.tensor([11], dtype=torch.int64))
         iql_bf.backbone.register_buffer("test_int_buf", torch.tensor([0], dtype=torch.int64))
+        if iql_bf.backbone_target is not None:
+            iql_bf.backbone_target.register_buffer("test_int_buf", torch.tensor([0], dtype=torch.int64))
         iql_bf.init_from_bc(bc_fp.backbone, bc_fp.policy_head)
         self.assertEqual(iql_bf.backbone.test_int_buf.dtype, torch.int64)
         self.assertEqual(int(iql_bf.backbone.test_int_buf.item()), 11)
+        if iql_bf.backbone_target is not None:
+            self.assertEqual(iql_bf.backbone_target.test_int_buf.dtype, torch.int64)
+            self.assertEqual(int(iql_bf.backbone_target.test_int_buf.item()), 11)
 
         iql_f32 = JointStructuredIQLModule(
             preset="v2_tiny", dimension=64, num_heads=4, dim_feedforward=128,
@@ -2955,6 +2962,8 @@ class AuditFixesRegressionTests(unittest.TestCase):
                 "done": torch.zeros((100,), dtype=torch.bool),
                 "eog": torch.zeros((100,), dtype=torch.bool),
                 "final_rank": torch.zeros((100,), dtype=torch.int8),
+                "final_rank_weight": torch.full((100,), 0.01),
+                "mc_return": torch.zeros(100),
             }
             res.ingest_game(dummy_game, g_in)
             g_s1 = torch.Generator(device="cpu").manual_seed(99)
@@ -3391,7 +3400,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
             sp_pair[1, 6] = sp_pair[0, 6]
             pr_pair = torch.tensor([
                 _pad_prog([_dahai(1, 14)]),
-                _pad_prog([_dahai(1, 14), _dahai(2, 22)]),
+                _pad_prog([_dahai(1, 14), _dahai(0, 1)]),
             ], dtype=torch.int32)
             trajectory = build_round_trajectories_from_raw(
                 sp_pair, nu_mix, pr_pair, ca_mix, act_mix, ["green", "green"]

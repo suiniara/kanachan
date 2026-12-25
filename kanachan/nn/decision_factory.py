@@ -46,7 +46,8 @@ def backbone_kwargs(config, *, checkpointing, dtype):
             "include_room_level": bool(getattr(config, "include_room_level", False)),
             "rope_base": config.rope_base,
             "checkpointing": checkpointing,
-            "schema": structured_v2_schema(),
+            "normalize_cand_branches": getattr(config, "normalize_cand_branches", True),
+            "schema": structured_v2_schema(getattr(config, "normalize_cand_branches", True)),
             "device": torch.device("cpu"),
             "dtype": dtype,
         }

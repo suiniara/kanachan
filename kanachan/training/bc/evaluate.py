@@ -31,6 +31,8 @@ def evaluate(
     num_samples = 0
     total_loss = 0.0
     num_correct = 0
+    choice_count = choice_correct = 0
+    choice_loss = 0.0
     random_accuracy = 0.0
     try:
         for batch in data_loader:
@@ -50,14 +52,21 @@ def evaluate(
             if "log_probs" not in features:
                 raise RuntimeError("Expected a BC model producing log_probs.")
             log_probs = features["log_probs"]
-            loss = nn.functional.nll_loss(log_probs, targets, reduction="sum")
+            losses = nn.functional.nll_loss(log_probs, targets, reduction="none")
+            loss = losses.sum()
             if not math.isfinite(loss.item()):
                 raise RuntimeError("Validation loss is not finite.")
             total_loss += loss.item()
-            num_correct += int((log_probs.argmax(1) == targets).sum().item())
+            prediction = features["action"] if "action" in features else log_probs.argmax(1)
+            correct = prediction.reshape_as(targets) == targets
+            num_correct += int(correct.sum().item())
             valid_actions = (
                 features["candidates"] < NUM_TYPES_OF_ACTIONS
             ).sum(1)
+            choice = valid_actions >= 2
+            choice_count += int(choice.sum().item())
+            choice_correct += int((correct & choice).sum().item())
+            choice_loss += float(losses[choice].double().sum().item())
             random_accuracy += float(
                 valid_actions.double().reciprocal().sum().item()
             )
@@ -70,6 +79,9 @@ def evaluate(
         raise RuntimeError("The validation data contains no samples.")
     return {
         "num_samples": num_samples,
+        "num_choice_steps": choice_count,
+        "choice_action_accuracy": choice_correct / choice_count if choice_count else 0.0,
+        "choice_negative_log_likelihood": choice_loss / choice_count if choice_count else 0.0,
         "negative_log_likelihood": total_loss / num_samples,
         "action_accuracy": num_correct / num_samples,
         "random_action_accuracy": random_accuracy / num_samples,

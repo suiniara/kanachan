@@ -87,6 +87,14 @@ def _load_model(state: Any, map_location: torch.device | None) -> Any:
             "structured_v2 schema."
         )
 
+    if module_name == "kanachan.nn.structured_dual_decoder" and class_name == "StructuredDualDecoder":
+        # Older portable actors had no gains and concatenated raw branches.
+        schema = kwargs["schema"]
+        if isinstance(schema, dict):
+            if "normalize_cand_branches" not in schema:
+                schema = kwargs["schema"] = {**schema, "normalize_cand_branches": False}
+            kwargs.setdefault("normalize_cand_branches", schema["normalize_cand_branches"])
+
     model: nn.Module = _class(*args, **kwargs)
 
     if "state_dict" in state:

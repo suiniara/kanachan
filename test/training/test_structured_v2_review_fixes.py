@@ -658,6 +658,11 @@ class TestStructuredV2ReviewFixes(unittest.TestCase):
 
         # Global zero choices (all forced K=1): graph stays connected, policy/CQL zero, V/Q/QR update
         mod_f = _build_iql_with_kl_qr_fr(dev)
+        # New critics start exactly at V=Q=0. Give the forced rows a known,
+        # nonzero expectile target to test that V still learns from them.
+        with torch.no_grad():
+            mod_f.q1_target_head.v_fc2.bias.fill_(0.5)
+            mod_f.q2_target_head.v_fc2.bias.fill_(0.75)
         opt_f = build_joint_iql_optimizer(mod_f, base_lr=1e-3, weight_decay=0.01, device=dev)
         rec_f = build_joint_iql_recipe(mod_f, base_lr=1e-3, weight_decay=0.01, decoder1_lr_scale=0.25)
         v_pre = mod_f.value_head.layers[2].weight.detach().clone()
@@ -671,7 +676,7 @@ class TestStructuredV2ReviewFixes(unittest.TestCase):
         self.assertEqual(res_f["optimizer_steps"], 1)
         self.assertFalse(torch.equal(v_pre, mod_f.value_head.layers[2].weight))
 
-        # FinalRank check on next["results"] + sparse: normalized by total real decisions (NOT EOG count)
+        # Legacy next["results"] + sparse labels are valid only on EOG rows.
         mbs_res = _make_uneven_iql_microbatches(use_results=True)
         full_res_ab = _cat_rl_batches([mbs_res["A"], mbs_res["B"]])
         ref_res_grads, ref_res_state, _ = _direct_full_ref(full_res_ab)
@@ -694,7 +699,7 @@ class TestStructuredV2ReviewFixes(unittest.TestCase):
         _assert_state_close(cap_r, ref_res_grads, atol=1e-5, rtol=1e-5, path="final_rank_results_grads")
         _assert_iql_state_match(mod_r.state_dict(), ref_res_state, atol=1e-5, rtol=1e-5, path="final_rank_results_state")
 
-        # Verify FinalRank scales as 1 / N_total (NOT 1 / N_eog): adding non-EOG rows halves FinalRank gradient
+        # An unlabeled non-EOG row must leave the terminal rank gradient unchanged.
         eog_row = _make_custom_rl_batch(
             cands_list=[[4, 44]], actions_list=[0], seed=55, eog_mask=[True], use_results=True
         )
@@ -702,14 +707,17 @@ class TestStructuredV2ReviewFixes(unittest.TestCase):
             cands_list=[[4, 44]], actions_list=[1], seed=56, eog_mask=[False], use_results=True
         )
         m_fr1 = _build_iql_with_kl_qr_fr(dev)
-        m_fr1.final_rank_weight = 100.0
+        m_fr1.final_rank_weight = 1.0
         m_fr1(eog_row)["loss"].backward()
         g_fr_1 = m_fr1.value_head.final_rank.weight.grad.detach().clone()  # type: ignore[union-attr]
         m_fr2 = _build_iql_with_kl_qr_fr(dev)
-        m_fr2.final_rank_weight = 100.0
-        m_fr2(_cat_rl_batches([eog_row, non_eog_row]))["loss"].backward()
+        m_fr2.final_rank_weight = 1.0
+        out_fr2 = m_fr2(_cat_rl_batches([eog_row, non_eog_row]))
+        self.assertEqual(out_fr2["rank_den"].item(), 1.0)
+        out_fr2["loss"].backward()
         g_fr_2 = m_fr2.value_head.final_rank.weight.grad.detach().clone()  # type: ignore[union-attr]
-        torch.testing.assert_close(g_fr_2, 0.5 * g_fr_1, atol=1e-6, rtol=1e-6)
+        self.assertGreater(float(g_fr_1.abs().sum()), 0.0)
+        torch.testing.assert_close(g_fr_2, g_fr_1, atol=1e-6, rtol=1e-6)
 
         # 2-rank DDP verification across all scenarios
         require_or_skip_distributed(self, context="2-rank IQL choice-count normalization")
@@ -787,6 +795,7 @@ class TestStructuredV2ReviewFixes(unittest.TestCase):
 
         # flat546 module preserves backbone ablation (no candidate tokens / cand_dyn_router)
         mod = JointStructuredIQLModule(
+            zero_init_critics=False,  # Exercise action-specific readouts before any update.
             preset="v2_tiny",
             dimension=48,
             num_heads=4,
@@ -1208,10 +1217,11 @@ class TestStructuredV2ReviewFixes(unittest.TestCase):
 
                     # 2. Single-worker failing while close() is stopping
                     single_entered = threading.Event()
+                    pf1: BoundedRoundPrefetcher | None = None
 
                     def _single_fail_on_stop(idxs: Any) -> Any:
                         single_entered.set()
-                        while not pf1._stop.is_set():
+                        while pf1 is None or not pf1._stop.is_set():
                             time.sleep(0.01)
                         raise RuntimeError("single worker stop-race boom")
 

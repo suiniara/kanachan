@@ -36,6 +36,12 @@ class Config:
     use_final_rank_head: bool = False
     final_rank_weight: float = 0.0
     label_smoothing: float = 0.0
+    handle_overridden_skips: str = "partial_label"
+    min_observer_grade: int | None = None
+    grade_weights: list[float] | None = None
+    validation_data: Path | None = None
+    validation_interval: int = 0
+    validation_max_rounds: int = 2048
     suit_augmentation: bool = False
     aug_seed: int = 1337
     sampler_seed: int = 42

@@ -7,7 +7,7 @@ import hashlib
 import json
 import logging
 import math
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, fields
 from pathlib import Path
 from typing import Any, Iterator, Sequence
@@ -47,6 +47,7 @@ from kanachan.nn.structured_dual_decoder import (
 )
 from kanachan.structured_v2 import (
     ACTION_FAMILY_NAMES,
+    action_family_id,
     DEFAULT_REWARD_WEIGHTS,
     KANACHAN_ACTION_MANIFEST,
     KANACHAN_ACTION_MANIFEST_SHA256,
@@ -74,6 +75,9 @@ from kanachan.training.core.optimizers import (
     move_optimizer_state,
     sync_ddp_step_status,
     validate_optimizer_parameter_coverage,
+)
+from kanachan.training.core.public_actions import (
+    PON, SKIP, check_call_source, compatible_calls, decode_public_action, override_limit,
 )
 from kanachan.training.core.ranking import scores_to_ranks
 from kanachan.training.online.state import atomic_save, capture_rng, cpu_state, restore_rng
@@ -128,6 +132,8 @@ class RoundTrajectory:
     observer_total_steps: int | None = None
     uuid: str = ""
     observer_seat: int = 0
+    observer_grade: int = 0
+    override_limits: Tensor | None = None  # exclusive call-ID bounds per decision
 
 
 def _open_tsv(path: Path):
@@ -298,22 +304,24 @@ def _format_round_key_ctx(key: Any) -> str:
     return repr(key)
 
 
-def _decode_prog_token(tok: int) -> tuple[str, int, bool]:
-    """Decode one progression action token into (kind, actor_abs, is_riichi_discard)."""
-    if 5 <= tok < 597:
-        v = tok - 5
-        return "dahai", v // 148, bool((v % 148) & 1)
-    if 597 <= tok < 957:
-        return "chi", (tok - 597) // 90, False
-    if 957 <= tok < 1437:
-        return "pon", (tok - 957) // 120, False
-    if 1437 <= tok < 1881:
-        return "dmk", (tok - 1437) // 111, False
-    if 1881 <= tok < 2017:
-        return "ankan", (tok - 1881) // 34, False
-    if 2017 <= tok < 2165:
-        return "kakan", (tok - 2017) // 37, False
-    raise ValueError(f"Unsupported or invalid progression token: {tok}.")
+def _check_public_action(
+    token: int, previous: int, actions: set[int], *, dealer: int, opening: bool, ctx: str,
+) -> None:
+    """Match the public action exactly. Only the dealer opening has ambiguous moqie."""
+    kind, actor, expected = decode_public_action(token)
+    allowed = {expected}
+    if kind == "dahai" and opening and actor == dealer:
+        # Annotation::Annotation retries with moqie=1 on the opening hand.
+        allowed.add(expected | 2)
+    if not actions.intersection(allowed):
+        raise ValueError(
+            f"{ctx}: Incomplete round (seat {actor} has actions {sorted(actions)}, "
+            f"none matching {kind}, expected exact action {sorted(allowed)})."
+        )
+    try:
+        check_call_source(previous, actor, expected)
+    except ValueError as exc:
+        raise ValueError(f"{ctx}: {exc}") from exc
 
 
 def _order_and_validate_prefix_steps(
@@ -325,6 +333,7 @@ def _order_and_validate_prefix_steps(
     *,
     ctx: Any,
     check_v2_events: bool = True,
+    actions: Tensor | None = None,
 ) -> list[int]:
     """Order steps chronologically and reject duplicates or divergent/non-prefix histories."""
     ctx_str = ctx if isinstance(ctx, str) else _format_round_key_ctx(ctx)
@@ -367,6 +376,18 @@ def _order_and_validate_prefix_steps(
             )
 
         if check_v2_events:
+            if actions is not None and u_plen > prev_plen:
+                chosen = int(ca_t[prev_u, int(actions[prev_u])])
+                if chosen < 219 or 222 <= chosen < 543:
+                    token = int(pr_t[u, prev_plen])
+                    _, actor, _ = decode_public_action(token)
+                    seat = int(sp_t[prev_u, SEAT_INDEX]) - SEAT_OFFSET
+                    if seat != actor:
+                        raise ValueError(f"{ctx_str}: Expected public action by seat {seat}, got {actor}.")
+                    _check_public_action(
+                        token, int(prev_pr[-1]), {chosen}, dealer=int(sp_t[prev_u, 8]) - 78,
+                        opening=prev_plen == 1, ctx=ctx_str,
+                    )
             prev_ev_len = int(ev_lens[prev_u])
             u_ev_len = int(ev_lens[u])
             if u_ev_len < prev_ev_len or not torch.equal(
@@ -414,13 +435,13 @@ def _validate_games_completeness(
         if info.get("init_nu") is None:
             raise ValueError(f"{r_ctx}: Missing initial round state at dealer opening progression=(0,).")
 
-        # Every non-riichi action (or non-dahai action even during riichi) must have a recorded step
-        # whose chosen action matches the progression event family (preventing SKIP from masquerading as draw+discard).
+        # Forced post-riichi discards need no annotation. Verify all other actions exactly.
         seat_pr_actions: dict[tuple[int, tuple[int, ...]], set[int]] = info.get("seat_pr_actions", {})
         riichi_active = [False, False, False, False]
         for i in range(1, len(max_pr)):
             try:
-                kind, actor, is_riichi = _decode_prog_token(max_pr[i])
+                kind, actor, event_action = decode_public_action(max_pr[i])
+                is_riichi = kind == "dahai" and bool(event_action & 1)
             except ValueError as exc:
                 raise ValueError(f"{r_ctx}: {exc}") from exc
             if (not riichi_active[actor]) or (kind != "dahai"):
@@ -430,29 +451,10 @@ def _validate_games_completeness(
                         f"{r_ctx}: Incomplete round (missing seat {actor} decision at progression length {i} for {kind})."
                     )
                 chosen_acts = seat_pr_actions.get((actor, prefix_i), set())
-                if chosen_acts:
-                    if kind == "dahai":
-                        act_ok = any(
-                            0 <= a < 148 and bool(a & 1) == is_riichi
-                            for a in chosen_acts
-                        )
-                    elif kind == "ankan":
-                        act_ok = any(148 <= a < 182 for a in chosen_acts)
-                    elif kind == "kakan":
-                        act_ok = any(182 <= a < 219 for a in chosen_acts)
-                    elif kind == "chi":
-                        act_ok = any(222 <= a < 312 for a in chosen_acts)
-                    elif kind == "pon":
-                        act_ok = any(312 <= a < 432 for a in chosen_acts)
-                    elif kind == "dmk":
-                        act_ok = any(432 <= a < 543 for a in chosen_acts)
-                    else:
-                        act_ok = False
-                    if not act_ok:
-                        raise ValueError(
-                            f"{r_ctx}: Incomplete round (seat {actor} at progression length {i} "
-                            f"has actions {sorted(chosen_acts)}, none matching {kind}, is_riichi={is_riichi})."
-                        )
+                _check_public_action(
+                    max_pr[i], max_pr[i - 1], chosen_acts,
+                    dealer=ju, opening=i == 1, ctx=f"{r_ctx}, progression length {i}",
+                )
             if is_riichi:
                 riichi_active[actor] = True
 
@@ -479,7 +481,7 @@ def _validate_games_completeness(
                     ron_winners.add(winner)
                     if len(max_pr) < 2:
                         raise ValueError(f"{r_ctx}: Missing event triggering ron in round_summary={rs_raw}.")
-                    trigger, discarder, _ = _decode_prog_token(max_pr[-1])
+                    trigger, discarder, _ = decode_public_action(max_pr[-1])
                     if trigger not in {"dahai", "ankan", "kakan"} or loser != discarder:
                         raise ValueError(
                             f"{r_ctx}: Ron loser {loser} disagrees with last event "
@@ -572,7 +574,22 @@ def _validate_games_completeness(
 
             cc, cj, cb, curr_info = rlist[pos + 1]
             c_init = curr_info["init_nu"]
-            if c_init[0] != cb or c_init[1] != prev_res[5] or c_init[2:6] != prev_res[6:10]:
+            # Legacy C++ annotator Bug #3: on abortive draw (RecordLiuJu), onLiuju() only
+            # incremented liqibang on the declaring player while outputting player_states[0],
+            # omitting non-seat-0 final riichi sticks from prev_res[5] even though c_init
+            # starts the next round with the exact 100,000-conserved scores and riichi sticks.
+            legacy_abortive_riichi_bug = (
+                prev_rs == (28,)
+                and c_init[0] == cb
+                and c_init[2:6] == prev_res[6:10]
+                and (sum(prev_res[6:10]) + 1000 * c_init[1]) == 100000
+                and prev_res[5] < c_init[1]
+            )
+            if (
+                c_init[0] != cb
+                or c_init[2:6] != prev_res[6:10]
+                or (c_init[1] != prev_res[5] and not legacy_abortive_riichi_bug)
+            ):
                 raise ValueError(
                     f"{p_ctx}: Score/riichi carryover mismatch into round=({cc}, {cj}, {cb}); "
                     f"prev results={prev_res[4:10]} vs next init={c_init}."
@@ -632,6 +649,7 @@ def _validate_and_stage_bc_lines(
     seen_labeled: bool | None = None
 
     phys_rounds: dict[tuple[str, int, int, int], dict[str, Any]] = {}
+    histories: dict[tuple[str, int, int, int], tuple[int, ...]] = {}
 
     for line_no, line in line_iter:
         uuid, sp, nu, pr, ca, act, final_scores, rs_raw, res_raw, pr_len = _parse_bc_line_full(
@@ -671,8 +689,11 @@ def _validate_and_stage_bc_lines(
         else:
             scores_by_game[uuid] = final_scores
 
+        phys_key = (uuid, chang, ju, nu[0])
+        pr_tuple = tuple(pr[:pr_len])
+        if pr_len > len(histories.get(phys_key, ())):
+            histories[phys_key] = pr_tuple
         if rs_raw is not None and res_raw is not None:
-            phys_key = (uuid, chang, ju, nu[0])
             pinfo = phys_rounds.get(phys_key)
             step_table_ok = (nu[2] + nu[3] + nu[4] + nu[5] + 1000 * nu[1]) == 100000
             if pinfo is None:
@@ -704,7 +725,6 @@ def _validate_and_stage_bc_lines(
                     raise ValueError(
                         f"{l_ctx}: Conflicting round_summary/results within physical round."
                     )
-            pr_tuple = tuple(pr[:pr_len])
             pinfo["all_prs"].append(pr_tuple)
             pinfo["seat_prs"].setdefault(seat, set()).add(pr_tuple)
             pinfo["seat_pr_actions"].setdefault((seat, pr_tuple), set()).add(ca[act])
@@ -728,6 +748,9 @@ def _validate_and_stage_bc_lines(
 
     if not allow_incomplete:
         _validate_games_completeness(game_meta, phys_rounds)
+    # Resolve responses using the longest history across ALL observer seats.
+    # A player's own last decision may precede another seat's call or ron.
+    summaries = {key: info["rs_raw"] for key, info in phys_rounds.items()}
     phys_rounds.clear()
 
     # Scores and labeling have already been checked for consistency across all rows.
@@ -752,11 +775,30 @@ def _validate_and_stage_bc_lines(
             reward_weights=weights,
             include_room_level=False,
         )
-        order = _order_and_validate_prefix_steps(sp_t, nu_t, pr_t, ca_t, feats, ctx=key)
+        # Complete rounds were checked against all seats above. On a partial
+        # source we can still verify consecutive observed prefixes per seat.
+        order = _order_and_validate_prefix_steps(
+            sp_t, nu_t, pr_t, ca_t, feats, ctx=key, actions=act_t if allow_incomplete else None,
+        )
         sub_idx = torch.tensor(order, dtype=torch.long)
         ev_lens = feats["v2_event_len"]
         last_i = order[-1]
         l_r = int(ev_lens[last_i].item())
+        seat = int(key[1]) - SEAT_OFFSET
+        grade = steps[0][0][2 + seat] - 7 - 16 * seat
+        if not 0 <= grade < 16:
+            raise ValueError(f"{key}: Invalid observer grade {grade}.")
+        if any(s[0][2 + seat] != steps[0][0][2 + seat] for s in steps):
+            raise ValueError(f"{key}: Observer grade changed within a round.")
+        phys_key = (key[0], key[2] - 75, key[3] - 78, key[4])
+        history = histories.get(phys_key)
+        limits = torch.zeros(len(order), dtype=torch.int16)
+        for pos, idx in enumerate(order):
+            _, _, pr, ca, act, length = steps[idx]
+            if ca[act] != SKIP or history is None or tuple(pr[:length]) != history[:length]:
+                continue
+            following = history[length] if length < len(history) else None
+            limits[pos] = override_limit(seat, pr[length - 1], following, summaries.get(phys_key, ()))
         obs_key = (str(key[0]), int(key[1]))
         final_rank = ranks_by_game[obs_key[0]][obs_key[1] - SEAT_OFFSET] if seen_labeled else None
         obs_step_totals[obs_key] = obs_step_totals.get(obs_key, 0) + int(sub_idx.numel())
@@ -784,6 +826,8 @@ def _validate_and_stage_bc_lines(
                         observer_total_steps=0,
                         uuid=obs_key[0],
                         observer_seat=obs_key[1] - SEAT_OFFSET,
+                        observer_grade=grade,
+                        override_limits=limits,
                     ),
                 )
             )
@@ -794,6 +838,8 @@ def _validate_and_stage_bc_lines(
                     {
                         "uuid": obs_key[0],
                         "observer_seat": obs_key[1] - SEAT_OFFSET,
+                        "observer_grade": grade,
+                        "override_limits": limits,
                         "round_event_len": l_r,
                         "sp_t": sp_t[sub_idx],
                         "nu_t": nu_t[sub_idx],
@@ -984,7 +1030,7 @@ def build_round_trajectories_from_raw(
             )
         sub_feats = {k: v[sub] for k, v in feats.items()}
         local_order = _order_and_validate_prefix_steps(
-            sub_sp, sub_nu, pr[sub], ca[sub], sub_feats, ctx=gid, check_v2_events=True
+            sub_sp, sub_nu, pr[sub], ca[sub], sub_feats, ctx=gid, check_v2_events=True, actions=actions[sub]
         )
         order = sub[torch.tensor(local_order, dtype=torch.long)]
         last_i = int(order[-1].item())
@@ -1018,6 +1064,7 @@ def build_round_trajectories_from_raw(
                 observer_total_steps=t_player,
                 uuid=str(gid),
                 observer_seat=obs_seat,
+                observer_grade=int(sub_sp[0, 2 + obs_seat]) - 7 - 16 * obs_seat,
             )
         )
     return InMemoryRoundBCDataSource(
@@ -1069,6 +1116,10 @@ class LengthBucketBatchSampler:
             self.cursor = 0
             return
         perm = torch.randperm(n, generator=g).tolist()
+        if self.drop_last:
+            # Truncate the random permutation before sorting the last pool.
+            n -= n % self.batch_size
+            perm = perm[:n]
         pool_sz = max(self.batch_size, self.batch_size * self.bucket_mult)
         all_batches: list[list[int]] = []
         for s in range(0, n, pool_sz):
@@ -1217,6 +1268,21 @@ def _permute_events_only(events: Tensor, perm_idx: int) -> Tensor:
     return ev
 
 
+def _round_override_limits(r: RoundTrajectory) -> Tensor:
+    if r.override_limits is not None:
+        return r.override_limits
+    # Raw/incomplete trajectories can still expose the next public pon/kan.
+    pos = r.decision_event_len.long()
+    nxt = r.round_events[pos.clamp_max(r.round_event_len - 1)]
+    prev = r.round_events[(pos - 1).clamp_min(0)]
+    higher = (
+        (pos < r.round_event_len) & (prev[:, 0] == 3) & (nxt[:, 1] != 0)
+        & ((nxt[:, 0] == 6) | (nxt[:, 0] == 7))
+        & (nxt[:, 2] == prev[:, 1]) & (nxt[:, 3] == prev[:, 3])
+    )
+    return higher.short() * PON
+
+
 def collate_round_batch(
     rounds: Sequence[RoundTrajectory],
     *,
@@ -1246,6 +1312,8 @@ def collate_round_batch(
     action_idx = torch.zeros((bsz_r, t_max), dtype=torch.int64)
     final_rank = torch.full((bsz_r, t_max), -1, dtype=torch.int64)
     final_rank_weight = torch.zeros((bsz_r, t_max), dtype=torch.float32)
+    observer_grade = torch.tensor([r.observer_grade for r in rounds], dtype=torch.long)
+    limits = torch.zeros((bsz_r, t_max), dtype=torch.int16)
     bw = float(batch_weight)
 
     for b, r in enumerate(rounds):
@@ -1313,6 +1381,7 @@ def collate_round_batch(
         cand_dyn[b, :t] = cdyn_s
         candidates[b, :t] = cands_s
         action_idx[b, :t] = act_s
+        limits[b, :t] = _round_override_limits(r)
         if r.final_rank is not None:
             final_rank[b, :t] = r.final_rank
         t_player = float(r.observer_total_steps if r.observer_total_steps is not None else t)
@@ -1322,7 +1391,14 @@ def collate_round_batch(
             )
         final_rank_weight[b, :t] = (FINAL_RANK_T_REF / max(1.0, t_player)) * bw
 
+    # Rebuild slot masks after suit augmentation, which can sort candidates.
+    chosen = candidates.gather(-1, action_idx.unsqueeze(-1)).squeeze(-1)
+    lower = compatible_calls(candidates, limits) & (chosen == SKIP).unsqueeze(-1)
+    compat = lower.scatter(-1, action_idx.unsqueeze(-1), True)
     return {
+        "compat_mask": compat,
+        "overridden_skip": lower.any(-1),
+        "observer_grade": observer_grade,
         "round_events": round_events,
         "round_event_len": round_event_len,
         "decision_event_len": dec_event_len,
@@ -1342,118 +1418,94 @@ def collate_round_batch(
     }
 
 
+def _validation_counts(
+    backbone: StructuredDualDecoder, policy_head: StructuredActionHead,
+    batches: Iterable[dict[str, Tensor]], device: torch.device,
+) -> Tensor:
+    # Nine (weight, NLL, hits@1, hits@2) rows plus TP/FP/FN for three binary decisions.
+    counts = torch.zeros((12, 4), device=device, dtype=torch.float64)
+    families = torch.tensor([action_family_id(i) for i in range(NUM_TYPES_OF_ACTIONS)], device=device)
+    for batch in batches:
+        b = {k: v.to(device=device) for k, v in batch.items()}
+        active = b["decision_mask"].bool()
+        weight = b.get("batch_weight", counts.new_ones(())).double()
+        if weight.ndim == 1 and weight.numel() == active.shape[0]:
+            weight = weight[:, None]
+        weight = weight.expand_as(active)[active]
+        out = backbone.forward_round_trajectory(
+            b["round_events"], b["round_event_len"], b["decision_event_len"], active,
+            b["v2_tile_feats"], b["v2_global_feats"], b["v2_player_feats"],
+            b["v2_cand_ids"], b["v2_cand_mask"], b["v2_cand_mode"], b["v2_cand_dyn"],
+        )
+        cands = b["candidates"][active]
+        actions = b["action"][active].long()
+        logits = policy_head(cands, out["encode"]).float()
+        legal = cands < NUM_TYPES_OF_ACTIONS
+        keep = (weight > 0) & (legal.sum(-1) >= 2)
+        if "overridden_skip" in b:
+            keep &= ~b["overridden_skip"][active].bool()
+        cands, actions, weight = cands[keep], actions[keep], weight[keep]
+        lp = F.log_softmax(logits[keep].masked_fill(~legal[keep], -torch.inf), dim=-1)
+        by_id = cands.argsort(dim=-1)
+        by_score = lp.gather(1, by_id).argsort(dim=-1, descending=True, stable=True)
+        top = by_id.gather(1, by_score[:, :2])
+        hits = top == actions[:, None]
+        nll = -lp.gather(1, actions[:, None]).squeeze(1)
+        target = cands.gather(1, actions[:, None]).squeeze(1)
+        pred = cands.gather(1, top[:, :1]).squeeze(1)
+        rows = torch.stack((weight, nll * weight, hits[:, 0] * weight, hits.any(-1) * weight), dim=1)
+        counts[:9].index_add_(0, families[target.long()], rows)
+        for row, indicator in enumerate((
+            lambda a: (a < 148) & (a % 2 == 1),
+            lambda a: (a >= 222) & (a < 543),
+            lambda a: (a == 219) | ((a >= 543) & (a < NUM_TYPES_OF_ACTIONS)),
+        ), start=9):
+            truth, positive = indicator(target), indicator(pred)
+            counts[row, :3] += (
+                torch.stack((truth & positive, ~truth & positive, truth & ~positive)) * weight
+            ).sum(dim=1)
+    return counts
+
+
 @torch.no_grad()
 def evaluate_9_action_families(
     backbone: StructuredDualDecoder,
     policy_head: StructuredActionHead,
-    batches: Sequence[dict[str, Tensor]],
+    batches: Iterable[dict[str, Tensor]],
     *,
     device: torch.device,
+    distributed: bool = False,
 ) -> dict[str, Any]:
-    """Compute per-family NLL, Top-1/Top-2 accuracy (K >= 2) and Riichi F1 (§4.2.3)."""
+    """Reduce weighted raw counts before computing choice-only metrics on unambiguous rows."""
+    modes = backbone.training, policy_head.training
     backbone.eval()
     policy_head.eval()
-    stats: dict[str, dict[str, float]] = {
-        fam: {"count": 0.0, "nll_sum": 0.0, "top1": 0.0, "top2": 0.0}
-        for fam in ACTION_FAMILY_NAMES
-    }
-    riichi_tp = riichi_fp = riichi_fn = 0.0
-
-    for batch in batches:
-        b_dev = {k: v.to(device=device) for k, v in batch.items()}
-        out = backbone.forward_round_trajectory(
-            b_dev["round_events"],
-            b_dev["round_event_len"],
-            b_dev["decision_event_len"],
-            b_dev["decision_mask"],
-            b_dev["v2_tile_feats"],
-            b_dev["v2_global_feats"],
-            b_dev["v2_player_feats"],
-            b_dev["v2_cand_ids"],
-            b_dev["v2_cand_mask"],
-            b_dev["v2_cand_mode"],
-            b_dev["v2_cand_dyn"],
+    try:
+        counts = ddp_sync_local_call(
+            lambda: _validation_counts(backbone, policy_head, batches, device),
+            is_ddp=distributed, phase="bc_validation",
         )
-        dmask = b_dev["decision_mask"].bool()
-        cands = b_dev["candidates"][dmask]
-        actions = b_dev["action"][dmask].long()
-        encode = out["encode"]
-        logits = policy_head(cands, encode).float()
-        cand_mask = cands < NUM_TYPES_OF_ACTIONS
-        has_choice = cand_mask.sum(dim=-1) >= 2
-
-        masked_logits = logits.masked_fill(~cand_mask, -torch.inf)
-        log_probs = F.log_softmax(masked_logits, dim=-1)
-        preds_top2 = torch.topk(masked_logits, k=min(2, masked_logits.shape[1]), dim=-1).indices
-
-        cands_cpu = cands.cpu()
-        acts_cpu = actions.cpu()
-        has_choice_cpu = has_choice.cpu()
-        lp_cpu = log_probs.cpu()
-        top2_cpu = preds_top2.cpu()
-
-        for i in range(int(acts_cpu.shape[0])):
-            if not bool(has_choice_cpu[i].item()):
-                continue
-            gt_idx = int(acts_cpu[i].item())
-            gt_gid = int(cands_cpu[i, gt_idx].item())
-            fam = classify_action_id(gt_gid)
-            nll = -float(lp_cpu[i, gt_idx].item())
-            p1 = int(top2_cpu[i, 0].item())
-            p2 = int(top2_cpu[i, 1].item()) if top2_cpu.shape[1] > 1 else p1
-            st = stats[fam]
-            st["count"] += 1.0
-            st["nll_sum"] += nll
-            st["top1"] += 1.0 if p1 == gt_idx else 0.0
-            st["top2"] += 1.0 if (gt_idx == p1 or gt_idx == p2) else 0.0
-
-            # Track Riichi F1 over states where at least one legal riichi candidate exists
-            legal_gids = cands_cpu[i][cands_cpu[i] < NUM_TYPES_OF_ACTIONS].tolist()
-            has_riichi_opt = any(
-                int(KANACHAN_ACTION_MANIFEST[g, 0]) == 0
-                and int(KANACHAN_ACTION_MANIFEST[g, 8]) == 1
-                for g in legal_gids
-            )
-            if has_riichi_opt:
-                pred_gid = int(cands_cpu[i, p1].item())
-                pred_riichi = (
-                    int(KANACHAN_ACTION_MANIFEST[pred_gid, 0]) == 0
-                    and int(KANACHAN_ACTION_MANIFEST[pred_gid, 8]) == 1
-                )
-                gt_riichi = fam == "DISCARD_RIICHI"
-                if pred_riichi and gt_riichi:
-                    riichi_tp += 1.0
-                elif pred_riichi and not gt_riichi:
-                    riichi_fp += 1.0
-                elif (not pred_riichi) and gt_riichi:
-                    riichi_fn += 1.0
-
+        if distributed and dist.is_initialized():
+            if dist.get_backend() == "gloo":
+                counts = counts.cpu()
+            dist.all_reduce(counts, op=dist.ReduceOp.SUM)
+    finally:
+        backbone.train(modes[0])
+        policy_head.train(modes[1])
+    counts = counts.cpu()
     result: dict[str, Any] = {}
-    tot_c = tot_nll = tot_t1 = tot_t2 = 0.0
-    for fam, st in stats.items():
-        c = st["count"]
-        tot_c += c
-        tot_nll += st["nll_sum"]
-        tot_t1 += st["top1"]
-        tot_t2 += st["top2"]
-        result[fam] = {
-            "count": int(c),
-            "nll": (st["nll_sum"] / c) if c > 0 else 0.0,
-            "top1_acc": (st["top1"] / c) if c > 0 else 0.0,
-            "top2_acc": (st["top2"] / c) if c > 0 else 0.0,
+    rows = torch.cat((counts[:9], counts[:9].sum(0, keepdim=True)))
+    for family, (n, nll, top1, top2) in zip((*ACTION_FAMILY_NAMES, "overall"), rows.tolist(), strict=True):
+        result[family] = {
+            "count": n, "nll": nll / n if n else 0.0,
+            "top1_acc": top1 / n if n else 0.0, "top2_acc": top2 / n if n else 0.0,
         }
-    prec = riichi_tp / max(1.0, riichi_tp + riichi_fp)
-    rec = riichi_tp / max(1.0, riichi_tp + riichi_fn)
-    f1 = (2.0 * prec * rec / (prec + rec)) if (prec + rec) > 0 else 0.0
-    result["overall"] = {
-        "count": int(tot_c),
-        "nll": (tot_nll / tot_c) if tot_c > 0 else 0.0,
-        "top1_acc": (tot_t1 / tot_c) if tot_c > 0 else 0.0,
-        "top2_acc": (tot_t2 / tot_c) if tot_c > 0 else 0.0,
-        "riichi_f1": f1,
-        "riichi_precision": prec,
-        "riichi_recall": rec,
-    }
+    for label, (tp, fp, fn, _) in zip(("riichi", "call", "win"), counts[9:].tolist(), strict=True):
+        result["overall"].update({
+            f"{label}_precision": tp / (tp + fp) if tp + fp else 0.0,
+            f"{label}_recall": tp / (tp + fn) if tp + fn else 0.0,
+            f"{label}_f1": 2 * tp / (2 * tp + fp + fn) if 2 * tp + fp + fn else 0.0,
+        })
     return result
 
 
@@ -1471,6 +1523,7 @@ class TrajectoryBCModel(nn.Module):
         n_d2_layers: int | None = None,
         use_rel_bias: bool | None = None,
         cand_self_attn: bool = True,
+        normalize_cand_branches: bool = True,
         head_type: str | None = None,
         enable_early_shape_hint: bool = False,
         reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
@@ -1481,6 +1534,9 @@ class TrajectoryBCModel(nn.Module):
         use_final_rank_head: bool = False,
         final_rank_weight: float = 0.10,
         label_smoothing: float = 0.0,
+        handle_overridden_skips: str = "partial_label",
+        min_observer_grade: int | None = None,
+        grade_weights: Sequence[float] | None = None,
         device: torch.device,
         dtype: torch.dtype,
     ) -> None:
@@ -1488,6 +1544,20 @@ class TrajectoryBCModel(nn.Module):
         if not 0.0 <= float(label_smoothing) < 1.0:
             raise ValueError(f"label_smoothing must be in [0.0, 1.0), got {label_smoothing}.")
         self.label_smoothing = float(label_smoothing)
+        self.best_validation_nll = math.inf
+        if handle_overridden_skips not in ("partial_label", "mask", "none"):
+            raise ValueError("handle_overridden_skips must be partial_label, mask or none.")
+        if min_observer_grade is not None and not 0 <= min_observer_grade < 16:
+            raise ValueError("min_observer_grade must be in [0, 15].")
+        weights = tuple(map(float, grade_weights)) if grade_weights is not None else (1.0,) * 16
+        if len(weights) != 16 or not all(math.isfinite(w) and w >= 0.0 for w in weights):
+            raise ValueError("grade_weights must contain 16 nonnegative finite weights.")
+        self.handle_overridden_skips = handle_overridden_skips
+        self.grade_weights = tuple(0.0 if i < (min_observer_grade or 0) else w for i, w in enumerate(weights))
+        self.register_buffer(
+            "_grade_weights", torch.tensor(self.grade_weights, device=device, dtype=torch.float32),
+            persistent=False,
+        )
         self.backbone = StructuredDualDecoder(
             preset=preset,
             dimension=dimension,
@@ -1497,6 +1567,7 @@ class TrajectoryBCModel(nn.Module):
             n_d2_layers=n_d2_layers,
             use_rel_bias=use_rel_bias,
             cand_self_attn=cand_self_attn,
+            normalize_cand_branches=normalize_cand_branches,
             head_type=head_type,
             enable_early_shape_hint=enable_early_shape_hint,
             reward_weights=reward_weights,
@@ -1590,6 +1661,11 @@ class TrajectoryBCModel(nn.Module):
             cand_mask = cands < NUM_TYPES_OF_ACTIONS
             has_choice = dmask & (cand_mask.sum(dim=-1) >= 2)
             has_f = has_choice.float() * bw
+            if "observer_grade" in batch:
+                grades = batch["observer_grade"].long()
+                has_f = has_f * self._grade_weights[grades].repeat_interleave(tmax)
+            if self.handle_overridden_skips == "mask" and "overridden_skip" in batch:
+                has_f = has_f * ~batch["overridden_skip"].bool().reshape(ntot)
 
             # Padded decision steps may have all-False cand_mask; avoid all-(-inf) log_softmax NaN on masked slots.
             safe_cand_mask = torch.where(
@@ -1601,25 +1677,43 @@ class TrajectoryBCModel(nn.Module):
             log_probs = F.log_softmax(masked_logits, dim=-1)
             log_probs_safe = torch.where(safe_cand_mask, log_probs, torch.zeros_like(log_probs))
             nll_per_step = F.nll_loss(log_probs_safe, actions, reduction="none")
+            if self.handle_overridden_skips == "partial_label" and "compat_mask" in batch:
+                compat = batch["compat_mask"].reshape_as(cand_mask).bool() & safe_cand_mask
+                # Guarantee a finite reduction for padding and singleton labels.
+                compat = compat.scatter(1, actions[:, None], True)
+                partial = -torch.logsumexp(log_probs.masked_fill(~compat, -torch.inf), dim=-1)
+                all_legal = (compat == safe_cand_mask).all(dim=-1)
+                nll_per_step = torch.where(
+                    compat.sum(-1) > 1, torch.where(all_legal, 0.0, partial), nll_per_step
+                )
             if self.label_smoothing > 0.0:
                 eps = self.label_smoothing
                 k_cnt = safe_cand_mask.float().sum(dim=-1).clamp_min(1.0)
                 uniform_nll = -(log_probs_safe.sum(dim=-1) / k_cnt)
                 step_policy_loss = (1.0 - eps) * nll_per_step + eps * uniform_nll
+                if self.handle_overridden_skips == "partial_label" and "compat_mask" in batch:
+                    step_policy_loss = torch.where(compat.sum(-1) > 1, nll_per_step, step_policy_loss)
             else:
                 step_policy_loss = nll_per_step
             policy_num = (step_policy_loss * has_f).sum()
             local_pol_den = has_f.sum()
             if denom_overrides is not None:
-                pol_den = torch.as_tensor(
-                    denom_overrides["policy_den"], device=encode.device, dtype=torch.float32
-                ).reshape(())
-                policy_loss = torch.where(
-                    pol_den > 0.0, policy_num * world_mul / pol_den.clamp_min(1e-8), policy_num * 0.0
-                )
+                pol_override = denom_overrides["policy_den"]
+                if isinstance(pol_override, Tensor):
+                    pol_den = pol_override.to(device=encode.device, dtype=torch.float32).reshape(())
+                    policy_loss = torch.where(
+                        pol_den > 0.0, policy_num * world_mul / pol_den.clamp_min(1e-8), policy_num * 0.0
+                    )
+                else:
+                    pol_den_f = float(pol_override)
+                    policy_loss = (
+                        policy_num * (float(world_mul) / max(1e-8, pol_den_f))
+                        if pol_den_f > 0.0
+                        else policy_num * 0.0
+                    )
             else:
                 policy_loss = torch.where(
-                    local_pol_den > 0.0, policy_num / local_pol_den.clamp_min(1.0), policy_num * 0.0
+                    local_pol_den > 0.0, policy_num / local_pol_den.clamp_min(1e-8), policy_num * 0.0
                 )
 
             loss_total = policy_loss
@@ -1679,12 +1773,19 @@ class TrajectoryBCModel(nn.Module):
                 fr_num = rk_num.detach().double()
                 local_fr_den_stat = local_fr_den.detach().double()
                 if denom_overrides is not None:
-                    fr_den = torch.as_tensor(
-                        denom_overrides["fr_den"], device=encode.device, dtype=torch.float32
-                    ).reshape(())
-                    rk_loss = torch.where(
-                        fr_den > 0.0, rk_num * world_mul / fr_den.clamp_min(1e-8), rk_num * 0.0
-                    )
+                    fr_override = denom_overrides["fr_den"]
+                    if isinstance(fr_override, Tensor):
+                        fr_den = fr_override.to(device=encode.device, dtype=torch.float32).reshape(())
+                        rk_loss = torch.where(
+                            fr_den > 0.0, rk_num * world_mul / fr_den.clamp_min(1e-8), rk_num * 0.0
+                        )
+                    else:
+                        fr_den_f = float(fr_override)
+                        rk_loss = (
+                            rk_num * (float(world_mul) / max(1e-8, fr_den_f))
+                            if fr_den_f > 0.0
+                            else rk_num * 0.0
+                        )
                 else:
                     rk_loss = torch.where(
                         local_fr_den > 0.0, rk_num / local_fr_den.clamp_min(1e-8), rk_num * 0.0
@@ -1728,7 +1829,7 @@ class TrajectoryBCModel(nn.Module):
             "format_version": 2,
             "architecture": ARCHITECTURE_ID,
             "manifest_sha256": KANACHAN_ACTION_MANIFEST_SHA256,
-            "schema": structured_v2_schema(),
+            "schema": structured_v2_schema(self.backbone.normalize_cand_branches),
             "backbone": {
                 "preset": self.backbone.preset,
                 "dimension": self.backbone.dimension,
@@ -1738,6 +1839,7 @@ class TrajectoryBCModel(nn.Module):
                 "n_d2_layers": self.backbone.n_d2_layers,
                 "use_rel_bias": self.backbone.use_rel_bias,
                 "cand_self_attn": self.backbone.cand_self_attn,
+                "normalize_cand_branches": self.backbone.normalize_cand_branches,
                 "head_type": self.backbone.head_type,
                 "enable_early_shape_hint": self.backbone.enable_early_shape_hint,
                 "reward_weights": list(self.backbone.reward_weights),
@@ -1749,6 +1851,9 @@ class TrajectoryBCModel(nn.Module):
             "use_final_rank_head": self.state_head is not None,
             "final_rank_weight": self.final_rank_weight,
             "label_smoothing": self.label_smoothing,
+            "handle_overridden_skips": self.handle_overridden_skips,
+            "grade_weights": list(self.grade_weights),
+            "policy_normalization": "dataset_mean_choices_per_round",
             "data_sha256": data_sha256,
             "source_data_sha256": source_data_sha256,
             "preprocess_recipe_sha256": preprocess_recipe_sha256,
@@ -1799,6 +1904,7 @@ class TrajectoryBCModel(nn.Module):
                                 "n_d2_layers": self.backbone.n_d2_layers,
                                 "use_rel_bias": self.backbone.use_rel_bias,
                                 "cand_self_attn": self.backbone.cand_self_attn,
+                                "normalize_cand_branches": self.backbone.normalize_cand_branches,
                                 "head_type": self.backbone.head_type,
                                 "enable_early_shape_hint": self.backbone.enable_early_shape_hint,
                                 "reward_weights": tuple(
@@ -1807,7 +1913,7 @@ class TrajectoryBCModel(nn.Module):
                                 "include_room_level": False,
                                 "rope_base": self.backbone.rope_base,
                                 "checkpointing": False,
-                                "schema": structured_v2_schema(),
+                                "schema": structured_v2_schema(self.backbone.normalize_cand_branches),
                                 "device": torch.device("cpu"),
                                 "dtype": save_dtype,
                             },
@@ -1918,6 +2024,7 @@ def save_trajectory_bc_checkpoint(
                 "world_size": int(world_size),
                 "recipe": recipe,
                 "numerical_stats": stats_clean,
+                "best_validation_nll": raw.best_validation_nll,
                 "model": cpu_state(raw.state_dict()),
                 "optimizer": cpu_state(optimizer.state_dict()),
                 "scheduler": cpu_state(scheduler.state_dict()) if scheduler is not None else None,
@@ -2073,6 +2180,7 @@ def load_trajectory_bc_checkpoint(
         raw.load_state_dict(payload["model"], strict=True)
         optimizer.load_state_dict(payload["optimizer"])
         move_optimizer_state(optimizer)
+        raw.best_validation_nll = float(payload.get("best_validation_nll", math.inf))
         saved_sched = payload.get("scheduler")
         if scheduler is not None and saved_sched is not None:
             scheduler.load_state_dict(saved_sched)
@@ -2126,6 +2234,29 @@ def _compute_bc_grad_norm_and_nonfinite(
 def _expected_inactive_bc_param_ids(model: TrajectoryBCModel) -> set[int]:
     """Return parameter IDs statically bypassed by BC preset flags."""
     return model.static_inactive_param_ids()
+
+
+def _policy_reference(
+    rounds: Any, model: TrajectoryBCModel, global_rounds: int,
+) -> float:
+    """One fixed policy denominator, including for a short final accumulation window."""
+    if not len(rounds):
+        return 0.0
+    mask = model.handle_overridden_skips == "mask"
+    if hasattr(rounds, "choices_by_grade"):
+        counts = list(rounds.choices_by_grade)
+        if mask:
+            counts = [n - a for n, a in zip(counts, rounds.ambiguous_by_grade, strict=True)]
+    else:
+        counts = [0] * 16
+        for r in rounds:
+            choice = (r.candidates < NUM_TYPES_OF_ACTIONS).sum(-1) >= 2
+            if mask:
+                skip = r.candidates.gather(1, r.action_idx.long()[:, None]).squeeze(1) == SKIP
+                choice &= ~(skip & compatible_calls(r.candidates, _round_override_limits(r)).any(-1))
+            counts[r.observer_grade] += int(choice.sum())
+    total = sum(c * w for c, w in zip(counts, model.grade_weights, strict=True))
+    return total * min(len(rounds), global_rounds) / len(rounds)
 
 
 def _local_bc_microgroup_denoms(
@@ -2297,6 +2428,8 @@ def train_trajectory_bc_steps(
     grad_scaler: GradScaler | None = None,
     ckpt_dir: Path | None = None,
     checkpoint_every: int = 0,
+    validation_rounds: Any | None = None,
+    validation_interval: int = 0,
     resume_from: Path | None = None,
     data_sha256: str = "",
     recipe: dict[str, Any] | None = None,
@@ -2347,6 +2480,8 @@ def train_trajectory_bc_steps(
     raw = model.module if isinstance(model, DistributedDataParallel) else model
 
     def _validate_local(recipe: dict[str, Any] | None) -> tuple[dict[str, Any], tuple[Any, ...]]:
+        if validation_interval < 0:
+            raise ValueError("validation_interval must be non-negative.")
         if grad_accum_steps < 1:
             raise ValueError("grad_accum_steps must be >= 1.")
         if max_nonfinite_steps is not None and int(max_nonfinite_steps) < 0:
@@ -2457,6 +2592,15 @@ def train_trajectory_bc_steps(
                 if src_sha:
                     recipe["source_data_sha256"] = src_sha
 
+        if validation_rounds is not None and validation_interval > 0:
+            val_sha = getattr(validation_rounds, "ordered_sample_sha256", "")
+            if not hasattr(validation_rounds, "get_rounds"):
+                val_sha = _compute_in_memory_rounds_sha256(validation_rounds)
+            recipe = dict(recipe, training_config={
+                **recipe.get("training_config", {}),
+                "validation_sha256": val_sha,
+                "validation_interval": validation_interval,
+            })
         inactive_ids = _expected_inactive_bc_param_ids(raw)
         validate_optimizer_parameter_coverage(
             raw,
@@ -2476,6 +2620,8 @@ def train_trajectory_bc_steps(
         local_bc_id = {
             "recipe": recipe,
             "owns_sampler": owns_sampler,
+            "validation_interval": validation_interval if validation_rounds is not None else 0,
+            "validation_size": len(validation_rounds) if validation_rounds is not None else 0,
             "disk_source": isinstance(rounds, SpoolingRoundBCDataSource),
             "shared_schedule": bool(
                 getattr(rounds, "_persistent_cache", False) if owns_sampler
@@ -2519,6 +2665,46 @@ def train_trajectory_bc_steps(
                     ),
                     is_ddp=is_dist, phase="bc_create_memory_sampler",
                 )
+
+        policy_reference = ddp_sync_local_call(
+            lambda: _policy_reference(rounds, raw, sampler.batch_size * world_size * grad_accum_steps),
+            is_ddp=is_dist, phase="bc_policy_reference",
+        )
+
+        def _validation_batches() -> Iterator[dict[str, Tensor]]:
+            # Disjoint rank shards, with a single collective after local evaluation.
+            for start in range(rank * batch_size, len(validation_rounds), world_size * batch_size):
+                ids = range(start, min(start + batch_size, len(validation_rounds)))
+                group = (
+                    validation_rounds.get_rounds(ids) if hasattr(validation_rounds, "get_rounds")
+                    else [validation_rounds[i] for i in ids]
+                )
+                yield collate_round_batch(group)
+
+        def _validate_and_save_best(step: int) -> None:
+            result = evaluate_9_action_families(
+                raw.backbone, raw.policy_head, _validation_batches(), device=device, distributed=is_dist,
+            )
+            metrics = result["overall"]
+            if rank == 0:
+                logging.info("%s validation step=%d %s", log_prefix, step, result)
+                if summary_writer is not None:
+                    try:
+                        for key, value in metrics.items():
+                            summary_writer.add_scalar(f"{log_prefix}/validation/{key}", value, step)
+                    except Exception as exc:
+                        logging.warning("Cannot write validation summary: %s", exc)
+            if not metrics["count"]:
+                return
+            if not math.isfinite(metrics["nll"]):
+                raise RuntimeError("Non-finite validation choice NLL.")
+            if metrics["nll"] < raw.best_validation_nll:
+                if ckpt_dir is not None:
+                    ddp_sync_local_call(
+                        lambda: raw.dump_actor(ckpt_dir / "model.best.kanachan") if rank == 0 else None,
+                        is_ddp=is_dist, phase="bc_save_best",
+                    )
+                raw.best_validation_nll = metrics["nll"]
 
         aug_gen: torch.Generator | None = None
         if suit_augmentation:
@@ -2825,6 +3011,10 @@ def train_trajectory_bc_steps(
                             )
                             break
 
+                    if denom_overrides is None:
+                        _, fr, ev, td = _local_bc_microgroup_denoms(micro_group)
+                        denom_overrides = {"fr_den": fr, "ev_den": ev, "td_den": td}
+                    denom_overrides["policy_den"] = policy_reference
                     optimizer.zero_grad(set_to_none=True)
 
                     local_fatal = False
@@ -3093,8 +3283,13 @@ def train_trajectory_bc_steps(
                     need_ckpt = (
                         ckpt_dir is not None and checkpoint_every > 0 and step % checkpoint_every == 0
                     )
+                    need_validation = (
+                        validation_rounds is not None and validation_interval > 0
+                        and step % validation_interval == 0
+                    )
                     need_sync = (
                         device.type == "cpu"
+                        or need_validation
                         or at_end
                         or need_ckpt
                         or (check_finite_interval > 0 and step % check_finite_interval == 0)
@@ -3104,6 +3299,8 @@ def train_trajectory_bc_steps(
                         last_metrics, last_stats = _flush_metrics(step_stats)
                         last_flushed_step = step
                         _emit_step_telemetry(last_metrics, last_stats, step)
+                    if need_validation and not bool(count_bad.item()):
+                        _validate_and_save_best(step)
                     if need_ckpt:
                         assert ckpt_dir is not None
                         if aug_gen is not None:
@@ -3180,6 +3377,7 @@ def train_trajectory_bc_steps(
             "step": step,
             "last_flushed_step": last_flushed_step,
             "last_saved_ckpt_step": last_saved_ckpt_step,
+            "best_validation_nll": raw.best_validation_nll,
             "optimizer_steps": last_stats["optimizer_steps"],
             "skipped_steps": last_stats["skipped_steps"],
             "nonfinite_loss_steps": last_stats["nonfinite_loss_steps"],

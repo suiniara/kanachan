@@ -302,6 +302,33 @@ def _normalize_weighted_loss(
     return num * (float(scale) / max(1e-8, den_f))
 
 
+def action_supervision_weights(batch: Any, row_w: Tensor, mask_overridden_skips: bool) -> Tensor:
+    if mask_overridden_skips and "overridden_skip" in batch:
+        mask = batch["overridden_skip"]
+        if mask.shape != row_w.shape:
+            raise ValueError("overridden_skip must have one scalar per transition.")
+        return row_w * ~mask.to(device=row_w.device, dtype=torch.bool)
+    return row_w
+
+
+def rank_supervision_weights(batch: Any, row_w: Tensor) -> Tensor:
+    """Match the rank numerator and the accumulation/DDP denominator.
+
+    Only a complete-game producer can certify non-terminal labels. Legacy
+    results (or an unweighted final_rank) are meaningful at game end only.
+    """
+    nxt = batch["next"]
+    if "final_rank" in nxt and "final_rank_weight" in nxt:
+        weights = nxt["final_rank_weight"]
+        if weights.shape != row_w.shape:
+            raise ValueError("final_rank_weight must have one scalar per transition.")
+        return row_w * weights.to(row_w)
+    if ("results" in nxt and "sparse" in batch) or "final_rank" in nxt:
+        terminal = nxt["end_of_game"] if "end_of_game" in nxt else nxt["done"]
+        return row_w * terminal.bool().to(row_w)
+    return torch.zeros_like(row_w)
+
+
 def quantile_cql_loss(
     q_quantiles: Tensor,
     candidates: Tensor,
@@ -309,6 +336,7 @@ def quantile_cql_loss(
     target_returns: Tensor,
     *,
     alpha: float = 0.1,
+    qr_loss_weight: float = 1.0,
     temperature: float = 1.0,
     kappa: float = 1.0,
     row_weights: Tensor | None = None,
@@ -404,7 +432,7 @@ def quantile_cql_loss(
         local_choice_den = choice_w.sum()
         c_den: Tensor | float | int = local_choice_den if choice_denom is None else choice_denom
         cql_loss = _normalize_weighted_loss(cql_num, c_den, scale)
-        total = qr_loss + alpha_f * cql_loss
+        total = qr_loss_weight * qr_loss + alpha_f * cql_loss
         q_mean_chosen = torch.where(
             local_trans_den > 0.0,
             (q_sa.detach() * row_w).sum() / local_trans_den.clamp_min(1e-8),
@@ -516,6 +544,7 @@ class JointStructuredIQLModule(nn.Module):
         n_d2_layers: int | None = None,
         use_rel_bias: bool | None = None,
         cand_self_attn: bool = True,
+        normalize_cand_branches: bool = True,
         head_type: str | None = None,
         enable_early_shape_hint: bool = False,
         reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
@@ -523,14 +552,20 @@ class JointStructuredIQLModule(nn.Module):
         checkpointing: bool = False,
         final_rank: bool = False,
         final_rank_weight: float = 0.0,
+        mc_value_weight: float = 0.0,
+        zero_init_critics: bool = True,
         freeze_decoder1: bool = False,
         freeze_shared_tile_emb: bool | None = None,
         use_cql_quantile_head: bool = False,
         num_quantiles: int = 32,
         qr_double_q: bool = True,
+        qr_loss_weight: float | None = None,
+        ema_backbone: bool = True,
+        mask_overridden_skips: bool = True,
         expectile: float = 0.70,
         discount_factor: float = 1.0,
         awr_inv_temp_beta: float = 3.0,
+        awr_warmup_steps: int = 0,
         awr_max_weight: float = 20.0,
         kl_coef: float = 0.0,
         keep_bc_anchor: bool = False,
@@ -541,6 +576,21 @@ class JointStructuredIQLModule(nn.Module):
         dtype: torch.dtype,
     ) -> None:
         super().__init__()
+        if not math.isfinite(mc_value_weight) or mc_value_weight < 0:
+            raise ValueError("mc_value_weight must be finite and nonnegative.")
+        if use_cql_quantile_head and num_quantiles < 1:
+            raise ValueError("num_quantiles must be positive.")
+        if qr_loss_weight is None:
+            qr_loss_weight = 1.0 / num_quantiles if use_cql_quantile_head else 1.0
+        self.ema_backbone = bool(ema_backbone)
+        self.mask_overridden_skips = bool(mask_overridden_skips)
+        if not math.isfinite(qr_loss_weight) or qr_loss_weight < 0:
+            raise ValueError("qr_loss_weight must be finite and nonnegative.")
+        if awr_warmup_steps < 0:
+            raise ValueError("awr_warmup_steps must be nonnegative.")
+        self.mc_value_weight = float(mc_value_weight)
+        self.qr_loss_weight = float(qr_loss_weight)
+        self.awr_warmup_steps = int(awr_warmup_steps)
         self.backbone = StructuredDualDecoder(
             preset=preset,
             dimension=dimension,
@@ -550,6 +600,7 @@ class JointStructuredIQLModule(nn.Module):
             n_d2_layers=n_d2_layers,
             use_rel_bias=use_rel_bias,
             cand_self_attn=cand_self_attn,
+            normalize_cand_branches=normalize_cand_branches,
             head_type=head_type,
             enable_early_shape_hint=enable_early_shape_hint,
             reward_weights=reward_weights,
@@ -557,6 +608,13 @@ class JointStructuredIQLModule(nn.Module):
             checkpointing=checkpointing,
             device=device,
             dtype=dtype,
+        )
+        self.register_buffer(
+            "_payoffs", torch.tensor(self.backbone.reward_weights, device=device, dtype=torch.float32),
+            persistent=False,
+        )
+        self.backbone_target = (
+            copy.deepcopy(self.backbone).eval().requires_grad_(False) if self.ema_backbone else None
         )
         d = self.backbone.dimension
         ht = self.backbone.head_type
@@ -569,12 +627,22 @@ class JointStructuredIQLModule(nn.Module):
         )
         self.value_head.zero_output()
 
+        self.mc_value_head = None
+        if self.mc_value_weight > 0.0:
+            self.mc_value_head = StructuredStateHead(input_dimension=d, device=device, dtype=dtype)
+            self.mc_value_head.zero_output()
+
         self.q1_head = DuelingQHead(
             input_dimension=d, head_type=ht, device=device, dtype=dtype
         )
         self.q2_head = DuelingQHead(
             input_dimension=d, head_type=ht, device=device, dtype=dtype
         )
+        # Keep independent hidden features but start with Q1 = Q2 = V = 0,
+        # so the very first AWR step has no random advantage weighting.
+        if zero_init_critics:
+            self.q1_head.zero_output()
+            self.q2_head.zero_output()
 
         self.q1_target_head = copy.deepcopy(self.q1_head)
         self.q2_target_head = copy.deepcopy(self.q2_head)
@@ -591,6 +659,8 @@ class JointStructuredIQLModule(nn.Module):
                 device=device,
                 dtype=dtype,
             )
+            if zero_init_critics:
+                self.quantile_q_head.zero_output()
             self.quantile_q_target_head = copy.deepcopy(self.quantile_q_head)
             self.quantile_q_target_head.requires_grad_(False)
 
@@ -623,6 +693,13 @@ class JointStructuredIQLModule(nn.Module):
             final_rank_weight=final_rank_weight,
         )
 
+    def train(self, mode: bool = True) -> JointStructuredIQLModule:
+        super().train(mode)
+        for frozen in (self.backbone_target, self.bc_anchor_backbone, self.bc_anchor_head):
+            if frozen is not None:
+                frozen.eval()
+        return self
+
     def _instantiate_bc_anchor(
         self,
         *,
@@ -645,6 +722,7 @@ class JointStructuredIQLModule(nn.Module):
             n_d2_layers=self.backbone.n_d2_layers,
             use_rel_bias=self.backbone.use_rel_bias,
             cand_self_attn=self.backbone.cand_self_attn,
+            normalize_cand_branches=self.backbone.normalize_cand_branches,
             head_type=self.backbone.head_type,
             enable_early_shape_hint=self.backbone.enable_early_shape_hint,
             reward_weights=anchor_rw,
@@ -673,6 +751,7 @@ class JointStructuredIQLModule(nn.Module):
             bb.n_d2_layers,
             bb.use_rel_bias,
             bb.cand_self_attn,
+            bb.normalize_cand_branches,
             bb.head_type,
             bb.enable_early_shape_hint,
             bb.rope_base,
@@ -718,7 +797,9 @@ class JointStructuredIQLModule(nn.Module):
             strict=True,
         )
         self.value_head.zero_output()
-        if keep_bc_anchor or self.kl_coef > 0.0:
+        if self.mc_value_head is not None:
+            self.mc_value_head.zero_output()
+        if self.bc_anchor_backbone is not None or keep_bc_anchor or self.kl_coef > 0.0:
             if self.bc_anchor_backbone is None or self.bc_anchor_head is None:
                 self._instantiate_bc_anchor(
                     device=ref.device,
@@ -734,6 +815,19 @@ class JointStructuredIQLModule(nn.Module):
             self.bc_anchor_head.load_state_dict(self.policy_head.state_dict(), strict=True)
             self.bc_anchor_backbone.eval().requires_grad_(False)
             self.bc_anchor_head.eval().requires_grad_(False)
+
+        # Preserve the BC global token at transfer even when a GRP supplies
+        # different payoffs. The frozen anchor still consumes the BC payoffs.
+        if self.backbone.reward_weights != bc_backbone.reward_weights:
+            proj = self.backbone.decoder2.global_proj
+            delta = proj.weight.new_tensor(bc_backbone.reward_weights) - proj.weight.new_tensor(
+                self.backbone.reward_weights
+            )
+            assert proj.bias is not None
+            with torch.autocast(device_type=ref.device.type, enabled=False):
+                proj.bias.add_(proj.weight[:, 44:48] @ delta)
+        if self.backbone_target is not None:
+            self.backbone_target.load_state_dict(self.backbone.state_dict())
 
     def configure_freeze(
         self,
@@ -779,6 +873,7 @@ class JointStructuredIQLModule(nn.Module):
         base_lr: float,
         weight_decay: float,
         decoder1_lr_scale: float = 0.25,
+        shared_tile_emb_lr_scale: float | None = None,
     ) -> list[dict[str, Any]]:
         """Split AdamW groups with _no_weight_decay_param_ids and decoder1_lr_scale."""
         if not math.isfinite(float(base_lr)) or float(base_lr) < 0.0:
@@ -807,28 +902,25 @@ class JointStructuredIQLModule(nn.Module):
             if id(p) not in tile_ids
         }
 
-        main_decay, main_no_decay, d1_decay, d1_no_decay = [], [], [], []
+        tile_scale = decoder1_lr_scale if shared_tile_emb_lr_scale is None else shared_tile_emb_lr_scale
+        if not math.isfinite(tile_scale) or tile_scale < 0:
+            raise ValueError("shared_tile_emb_lr_scale must be finite and non-negative.")
+        groups: dict[tuple[float, float], list[nn.Parameter]] = {}
         for p in self.parameters():
             if not p.requires_grad:
                 continue
-            is_decay = p.ndim >= 2 and id(p) not in no_decay
-            is_d1 = id(p) in d1_non_shared
-            if is_d1:
-                (d1_decay if is_decay else d1_no_decay).append(p)
-            else:
-                (main_decay if is_decay else main_no_decay).append(p)
-
-        groups: list[dict[str, Any]] = []
-        if main_decay:
-            groups.append({"params": main_decay, "lr": base_lr, "weight_decay": weight_decay})
-        if main_no_decay:
-            groups.append({"params": main_no_decay, "lr": base_lr, "weight_decay": 0.0})
-        d1_lr = float(base_lr) * float(decoder1_lr_scale)
-        if d1_decay:
-            groups.append({"params": d1_decay, "lr": d1_lr, "weight_decay": weight_decay})
-        if d1_no_decay:
-            groups.append({"params": d1_no_decay, "lr": d1_lr, "weight_decay": 0.0})
-        return groups
+            scale = tile_scale if id(p) in tile_ids else (decoder1_lr_scale if id(p) in d1_non_shared else 1.0)
+            lr = float(base_lr * scale)
+            if lr == 0.0:
+                p.requires_grad_(False)
+                p.grad = None
+                continue
+            decay = weight_decay if p.ndim >= 2 and id(p) not in no_decay else 0.0
+            groups.setdefault((lr, decay), []).append(p)
+        return [
+            {"params": groups[key], "lr": key[0], "weight_decay": key[1]}
+            for key in sorted(groups, reverse=True)
+        ]
 
     def _target_pairs(self) -> tuple[tuple[nn.Module, nn.Module], ...]:
         pairs: list[tuple[nn.Module, nn.Module]] = [
@@ -837,6 +929,8 @@ class JointStructuredIQLModule(nn.Module):
         ]
         if self.quantile_q_head is not None and self.quantile_q_target_head is not None:
             pairs.append((self.quantile_q_head, self.quantile_q_target_head))
+        if self.backbone_target is not None:
+            pairs.append((self.backbone, self.backbone_target))
         return tuple(pairs)
 
     @torch.no_grad()
@@ -864,7 +958,7 @@ class JointStructuredIQLModule(nn.Module):
 
     @torch.no_grad()
     def sync_targets_ddp(self) -> None:
-        """Broadcast Rank-0 target heads across DDP ranks, preserving Polyak lag."""
+        """Broadcast all Rank-0 EMA weights across DDP ranks, preserving Polyak lag."""
         if not (torch.distributed.is_available() and torch.distributed.is_initialized()):
             return
         for _, tgt in self._target_pairs():
@@ -882,9 +976,20 @@ class JointStructuredIQLModule(nn.Module):
         denom_overrides: dict[str, float | Tensor] | None = None,
         ddp_world_size: int = 1,
         return_metric_stats: bool = False,
+        awr_beta_scale: float | Tensor = 1.0,
     ) -> dict[str, Tensor]:
         device = next(self.parameters()).device
         wt_dtype = next(self.policy_head.parameters()).dtype
+        # Precomputed inputs may come from a BC cache with different payoffs.
+        # Copy only these two small feature tensors, never mutate replay data.
+        if "v2_global_feats" in batch or "v2_global_feats" in batch["next"]:
+            batch = dict(batch.items())
+            batch["next"] = dict(batch["next"].items())
+            for obs in (batch, batch["next"]):
+                if "v2_global_feats" in obs:
+                    gf = obs["v2_global_feats"].clone()
+                    gf[..., 44:48] = self._payoffs
+                    obs["v2_global_feats"] = gf
         outer_amp = torch.is_autocast_enabled(device.type)
         outer_amp_dtype = torch.get_autocast_dtype(device.type) if outer_amp else None
         eff_amp_dtype = amp_dtype if amp_dtype is not None else outer_amp_dtype
@@ -931,6 +1036,12 @@ class JointStructuredIQLModule(nn.Module):
             cache_enabled=False,
         ):
             enc_det = encode.detach()
+            if self.backbone_target is not None:
+                with torch.autocast(
+                    device_type=device.type, dtype=eff_amp_dtype, enabled=eff_amp_enabled,
+                    cache_enabled=False,
+                ):
+                    enc_det, _ = _encode_current_from_batch(self.backbone_target, batch)
             q1_tgt = self.q1_target_head(cands, enc_det)
             q2_tgt = self.q2_target_head(cands, enc_det)
             q_hat = torch.minimum(q1_tgt, q2_tgt)[b_idx, action].float().detach()
@@ -955,7 +1066,16 @@ class JointStructuredIQLModule(nn.Module):
                 next_v = torch.where(non_term, nv_f, torch.zeros_like(nv_f)).detach()
 
                 if self.quantile_q_head is not None and self.quantile_q_target_head is not None:
-                    next_tgt_q = self.quantile_q_target_head(next_cands, next_enc)
+                    target_enc = next_enc
+                    if self.backbone_target is not None:
+                        with torch.autocast(
+                            device_type=device.type, dtype=eff_amp_dtype, enabled=eff_amp_enabled,
+                            cache_enabled=False,
+                        ):
+                            target_enc, _ = _encode_next_states_zero_sync(
+                                self.backbone_target, batch, ~non_term
+                            )
+                    next_tgt_q = self.quantile_q_target_head(next_cands, target_enc)
                     next_sel_q = (
                         self.quantile_q_head(next_cands, next_enc)
                         if self.qr_double_q
@@ -982,8 +1102,7 @@ class JointStructuredIQLModule(nn.Module):
 
             bc_log_pi: Tensor | None = None
             if (
-                self.kl_coef > 0.0
-                and self.bc_anchor_backbone is not None
+                self.bc_anchor_backbone is not None
                 and self.bc_anchor_head is not None
             ):
                 anchor_batch: Any = batch
@@ -1028,25 +1147,41 @@ class JointStructuredIQLModule(nn.Module):
             world_mul = float(ddp_world_size) if denom_overrides is not None else 1.0
             cand_mask = cands < NUM_TYPES_OF_ACTIONS
             has_choice = cand_mask.sum(dim=-1) >= 2
-            choice_w = has_choice.float() * row_w
+            q_w = action_supervision_weights(batch, row_w, self.mask_overridden_skips)
+            choice_w = has_choice.float() * q_w
+            kl_w = has_choice.float() * row_w
+            local_q_den = q_w.sum()
+            local_kl_den = kl_w.sum()
             local_trans_den = row_w.sum()
             local_choice_den = choice_w.sum()
             if denom_overrides is not None:
                 t_den: Tensor | float | int = denom_overrides["trans_den"]
                 c_den: Tensor | float | int = denom_overrides["choice_den"]
+                q_den = denom_overrides.get("q_den", t_den)
+                kl_den = denom_overrides.get("kl_den", c_den)
             else:
                 t_den = local_trans_den
                 c_den = local_choice_den
+                q_den = local_q_den
+                kl_den = local_kl_den
 
             # 1. Expectile Value loss (normalized over real transitions)
             v_f = v_pred.float()
             u = q_hat - v_f
             v_num = (torch.abs(self.expectile - (u < 0).float()) * u.square() * row_w).sum()
             loss_v = _normalize_weighted_loss(v_num, t_den, world_mul)
-            v_metric_num = v_num.detach().to(dtype=torch.float64)
+            zero = torch.zeros_like(local_trans_den)
+            rk_num = local_rank_den = loss_rank = mc_num = loss_mc = zero
             if self.final_rank_weight > 0.0 and rank_logits is not None:
-                if "results" in nxt and "sparse" in batch:
-                    terminal = nxt["end_of_game"].bool()
+                rk_w = rank_supervision_weights(batch, row_w)
+                require_tensor(
+                    (torch.isfinite(rk_w) & (rk_w >= 0)).all(),
+                    "Invalid final_rank_weight.",
+                )
+                local_rank_den = rk_w.sum()
+                if "final_rank" in nxt and "final_rank_weight" in nxt:
+                    target = nxt["final_rank"].long()
+                elif "results" in nxt and "sparse" in batch:
                     scores = nxt["results"][:, 10:14]
                     seats = batch["sparse"][:, SEAT_INDEX].long() - SEAT_OFFSET
                     require_tensor(
@@ -1054,32 +1189,37 @@ class JointStructuredIQLModule(nn.Module):
                     )
                     ranks = scores_to_ranks(scores)
                     target = ranks.gather(1, seats[:, None]).squeeze(1)
-                    rk_ce = F.cross_entropy(rank_logits.float(), target, reduction="none")
-                    rk_num = (rk_ce.masked_fill(~terminal, 0.0) * row_w).sum()
                 elif "final_rank" in nxt:
-                    eog = nxt["end_of_game"].bool() if "end_of_game" in nxt else done
-                    rk_tgt = nxt["final_rank"].long()
-                    require_tensor(
-                        (~eog | ((rk_tgt >= 0) & (rk_tgt < 4))).all(),
-                        "Invalid next.final_rank; expected [0, 3] on end_of_game rows.",
-                    )
-                    rk_ce = F.cross_entropy(rank_logits.float(), rk_tgt.clamp(0, 3), reduction="none")
-                    rk_num = (rk_ce.masked_fill(~eog, 0.0) * row_w).sum()
+                    target = nxt["final_rank"].long()
                 else:
-                    rk_num = rank_logits.float().sum() * 0.0
-                # FinalRank preserves normalization over all real decisions (NOT terminal-only count).
-                loss_rank = _normalize_weighted_loss(rk_num, t_den, world_mul)
-                loss_v = loss_v + self.final_rank_weight * loss_rank
-                v_metric_num = v_metric_num + float(self.final_rank_weight) * rk_num.detach().to(
-                    dtype=torch.float64
+                    target = torch.zeros_like(action)
+                require_tensor(
+                    ((rk_w == 0) | ((target >= 0) & (target < 4))).all(),
+                    "Invalid next.final_rank; expected [0, 3] on supervised rows.",
                 )
+                rk_ce = F.cross_entropy(rank_logits.float(), target.clamp(0, 3), reduction="none")
+                rk_num = (rk_ce * rk_w).sum()
+                rank_den = denom_overrides["rank_den"] if denom_overrides is not None else local_rank_den
+                loss_rank = _normalize_weighted_loss(rk_num, rank_den, world_mul)
+
+            if self.mc_value_weight > 0.0:
+                if "mc_return" not in batch:
+                    raise ValueError("MC value supervision needs complete-episode mc_return labels.")
+                observed = batch["mc_return"].detach().float()
+                if observed.shape != v_f.shape:
+                    raise ValueError("mc_return must have one value per transition.")
+                assert self.mc_value_head is not None
+                mc_pred = self.mc_value_head(encode)
+                assert isinstance(mc_pred, Tensor)
+                mc_num = ((mc_pred.float() - observed).square() * row_w).sum()
+                loss_mc = _normalize_weighted_loss(mc_num, t_den, world_mul)
 
             # 2. TD Action Value loss (normalized over real transitions)
             q1_sa = q1_all.float()[b_idx, action]
             q2_sa = q2_all.float()[b_idx, action]
             q_per_row = 0.5 * ((q1_sa - td_target).square() + (q2_sa - td_target).square())
-            q_num = (q_per_row * row_w).sum()
-            loss_q = _normalize_weighted_loss(q_num, t_den, world_mul)
+            q_num = (q_per_row * q_w).sum()
+            loss_q = _normalize_weighted_loss(q_num, q_den, world_mul)
 
             # 3. AWR Policy extraction (+ optional BC KL) strictly masked & normalized on K >= 2
             masked_logits = logits.float().masked_fill(~cand_mask, -torch.inf)
@@ -1089,19 +1229,23 @@ class JointStructuredIQLModule(nn.Module):
 
             adv = q_hat - v_f.detach()
             weights = torch.clamp(
-                torch.exp(torch.clamp(self.awr_inv_temp_beta * adv, max=10.0)),
+                torch.exp(torch.clamp(self.awr_inv_temp_beta * awr_beta_scale * adv, max=10.0)),
                 max=self.awr_max_weight,
             ).detach()
-            per_step_pi = -weights * chosen_lp
-            if bc_log_pi is not None and self.kl_coef > 0.0:
-                probs_safe = torch.where(cand_mask, torch.exp(log_pi_safe), torch.zeros_like(log_pi_safe))
-                kl_step = (probs_safe * (log_pi_safe - bc_log_pi)).sum(dim=-1)
-                per_step_pi = per_step_pi + self.kl_coef * kl_step
+            awr_num = (-weights * chosen_lp * choice_w).sum()
+            kl_num = zero
+            if bc_log_pi is not None:
+                with torch.set_grad_enabled(torch.is_grad_enabled() and self.kl_coef > 0.0):
+                    probs_safe = torch.where(cand_mask, log_pi_safe.exp(), torch.zeros_like(log_pi_safe))
+                    kl_step = (probs_safe * (log_pi_safe - bc_log_pi)).sum(dim=-1)
+                    kl_num = (kl_step * kl_w).sum()
 
-            pi_num = (per_step_pi * choice_w).sum()
-            loss_pi = _normalize_weighted_loss(pi_num, c_den, world_mul)
+            loss_awr = _normalize_weighted_loss(awr_num, c_den, world_mul)
+            loss_kl = _normalize_weighted_loss(kl_num, kl_den, world_mul)
+            loss_pi = loss_awr + self.kl_coef * loss_kl if self.kl_coef > 0.0 else loss_awr
 
             loss_total = loss_v + loss_q + loss_pi
+            loss_total = loss_total + self.final_rank_weight * loss_rank + self.mc_value_weight * loss_mc
             qr_metrics: dict[str, Tensor] = {}
             qr_stats: dict[str, Tensor] = {}
             if self.quantile_q_head is not None:
@@ -1113,10 +1257,11 @@ class JointStructuredIQLModule(nn.Module):
                     action,
                     tgt_dist,
                     alpha=self.quantile_cql_alpha,
+                    qr_loss_weight=self.qr_loss_weight,
                     temperature=self.cql_temperature,
                     kappa=1.0,
-                    row_weights=row_w,
-                    trans_denom=t_den,
+                    row_weights=q_w,
+                    trans_denom=q_den,
                     choice_denom=c_den,
                     scale=world_mul,
                     stats_out=(qr_stats if return_metric_stats else None),
@@ -1133,7 +1278,14 @@ class JointStructuredIQLModule(nn.Module):
                     loss_total = loss_total * float(loss_scale)
 
             # AWR diagnostics (pure tensorized, zero CUDA sync)
-            awr_w_sum = torch.where(has_choice, weights * row_w, torch.zeros_like(weights)).sum()
+            awr_w_sum = (weights * choice_w).sum()
+            adv_sq_sum = (adv.square() * choice_w).sum()
+            td_abs_sum = (
+                0.5 * ((q1_sa.detach() - td_target).abs() + (q2_sa.detach() - td_target).abs()) * q_w
+            ).sum()
+            terminal = nxt["end_of_game"] if "end_of_game" in nxt else done
+            terminal_count = (terminal.float() * row_w).sum()
+            adv_sum = (adv * choice_w).sum()
             awr_w_sq_sum = (weights.square() * choice_w).sum()
             awr_clip_hits = ((weights >= self.awr_max_weight - 1e-6).float() * choice_w).sum()
             v_sum = (v_f.detach() * row_w).sum()
@@ -1162,12 +1314,30 @@ class JointStructuredIQLModule(nn.Module):
             "loss_v": loss_v.detach(),
             "loss_q": loss_q.detach(),
             "loss_pi": loss_pi.detach(),
+            "loss_awr": loss_awr.detach(),
+            "loss_kl": loss_kl.detach(),
+            "awr_adv_std": (
+                _normalize_weighted_loss(adv_sq_sum, local_choice_den)
+                - _normalize_weighted_loss(adv_sum, local_choice_den).square()
+            ).clamp_min(0).sqrt(),
+            "td_abs_mean": _normalize_weighted_loss(td_abs_sum, local_q_den),
+            "terminal_count": terminal_count,
+            "awr_weight_mean": _normalize_weighted_loss(awr_w_sum, local_choice_den),
+            "awr_adv_mean": _normalize_weighted_loss(adv_sum, local_choice_den),
             "v_mean": v_mean,
             "q_hat_mean": q_hat_mean,
             "awr_ess_ratio": ess_ratio.detach(),
             "awr_clip_frac": clip_frac.detach(),
+            "num_transitions": local_trans_den.detach(),
             "num_choice_steps": local_choice_den.detach(),
         }
+        if bc_log_pi is not None:
+            out["anchor_kl"] = loss_kl.detach()
+        if self.final_rank_weight > 0:
+            out["loss_rank"] = loss_rank.detach()
+            out["rank_den"] = local_rank_den.detach()
+        if self.mc_value_weight > 0:
+            out["loss_mc"] = loss_mc.detach()
         out.update(qr_metrics)
         if return_metric_stats:
             zero_stat = torch.zeros_like(local_trans_den)
@@ -1178,9 +1348,9 @@ class JointStructuredIQLModule(nn.Module):
                 [
                     local_trans_den.detach().to(dtype=torch.float64),
                     local_choice_den.detach().to(dtype=torch.float64),
-                    v_metric_num,
+                    v_num.detach().to(dtype=torch.float64),
                     q_num.detach().to(dtype=torch.float64),
-                    pi_num.detach().to(dtype=torch.float64),
+                    local_q_den.detach().double(),
                     v_sum.detach().to(dtype=torch.float64),
                     q_hat_sum.detach().to(dtype=torch.float64),
                     awr_w_sum.detach().to(dtype=torch.float64),
@@ -1189,6 +1359,16 @@ class JointStructuredIQLModule(nn.Module):
                     qr_num_loc.detach().to(dtype=torch.float64),
                     cql_num_loc.detach().to(dtype=torch.float64),
                     q_sa_sum_loc.detach().to(dtype=torch.float64),
+                    rk_num.detach().double(),
+                    local_rank_den.detach().double(),
+                    mc_num.detach().double(),
+                    awr_num.detach().double(),
+                    kl_num.detach().double(),
+                    adv_sum.detach().double(),
+                    local_kl_den.detach().double(),
+                    adv_sq_sum.detach().double(),
+                    td_abs_sum.detach().double(),
+                    terminal_count.detach().double(),
                 ]
             )
         return out
@@ -1239,6 +1419,7 @@ class JointStructuredIQLModule(nn.Module):
                                 "n_d2_layers": self.backbone.n_d2_layers,
                                 "use_rel_bias": self.backbone.use_rel_bias,
                                 "cand_self_attn": self.backbone.cand_self_attn,
+                                "normalize_cand_branches": self.backbone.normalize_cand_branches,
                                 "head_type": self.backbone.head_type,
                                 "enable_early_shape_hint": self.backbone.enable_early_shape_hint,
                                 "reward_weights": tuple(
@@ -1247,7 +1428,7 @@ class JointStructuredIQLModule(nn.Module):
                                 "include_room_level": False,
                                 "rope_base": self.backbone.rope_base,
                                 "checkpointing": False,
-                                "schema": structured_v2_schema(),
+                                "schema": structured_v2_schema(self.backbone.normalize_cand_branches),
                                 "device": torch.device("cpu"),
                                 "dtype": save_dtype,
                             },

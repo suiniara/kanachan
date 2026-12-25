@@ -64,7 +64,7 @@ def recipe(config, algorithm, *, dtype, amp_dtype):
         "format_version": 1,
         "architecture": STRUCTURED_V2_ARCHITECTURE_ID if is_v2 else ARCHITECTURE_ID,
         "schema": (
-            structured_v2_schema()
+            structured_v2_schema(getattr(config.encoder, "normalize_cand_branches", True))
             if is_v2
             else feature_schema(getattr(config.decoder, "candidate_features", "none"))
         ),

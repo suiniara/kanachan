@@ -32,6 +32,8 @@ class OptimizerConfig:
     annealing_steps_factor: int
     use_zero: bool
     initialize: bool
+    annealing_schedule: str = "cosine"
+    min_lr_ratio: float = 0.05
 
 
 @dataclass
@@ -174,6 +176,11 @@ def validate(optimizer_config: Any):
         )
         raise RuntimeError(errmsg)
 
+    if getattr(optimizer_config, "annealing_schedule", "cosine") not in ("cosine", "warm_restarts"):
+        raise ValueError("annealing_schedule must be cosine or warm_restarts.")
+    if not 0.0 <= getattr(optimizer_config, "min_lr_ratio", 0.05) <= 1.0:
+        raise ValueError("min_lr_ratio must be in [0, 1].")
+
     if optimizer_config.annealing_steps < 0:
         errmsg = (
             f"{optimizer_config.annealing_steps}:"
@@ -269,6 +276,11 @@ def create(
     else:
         optimizer = optimizer_class(parameters, **optimizer_kwargs)
 
+    return optimizer, build_scheduler(optimizer, optimizer_config)
+
+
+def build_scheduler(optimizer: Optimizer, optimizer_config: Any) -> lr_scheduler.LRScheduler | None:
+    """Keep the relative learning rate of each layer through warmup and decay."""
     if optimizer_config.warmup_steps == 0:
         warmup_scheduler = None
     else:
@@ -280,6 +292,16 @@ def create(
         )
     if optimizer_config.annealing_steps == 0:
         annealing_scheduler = None
+    elif getattr(optimizer_config, "annealing_schedule", "cosine") == "cosine":
+        steps = int(optimizer_config.annealing_steps)
+        floor = float(getattr(optimizer_config, "min_lr_ratio", 0.05))
+
+        def ratio(step: int) -> float:
+            if step >= steps:
+                return floor
+            return floor + (1.0 - floor) * (1.0 + math.cos(math.pi * step / steps)) / 2.0
+
+        annealing_scheduler = lr_scheduler.LambdaLR(optimizer, ratio)
     else:
         annealing_scheduler = lr_scheduler.CosineAnnealingWarmRestarts(
             optimizer,
@@ -303,4 +325,4 @@ def create(
         assert annealing_scheduler is not None
         scheduler = annealing_scheduler
 
-    return optimizer, scheduler
+    return scheduler

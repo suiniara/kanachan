@@ -21,7 +21,11 @@ from kanachan.nn.structured_dual_decoder import (
     ARCHITECTURE_ID,
     structured_v2_schema,
 )
-from kanachan.nn.structured_iql import JointStructuredIQLModule
+from kanachan.nn.structured_iql import (
+    JointStructuredIQLModule,
+    action_supervision_weights,
+    rank_supervision_weights,
+)
 from kanachan.structured_v2 import (
     CAND_DYN_DIM,
     EVENT_BYTES,
@@ -138,6 +142,7 @@ def build_joint_iql_recipe(
     base_lr: float,
     weight_decay: float,
     decoder1_lr_scale: float,
+    shared_tile_emb_lr_scale: float | None = None,
     grp: FrozenGRP | None = None,
     data_sha256: str = "",
     source_data_sha256: str = "",
@@ -152,15 +157,31 @@ def build_joint_iql_recipe(
         "kl_coef": module.kl_coef,
         "keep_bc_anchor": module.bc_anchor_backbone is not None,
         "target_ema_tau": module.target_ema_tau,
+        "ema_backbone": module.ema_backbone,
+        "mask_overridden_skips": module.mask_overridden_skips,
+        "shared_tile_emb_lr_scale": float(
+            decoder1_lr_scale if shared_tile_emb_lr_scale is None else shared_tile_emb_lr_scale
+        ),
         "final_rank_weight": module.final_rank_weight,
         "freeze_decoder1": module.freeze_decoder1,
         "freeze_shared_tile_emb": module.freeze_shared_tile_emb,
         "decoder1_lr_scale": float(decoder1_lr_scale),
         "use_cql_quantile_head": module.quantile_q_head is not None,
     }
+    # Keep inactive options compatible with pre-auxiliary checkpoints. The
+    # previous rank objective used a different mask and transition denominator.
+    if module.final_rank_weight > 0.0:
+        iql_cfg["final_rank_supervision"] = "weighted_labels_v2"
+    if module.mc_value_weight > 0.0:
+        iql_cfg["mc_value_weight"] = float(module.mc_value_weight)
+        iql_cfg["mc_value_head"] = "auxiliary"
+    if module.awr_warmup_steps > 0:
+        iql_cfg["awr_warmup_steps"] = int(module.awr_warmup_steps)
     if module.quantile_q_head is not None:
         iql_cfg["num_quantiles"] = int(module.quantile_q_head.num_quantiles)
         iql_cfg["qr_double_q"] = bool(module.qr_double_q)
+        if module.qr_loss_weight != 1.0:
+            iql_cfg["qr_loss_weight"] = float(module.qr_loss_weight)
         iql_cfg["quantile_cql_alpha"] = float(module.quantile_cql_alpha)
         iql_cfg["cql_temperature"] = float(module.cql_temperature)
     if module.backbone.head_type == "flat546":
@@ -171,7 +192,7 @@ def build_joint_iql_recipe(
         "format_version": 2,
         "architecture": ARCHITECTURE_ID,
         "manifest_sha256": KANACHAN_ACTION_MANIFEST_SHA256,
-        "schema": structured_v2_schema(),
+        "schema": structured_v2_schema(module.backbone.normalize_cand_branches),
         "backbone": {
             "preset": module.backbone.preset,
             "dimension": module.backbone.dimension,
@@ -181,6 +202,7 @@ def build_joint_iql_recipe(
             "n_d2_layers": module.backbone.n_d2_layers,
             "use_rel_bias": module.backbone.use_rel_bias,
             "cand_self_attn": module.backbone.cand_self_attn,
+            "normalize_cand_branches": module.backbone.normalize_cand_branches,
             "head_type": module.backbone.head_type,
             "enable_early_shape_hint": module.backbone.enable_early_shape_hint,
             "reward_weights": list(module.backbone.reward_weights),
@@ -210,6 +232,7 @@ def build_joint_iql_optimizer(
     weight_decay: float,
     eps: float = 1e-8,
     decoder1_lr_scale: float = 0.25,
+    shared_tile_emb_lr_scale: float | None = None,
     device: torch.device | None = None,
     fused: bool | None = None,
 ) -> torch.optim.AdamW:
@@ -220,6 +243,7 @@ def build_joint_iql_optimizer(
         base_lr=base_lr,
         weight_decay=weight_decay,
         decoder1_lr_scale=decoder1_lr_scale,
+        shared_tile_emb_lr_scale=shared_tile_emb_lr_scale,
     )
     opt = torch.optim.AdamW(groups, eps=float(eps), fused=use_fused)
     validate_optimizer_parameter_coverage(
@@ -242,6 +266,7 @@ def save_joint_iql_checkpoint(
     scheduler: torch.optim.lr_scheduler.LRScheduler | None = None,
     grad_scaler: GradScaler | None = None,
     numerical_stats: dict[str, int] | None = None,
+    interval_totals: list[float] | None = None,
     stream_state: Any | None = None,
     export_actor: bool = True,
     shard_stream_states: bool | None = None,
@@ -388,6 +413,7 @@ def save_joint_iql_checkpoint(
                 "world_size": int(world_size),
                 "recipe": recipe,
                 "numerical_stats": stats_clean,
+                "interval_totals": interval_totals,
                 "model": cpu_state(raw.state_dict()),
                 "optimizer": cpu_state(optimizer.state_dict()),
                 "scheduler": cpu_state(scheduler.state_dict()) if scheduler is not None else None,
@@ -474,6 +500,7 @@ def load_joint_iql_checkpoint(
     grad_scaler: GradScaler | None = None,
     map_location: torch.device | str = "cpu",
     stats_out: dict[str, int] | None = None,
+    interval_out: list[float] | None = None,
     stream_state_out: list[Any] | None = None,
     preloaded_payload: dict[str, Any] | None = None,
 ) -> tuple[int, int]:
@@ -614,6 +641,8 @@ def load_joint_iql_checkpoint(
         if grad_scaler is not None and grad_scaler.is_enabled() and saved_scaler is not None:
             grad_scaler.load_state_dict(saved_scaler)
 
+        if interval_out is not None:
+            interval_out[:] = payload.get("interval_totals") or []
         if stats_out is not None:
             stats_out.clear()
             for k, v in (payload.get("numerical_stats") or {}).items():
@@ -870,9 +899,14 @@ def _batch_row_weights_cpu(bcpu: TensorDict | Mapping[str, Any], bsz: int) -> Te
 
 def _local_iql_microgroup_denoms(
     micro_batches: Sequence[TensorDict | Mapping[str, Any]],
-) -> tuple[float, float]:
+    *,
+    include_rank: bool = True,
+    mask_overridden_skips: bool = True,
+) -> tuple[float, float, float, float, float]:
+    q_den = kl_den = 0.0
     trans_den = 0.0
     choice_den = 0.0
+    rank_den = 0.0
     for bcpu in micro_batches:
         cands = bcpu["candidates"]
         bsz = int(cands.shape[0])
@@ -881,8 +915,13 @@ def _local_iql_microgroup_denoms(
             device="cpu", dtype=torch.float64
         )
         trans_den += float(row_w.sum().item())
-        choice_den += float((row_w * has_choice).sum().item())
-    return trans_den, choice_den
+        q_w = action_supervision_weights(bcpu, row_w, mask_overridden_skips)
+        q_den += float(q_w.sum().item())
+        choice_den += float((q_w * has_choice).sum().item())
+        kl_den += float((row_w * has_choice).sum().item())
+        if include_rank and "next" in bcpu:
+            rank_den += float(rank_supervision_weights(bcpu, row_w).sum().item())
+    return trans_den, choice_den, rank_den, q_den, kl_den
 
 
 def _compute_iql_microgroup_denoms(
@@ -891,20 +930,22 @@ def _compute_iql_microgroup_denoms(
     is_dist: bool,
     world_size: int,
     device: torch.device,
+    include_rank: bool = True,
+    mask_overridden_skips: bool = True,
 ) -> dict[str, float] | None:
-    """Compute exact global Joint-IQL transition and K>=2 choice denominators across microbatches & DDP ranks."""
+    """Compute global transition, K>=2 choice, and rank-label denominators."""
     if len(micro_batches) <= 1 and not (is_dist and world_size > 1):
         return None
-    trans_den, choice_den = _local_iql_microgroup_denoms(micro_batches)
-    if is_dist and world_size > 1:
-        sync_dev = torch.device("cpu") if dist.get_backend() == "gloo" else device
-        vec = torch.tensor([trans_den, choice_den], device=sync_dev, dtype=torch.float64)
-        dist.all_reduce(vec, op=dist.ReduceOp.SUM)
-        trans_den, choice_den = vec.cpu().tolist()
-    return {
-        "trans_den": float(trans_den),
-        "choice_den": float(choice_den),
-    }
+    denoms, *_ = _sync_iql_microgroup_pull_and_denoms(
+        micro_batches,
+        local_pull_fatal=False,
+        is_dist=is_dist,
+        world_size=world_size,
+        device=device,
+        include_rank=include_rank,
+        mask_overridden_skips=mask_overridden_skips,
+    )
+    return denoms
 
 
 def _sync_iql_microgroup_pull_and_denoms(
@@ -915,14 +956,19 @@ def _sync_iql_microgroup_pull_and_denoms(
     is_dist: bool,
     world_size: int,
     device: torch.device,
+    include_rank: bool = True,
+    mask_overridden_skips: bool = True,
 ) -> tuple[dict[str, float] | None, bool, int, bool, bool]:
     """Synchronize non-stream pull errors, exhaustion, microgroup length parity, and global denominators in one collective."""
-    trans_den, choice_den = _local_iql_microgroup_denoms(micro_batches)
+    trans_den, choice_den, rank_den, q_den, kl_den = _local_iql_microgroup_denoms(
+        micro_batches, include_rank=include_rank, mask_overridden_skips=mask_overridden_skips
+    )
     n_micro = len(micro_batches)
     has_data = 1 if n_micro > 0 else 0
     if not (is_dist and world_size > 1):
         den = (
-            {"trans_den": float(trans_den), "choice_den": float(choice_den)}
+            {"trans_den": trans_den, "choice_den": choice_den, "rank_den": rank_den,
+             "q_den": q_den, "kl_den": kl_den}
             if n_micro > 1
             else None
         )
@@ -932,6 +978,9 @@ def _sync_iql_microgroup_pull_and_denoms(
         [
             trans_den,
             choice_den,
+            rank_den,
+            q_den,
+            kl_den,
             1.0 if local_pull_fatal else 0.0,
             float(has_data),
             1.0 if local_exhausted else 0.0,
@@ -942,12 +991,13 @@ def _sync_iql_microgroup_pull_and_denoms(
         dtype=torch.float64,
     )
     dist.all_reduce(vec, op=dist.ReduceOp.SUM)
-    g_trans, g_choice, fatal_cnt, active_cnt, exhausted_cnt, sum_n, sum_n_sq = vec.cpu().tolist()
+    g_trans, g_choice, g_rank, g_q, g_kl, fatal_cnt, active_cnt, exhausted_cnt, sum_n, sum_n_sq = vec.cpu().tolist()
     sum_n_i = int(round(sum_n))
     sum_n_sq_i = int(round(sum_n_sq))
     micro_len_mismatch = (sum_n_sq_i * int(world_size)) != (sum_n_i * sum_n_i)
     return (
-        {"trans_den": float(g_trans), "choice_den": float(g_choice)},
+        {"trans_den": g_trans, "choice_den": g_choice, "rank_den": g_rank,
+         "q_den": g_q, "kl_den": g_kl},
         (int(round(fatal_cnt)) > 0),
         int(round(active_cnt)),
         (int(round(exhausted_cnt)) >= world_size),
@@ -960,14 +1010,19 @@ def _metrics_from_iql_step_stats(
     *,
     has_qr: bool,
     qr_cql_alpha: float,
+    final_rank_weight: float = 0.0,
+    mc_value_weight: float = 0.0,
+    qr_loss_weight: float = 1.0,
+    kl_coef: float = 0.0,
+    has_anchor: bool = False,
 ) -> dict[str, float]:
-    """Compute exact global optimizer-step Joint-IQL metrics without DDP world-size inflation."""
+    """Compute exact global interval Joint-IQL metrics without DDP world-size inflation."""
     (
         trans_den,
         choice_den,
         v_num,
         q_num,
-        pi_num,
+        q_den,
         v_sum,
         q_hat_sum,
         w_sum,
@@ -976,40 +1031,70 @@ def _metrics_from_iql_step_stats(
         qr_num,
         cql_num,
         q_sa_sum,
+        rank_num,
+        rank_den,
+        mc_num,
+        awr_num,
+        kl_num,
+        adv_sum,
+        kl_den,
+        adv_sq_sum,
+        td_abs_sum,
+        terminal_count,
     ) = (float(x) for x in stats_vals)
-    loss_v = (v_num / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
-    loss_q = (q_num / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
-    loss_pi = (pi_num / max(1e-8, choice_den)) if choice_den > 0.0 else 0.0
-    v_mean = (v_sum / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
-    q_hat_mean = (q_hat_sum / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
+    q_inv = 1.0 / max(1e-8, q_den) if q_den > 0 else 0.0
+    kl_mean = kl_num / max(1e-8, kl_den) if kl_den > 0 else 0.0
+    trans_inv = 1.0 / max(1e-8, trans_den) if trans_den > 0.0 else 0.0
+    choice_inv = 1.0 / max(1e-8, choice_den) if choice_den > 0.0 else 0.0
+    loss_v = v_num * trans_inv
+    loss_q = q_num * q_inv
+    loss_pi = awr_num * choice_inv + (kl_coef * kl_mean if kl_coef > 0 else 0.0)
     awr_ess_ratio = (
         ((w_sum * w_sum) / max(1e-12, choice_den * w_sq_sum))
         if choice_den > 0.0
         else 1.0
     )
-    awr_clip_frac = (clip_hits / max(1e-8, choice_den)) if choice_den > 0.0 else 0.0
     loss_total = loss_v + loss_q + loss_pi
     metrics: dict[str, float] = {
-        "loss": loss_total,
         "loss_v": loss_v,
         "loss_q": loss_q,
         "loss_pi": loss_pi,
-        "v_mean": v_mean,
-        "q_hat_mean": q_hat_mean,
+        "loss_awr": awr_num * choice_inv,
+        "loss_kl": kl_mean,
+        "awr_adv_std": math.sqrt(max(0.0, adv_sq_sum * choice_inv - (adv_sum * choice_inv) ** 2)),
+        "td_abs_mean": td_abs_sum * q_inv,
+        "terminal_count": terminal_count,
+        "v_mean": v_sum * trans_inv,
+        "q_hat_mean": q_hat_sum * trans_inv,
         "awr_ess_ratio": awr_ess_ratio,
-        "awr_clip_frac": awr_clip_frac,
+        "awr_clip_frac": clip_hits * choice_inv,
+        "awr_weight_mean": w_sum * choice_inv,
+        "awr_adv_mean": adv_sum * choice_inv,
+        "num_transitions": float(trans_den),
         "num_choice_steps": float(choice_den),
     }
+    if has_anchor:
+        metrics["anchor_kl"] = kl_mean
+    if final_rank_weight > 0.0:
+        loss_rank = rank_num / max(1e-8, rank_den) if rank_den > 0.0 else 0.0
+        metrics["loss_rank"] = loss_rank
+        metrics["rank_den"] = rank_den
+        loss_total += final_rank_weight * loss_rank
+    if mc_value_weight > 0.0:
+        loss_mc = mc_num * trans_inv
+        metrics["loss_mc"] = loss_mc
+        loss_total += mc_value_weight * loss_mc
     if has_qr:
-        qr_loss = (qr_num / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
-        cql_loss = (cql_num / max(1e-8, choice_den)) if choice_den > 0.0 else 0.0
-        loss_qr_cql = qr_loss + float(qr_cql_alpha) * cql_loss
-        q_mean_chosen = (q_sa_sum / max(1e-8, trans_den)) if trans_den > 0.0 else 0.0
-        metrics["loss"] = loss_total + loss_qr_cql
+        qr_loss = qr_num * q_inv
+        cql_loss = cql_num * choice_inv
+        loss_qr_cql = qr_loss_weight * qr_loss + float(qr_cql_alpha) * cql_loss
+        q_mean_chosen = q_sa_sum * q_inv
+        loss_total += loss_qr_cql
         metrics["qr_loss"] = qr_loss
         metrics["cql_loss"] = cql_loss
         metrics["q_mean_chosen"] = q_mean_chosen
         metrics["loss_qr_cql"] = loss_qr_cql
+    metrics["loss"] = loss_total
     return metrics
 
 
@@ -1030,6 +1115,7 @@ def train_joint_iql_batches(
     preloaded_resume_payload: dict[str, Any] | list[dict[str, Any]] | None = None,
     ddp_wrapped: DistributedDataParallel | None = None,
     log_interval: int = 50,
+    verify_initial_anchor: bool = False,
     check_finite_interval: int = 50,
     max_nonfinite_steps: int | None = None,
     max_consecutive_nonfinite_steps: int | None = None,
@@ -1060,6 +1146,8 @@ def train_joint_iql_batches(
             )
 
         assert isinstance(raw, JointStructuredIQLModule)
+        if verify_initial_anchor and raw.bc_anchor_backbone is None:
+            raise ValueError("Initial transfer verification requires a BC anchor.")
 
         stream_grp = getattr(batches, "grp", None)
         if stream_grp is not None:
@@ -1112,6 +1200,8 @@ def train_joint_iql_batches(
             )
         local_identity = {
             "recipe": recipe,
+            "verify_initial_anchor": verify_initial_anchor,
+            "log_interval": log_interval,
             "source_data_sha256": stream_src_sha,
             "preprocess_recipe_sha256": stream_prep_sha,
             "data_sha256": stream_data_sha,
@@ -1143,6 +1233,7 @@ def train_joint_iql_batches(
     start_step = 0
     cursor = 0
     stats_restored: dict[str, int] = {}
+    saved_interval: list[float] = []
     stream_restored: list[Any] = []
     if resume_from is not None:
         resume_payload_obj: dict[str, Any] | None
@@ -1159,6 +1250,7 @@ def train_joint_iql_batches(
             grad_scaler=scaler,
             map_location=device,
             stats_out=stats_restored,
+            interval_out=saved_interval,
             stream_state_out=stream_restored,
             preloaded_payload=resume_payload_obj,
         )
@@ -1230,7 +1322,12 @@ def train_joint_iql_batches(
     )
     fatal_steps_t = torch.zeros((), device=device, dtype=torch.int64)
 
-    zero_stats_f64 = torch.zeros((13,), device=device, dtype=torch.float64)
+    zero_stats_f64 = torch.zeros((23,), device=device, dtype=torch.float64)
+    interval_stats = zero_stats_f64.clone()
+    # A checkpoint stores the global partial interval. Count it only once.
+    if saved_interval and rank == 0:
+        interval_stats.copy_(interval_stats.new_tensor(saved_interval))
+    global_interval: list[float] = []
 
     step = start_step
     last_metrics: dict[str, float] = {}
@@ -1242,13 +1339,13 @@ def train_joint_iql_batches(
         "consecutive_nonfinite_steps": init_consec,
         "peak_consecutive_nonfinite_steps": max(init_consec, init_peak_consec),
     }
-    last_step_stats: Tensor | None = None
     last_flushed_step: int = start_step
     last_saved_ckpt_step: int | None = None
     last_fatal_msg = ""
     last_fatal_exc: BaseException | None = None
 
     def _flush_metrics(stats_t: Tensor) -> tuple[dict[str, float], dict[str, int]]:
+        nonlocal global_interval
         header_t = torch.stack(
             [
                 optimizer_steps_t.double(),
@@ -1309,10 +1406,16 @@ def train_joint_iql_batches(
                 f"current_consecutive={stats['consecutive_nonfinite_steps']} "
                 f"(skipped={stats['skipped_steps']})."
             )
+        global_interval = agg_vals
         metrics_f = _metrics_from_iql_step_stats(
             agg_vals,
             has_qr=(raw.quantile_q_head is not None),
             qr_cql_alpha=raw.quantile_cql_alpha,
+            final_rank_weight=raw.final_rank_weight,
+            mc_value_weight=raw.mc_value_weight,
+            qr_loss_weight=raw.qr_loss_weight,
+            kl_coef=raw.kl_coef,
+            has_anchor=raw.bc_anchor_backbone is not None,
         )
         return metrics_f, stats
 
@@ -1342,7 +1445,8 @@ def train_joint_iql_batches(
                     exc,
                 )
         logging.info(
-            "%s step=%d loss=%.6f loss_v=%.6f loss_q=%.6f loss_pi=%.6f opt_steps=%d skipped=%d lr=%.3e",
+            "%s step=%d loss=%.6f loss_v=%.6f loss_q=%.6f loss_pi=%.6f opt_steps=%d skipped=%d lr=%.3e "
+            "num_transitions=%g num_choice_steps=%g interval_metrics=%s",
             log_prefix,
             int(cur_step),
             float(metrics_f.get("loss", 0.0)),
@@ -1352,6 +1456,9 @@ def train_joint_iql_batches(
             int(stats_d.get("optimizer_steps", 0)),
             int(stats_d.get("skipped_steps", 0)),
             lr,
+            metrics_f["num_transitions"],
+            metrics_f["num_choice_steps"],
+            metrics_f,
         )
 
     seq_len = len(batches) if (not is_stream and isinstance(batches, Sequence)) else None
@@ -1482,6 +1589,8 @@ def train_joint_iql_batches(
                     break
                 denom_overrides, any_ghost_fatal, _, _, _ = _sync_iql_microgroup_pull_and_denoms(
                     micro_group,
+                    include_rank=raw.final_rank_weight > 0.0,
+                    mask_overridden_skips=raw.mask_overridden_skips,
                     local_pull_fatal=(step_pull_exc is not None),
                     local_exhausted=False,
                     is_dist=is_dist,
@@ -1506,6 +1615,8 @@ def train_joint_iql_batches(
                         micro_len_mismatch,
                     ) = _sync_iql_microgroup_pull_and_denoms(
                         micro_group,
+                        include_rank=raw.final_rank_weight > 0.0,
+                        mask_overridden_skips=raw.mask_overridden_skips,
                         local_pull_fatal=(step_pull_exc is not None),
                         local_exhausted=local_exhausted,
                         is_dist=True,
@@ -1536,6 +1647,8 @@ def train_joint_iql_batches(
                         break
                     denom_overrides = _compute_iql_microgroup_denoms(
                         micro_group,
+                        include_rank=raw.final_rank_weight > 0.0,
+                        mask_overridden_skips=raw.mask_overridden_skips,
                         is_dist=False,
                         world_size=1,
                         device=device,
@@ -1550,7 +1663,14 @@ def train_joint_iql_batches(
             local_fatal_msg = last_fatal_msg
             local_fatal_exc: BaseException | None = None
             loss_bad = zero_b
-            step_stats = zero_stats_f64
+            first_batch_stats = step_stats = zero_stats_f64
+            # All microbatches share one beta. Count successful optimizer
+            # updates only and keep the counter on device across AMP skips.
+            awr_beta_scale = (
+                (optimizer_steps_t.float() / raw.awr_warmup_steps).clamp_max_(1.0)
+                if raw.awr_warmup_steps > 0
+                else 1.0
+            )
 
             if skipped_forward:
                 local_fatal = True
@@ -1577,11 +1697,13 @@ def train_joint_iql_batches(
                                     denom_overrides=denom_overrides,
                                     ddp_world_size=world_size,
                                     return_metric_stats=True,
+                                    awr_beta_scale=awr_beta_scale,
                                 )
                             if ddp_runner and is_last_micro:
                                 last_forward_armed_reducer = True
                             mb_stats = out["_metric_stats"]
                             if m_idx == 0:
+                                first_batch_stats = mb_stats
                                 step_stats = mb_stats.clone()
                             else:
                                 step_stats.add_(mb_stats)
@@ -1699,7 +1821,7 @@ def train_joint_iql_batches(
                         grads: list[Tensor] = []
                         for group in optimizer.param_groups:
                             for p in group["params"]:
-                                if p.grad is not None:
+                                if p.requires_grad and p.grad is not None:
                                     params_with_grad.append(p)
                                     grads.append(p.grad)
 
@@ -1719,6 +1841,14 @@ def train_joint_iql_batches(
                 device=device,
             )
             step_bad = loss_bad | grad_bad | fatal_any
+            if verify_initial_anchor and step == 0 and not bool(fatal_any.item()):
+                # The forward stats still describe the exact transferred policy.
+                initial, _ = _flush_metrics(first_batch_stats)
+                kl = initial["anchor_kl"]
+                if rank == 0:
+                    logging.info("initial transfer anchor_kl=%.8g", kl)
+                if not math.isfinite(kl) or abs(kl) > 1e-3:
+                    raise ValueError(f"BC transfer failed initial anchor_kl check ({kl}).")
 
             if not can_gpu_fused_guard:
                 fatal_host, bad_host = torch.stack([fatal_any, step_bad]).cpu().tolist()
@@ -1785,7 +1915,7 @@ def train_joint_iql_batches(
 
             step += 1
             cursor = seq_cursor
-            last_step_stats = step_stats
+            interval_stats.add_(torch.where(count_bad, zero_stats_f64, step_stats))
             step_bad_i = count_bad.to(dtype=torch.int64)
             skipped_steps_t.add_(step_bad_i)
             optimizer_steps_t.add_(1 - step_bad_i)
@@ -1808,9 +1938,13 @@ def train_joint_iql_batches(
                 or (log_interval > 0 and step % log_interval == 0)
             )
             if need_sync:
-                last_metrics, last_stats = _flush_metrics(step_stats)
-                last_flushed_step = step
-                _emit_step_telemetry(last_metrics, last_stats, step)
+                # A numerical guard or snapshot must not truncate a log interval.
+                last_metrics, last_stats = _flush_metrics(interval_stats)
+                if at_end or (log_interval > 0 and step % log_interval == 0):
+                    last_flushed_step = step
+                    _emit_step_telemetry(last_metrics, last_stats, step)
+                    interval_stats.zero_()
+                    global_interval = []
             if need_ckpt:
                 assert ckpt_dir is not None
                 cur_stream_state = None
@@ -1849,6 +1983,7 @@ def train_joint_iql_batches(
                     scheduler=scheduler,
                     grad_scaler=scaler,
                     numerical_stats=last_stats,
+                    interval_totals=global_interval,
                     stream_state=cur_stream_state,
                     export_actor=(
                         not require_optimizer_progress
@@ -1862,10 +1997,9 @@ def train_joint_iql_batches(
         if (
             body_exc is None
             and remote_fatal_msg is None
-            and last_step_stats is not None
             and last_flushed_step != step
         ):
-            last_metrics, last_stats = _flush_metrics(last_step_stats)
+            last_metrics, last_stats = _flush_metrics(interval_stats)
             last_flushed_step = step
             _emit_step_telemetry(last_metrics, last_stats, step)
     except BaseException as exc:  # noqa: BLE001

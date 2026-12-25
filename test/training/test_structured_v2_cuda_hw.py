@@ -73,13 +73,13 @@ class TestStructuredV2CudaHardware(unittest.TestCase):
             sp_rows, pr_rows = zip(
                 *[
                     _mk_row(69, [0]),
-                    _mk_row(68, [0, 5 + 0 * 148 + 4 * 4]),
+                    _mk_row(68, [0, 5 + 4 * 1]),
                     _mk_row(69, [0]),
-                    _mk_row(68, [0, 5 + 0 * 148 + 4 * 5]),
+                    _mk_row(68, [0, 5 + 4 * 21]),
                     _mk_row(69, [0]),
-                    _mk_row(68, [0, 5 + 0 * 148 + 4 * 6]),
+                    _mk_row(68, [0, 5 + 4 * 1]),
                     _mk_row(69, [0]),
-                    _mk_row(68, [0, 5 + 0 * 148 + 4 * 7]),
+                    _mk_row(68, [0, 5 + 4 * 21]),
                 ],
                 strict=True,
             )

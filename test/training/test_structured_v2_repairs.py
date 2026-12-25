@@ -434,7 +434,7 @@ class TestSourceV3FinalRank(unittest.TestCase):
             lines = []
             for seat in range(4):
                 lines.append(_make_bc_row(f"g-{seat}", seat=seat, round_summary="5", final_scores=scores))
-                lines.append(_make_bc_row(f"g-{seat}", seat=seat, step_events=(16,), round_summary="17,19,22", final_scores=scores))
+                lines.append(_make_bc_row(f"g-{seat}", seat=seat, step_events=(49 + 148 * seat,), round_summary="17,19,22", final_scores=scores))
             p.write_text("".join(lines), encoding="utf-8")
             rounds = parse_bc_rounds(p, allow_incomplete=True)
             self.assertEqual(len(rounds), 4)
@@ -487,7 +487,7 @@ class TestSourceV3FinalRank(unittest.TestCase):
             p_inc = Path(tmp) / "inconsistent.tsv"
             p_inc.write_text(
                 _make_bc_row("same", seat=2, final_scores=(40000, 30000, 20000, 10000))
-                + _make_bc_row("same", seat=2, step_events=(16,), final_scores=(10000, 20000, 30000, 40000)),
+                + _make_bc_row("same", seat=2, step_events=(49 + 148 * 2,), final_scores=(10000, 20000, 30000, 40000)),
                 encoding="utf-8",
             )
             with self.assertRaises(ValueError):
@@ -511,7 +511,7 @@ class TestSourceV3FinalRank(unittest.TestCase):
                 ((48000, 30000, 15000, 7000), (7000, 48000, 30000, 15000)),    # seat 3 -> rank 3
             ]):
                 lines.append(_make_bc_row(f"sup-{g}", seat=3, round_summary="5", final_scores=sc, scores_rel=rel))
-                lines.append(_make_bc_row(f"sup-{g}", seat=3, step_events=(16,), round_summary="5", final_scores=sc, scores_rel=rel))
+                lines.append(_make_bc_row(f"sup-{g}", seat=3, step_events=(49 + 148 * 3,), round_summary="5", final_scores=sc, scores_rel=rel))
             p8.write_text("".join(lines), encoding="utf-8")
             rounds_lab = parse_bc_rounds(p8, allow_incomplete=True)
             coll = collate_round_batch(rounds_lab)
@@ -564,7 +564,7 @@ class TestSourceV3FinalRank(unittest.TestCase):
             "0\t5\t-1000,0,1000,0,0,1,31000,28000,26000,15000,18500,39200,39200,3100\n"
             f"00001111-2222-3333-4444-555566667777\t{sp_valid}\t"
             "0,0,32000,28000,25000,15000\t"
-            "0,141,441,593,145\t"
+            "0,141,441,157,145\t"
             "4,8,44,48,84,88,126\t"
             "1\t17,19,22\t-1000,0,1000,0,0,1,31000,28000,26000,15000,18500,39200,39200,3100\n"
         )
@@ -1010,7 +1010,10 @@ class TestGPUHotPathZeroSyncAndAudit(unittest.TestCase):
             closed = {1: 1, 2: 1, 3: 1, 11: 1, 12: 1, 13: 1, 21: 1, 22: 1, 23: 1, 31: 2, 32: 2}
             sp = torch.tensor([_make_sparse(seat=(k // 2) * 2, left=42 - k, closed37=closed, zimo=32) for k in range(4)], dtype=torch.int32)
             nu = torch.tensor([[0, 0, 25000, 25000, 25000, 25000]] * 4, dtype=torch.int32)
-            pr = torch.tensor([[0, 16, 2165] + [2165] * 106, [0, 16, 28, 2165] + [2165] * 105] * 2, dtype=torch.int32)
+            pr = torch.tensor([
+                [0, 164] + [2165] * 107, [0, 164, 9] + [2165] * 106,
+                [0, 164] + [2165] * 107, [0, 164, 385] + [2165] * 106,
+            ], dtype=torch.int32)
             ca = torch.tensor([[4, 44, 84, 130] + [PAD_ACTION_ID] * 28] * 4, dtype=torch.int32)
             rounds = build_round_trajectories_from_raw(
                 sp, nu, pr, ca, torch.tensor([0, 1, 2, 3]), ["r0", "r0", "r1", "r1"],

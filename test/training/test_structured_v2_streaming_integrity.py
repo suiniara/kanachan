@@ -266,7 +266,8 @@ def _make_complete_tonpuusen_bc_lines(
         free_tiles = [4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 24, 25, 26, 27]
         for turn in range(extra_turns):
             s_turn = (loser + turn) % 4
-            sp_turn = _make_sparse_row(seat=s_turn, chang=0, ju=ju, left=69 - turn, zimo=32)
+            drawn = free_tiles[turn % len(free_tiles)]
+            sp_turn = _make_sparse_row(seat=s_turn, chang=0, ju=ju, left=69 - turn, zimo=drawn)
             lines.append(
                 "\t".join(
                     [
@@ -274,15 +275,15 @@ def _make_complete_tonpuusen_bc_lines(
                         ",".join(map(str, sp_turn)),
                         ",".join(map(str, nu)),
                         ",".join(map(str, pr_list)),
-                        "4,44,84,130",
-                        "0",
+                        f"4,{4 * drawn + 2}",
+                        "1",
                         str(rs_code),
                         ",".join(map(str, res_common)),
                     ]
                 )
                 + "\n"
             )
-            pr_list.append(5 + s_turn * 148 + 4 * free_tiles[turn] + 0)
+            pr_list.append(5 + s_turn * 148 + 4 * drawn + 2)
         sp_loser = _make_sparse_row(seat=loser, chang=0, ju=ju, left=69 - extra_turns, zimo=32)
         lines.append(
             "\t".join(
@@ -1056,6 +1057,8 @@ class TestIQLReservoirStatisticalAndPartitioning(unittest.TestCase):
                     "done": torch.zeros((gl,), dtype=torch.bool),
                     "eog": torch.zeros((gl,), dtype=torch.bool),
                     "final_rank": torch.zeros((gl,), dtype=torch.int8),
+                    "final_rank_weight": torch.full((gl,), 1.0 / gl),
+                    "mc_return": torch.zeros(gl),
                 }
             )
 
@@ -1095,7 +1098,7 @@ class TestIQLReservoirStatisticalAndPartitioning(unittest.TestCase):
                 for r in range(ws):
                     with StreamingIQLDataset(
                         rl_p, batch_size=2, reservoir_size=100, warmup_transitions=2,
-                        seed=42, rank=r, world_size=ws, max_prefetch=0,
+                        seed=42, rank=r, world_size=ws, max_prefetch=0, sampling_mode="reservoir",
                     ) as ds:
                         owned_games = [g for g in range(40) if ds._game_owner_rank(g) == r]
                         games_by_rank.append(set(owned_games))
@@ -1112,9 +1115,11 @@ class TestIQLReservoirStatisticalAndPartitioning(unittest.TestCase):
 
             # Independent ingest_rng vs sample_rng + multi-overwrite rollback in same batch
             with StreamingIQLDataset(
-                rl_p, batch_size=2, reservoir_size=6, warmup_transitions=2, seed=55, max_prefetch=0
+                rl_p, batch_size=2, reservoir_size=6, warmup_transitions=2, seed=55, max_prefetch=0,
+                sampling_mode="reservoir",
             ) as ds_a, StreamingIQLDataset(
-                rl_p, batch_size=5, reservoir_size=6, warmup_transitions=2, seed=55, max_prefetch=0
+                rl_p, batch_size=5, reservoir_size=6, warmup_transitions=2, seed=55, max_prefetch=0,
+                sampling_mode="reservoir",
             ) as ds_b:
                 list(ds_a)
                 list(ds_b)
@@ -1137,6 +1142,8 @@ class TestIQLReservoirStatisticalAndPartitioning(unittest.TestCase):
                 "done": torch.zeros((2,), dtype=torch.bool),
                 "eog": torch.zeros((2,), dtype=torch.bool),
                 "final_rank": torch.zeros((2,), dtype=torch.int8),
+                "final_rank_weight": torch.full((2,), 0.5),
+                "mc_return": torch.zeros(2),
             }
             res_rb.ingest_game(g1, rng_rb)
             snap_act = res_rb._bufs["act"][:2].clone()
@@ -1342,7 +1349,7 @@ class TestProductionEntrypointsAndGRPIntegrity(unittest.TestCase):
             r_iql = subprocess.run(
                 [
                     sys.executable, "-B", "-m", "kanachan.training.iql.train",
-                    "--config-name", "v2_joint", *common_enc,
+                    "--config-name", "v2_joint", "allow_from_scratch=true", *common_enc,
                     "batch_size=2", "gradient_accumulation_steps=3",
                     "replay_buffer_size=16", "warmup_transitions=2", "snapshot_interval=1",
                     "optimizer.warmup_steps=2", "optimizer.warmup_start_lr=1e-5", "optimizer.learning_rate=1e-3",

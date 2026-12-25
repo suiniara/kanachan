@@ -285,7 +285,8 @@ def _make_complete_tonpuusen_bc_lines(
         free_tiles = [4, 5, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, 24, 25, 26, 27]
         for turn in range(extra_turns):
             s_turn = (loser + turn) % 4
-            sp_turn = _make_sparse_row(seat=s_turn, chang=0, ju=ju, left=69 - turn, zimo=32)
+            drawn = free_tiles[turn % len(free_tiles)]
+            sp_turn = _make_sparse_row(seat=s_turn, chang=0, ju=ju, left=69 - turn, zimo=drawn)
             lines.append(
                 "\t".join(
                     [
@@ -293,15 +294,15 @@ def _make_complete_tonpuusen_bc_lines(
                         ",".join(map(str, sp_turn)),
                         ",".join(map(str, nu)),
                         ",".join(map(str, pr_list)),
-                        "4,44,84,130",
-                        "0",
+                        f"4,{4 * drawn + 2}",
+                        "1",
                         str(rs_code),
                         ",".join(map(str, res_common)),
                     ]
                 )
                 + "\n"
             )
-            pr_list.append(5 + s_turn * 148 + 4 * free_tiles[turn % len(free_tiles)] + 0)
+            pr_list.append(5 + s_turn * 148 + 4 * drawn + 2)
         sp_loser = _make_sparse_row(seat=loser, chang=0, ju=ju, left=69 - extra_turns, zimo=32)
         lines.append(
             "\t".join(
@@ -698,6 +699,9 @@ def _worker_01_ddp_production_accum(
                         grp_1 = m1[start : start + grad_accum]
                         grp_all = grp_0 + grp_1
                         denoms = _compute_microgroup_denoms(grp_all, is_dist=False, world_size=1, device=dev)
+                        # Apply the same per-choice scale to full and partial windows.
+                        n_choices = sum(int((r.v2_cand_mask.sum(-1) >= 2).sum()) for r in rounds_14)
+                        denoms["policy_den"] = n_choices * 2 * world_size * grad_accum / len(rounds_14)
                         opt_ref.zero_grad(set_to_none=True)
                         for mb in grp_all:
                             m_ref(mb, denom_overrides=denoms, ddp_world_size=1)["loss"].backward()
@@ -1047,7 +1051,8 @@ class TestStructuredV2FinalFixes(unittest.TestCase):
             for label, rl_file in (("parser_blank", bad_parser), ("feature_conservation", bad_feat)):
                 # Timing A: worker hits error and queues it BEFORE caller invokes state_dict()
                 ds_a = StreamingIQLDataset(
-                    rl_file, batch_size=2, reservoir_size=8, warmup_transitions=2, max_prefetch=2
+                    rl_file, batch_size=2, reservoir_size=8, warmup_transitions=2, max_prefetch=2,
+                    sampling_mode="reservoir",
                 )
                 try:
                     _first = ds_a.next_batch()
@@ -1064,7 +1069,8 @@ class TestStructuredV2FinalFixes(unittest.TestCase):
 
                 # Timing B: state_dict() sets _stop_event BEFORE worker hits the corrupted game!
                 ds_b = StreamingIQLDataset(
-                    rl_file, batch_size=2, reservoir_size=8, warmup_transitions=2, max_prefetch=1
+                    rl_file, batch_size=2, reservoir_size=8, warmup_transitions=2, max_prefetch=1,
+                    sampling_mode="reservoir",
                 )
                 release_game2 = threading.Event()
                 try:
@@ -1105,7 +1111,8 @@ class TestStructuredV2FinalFixes(unittest.TestCase):
                         mod, base_lr=1e-4, weight_decay=0.01, decoder1_lr_scale=0.25
                     )
                     ds_tr = StreamingIQLDataset(
-                        rl_file, batch_size=2, reservoir_size=8, warmup_transitions=2, max_prefetch=2
+                        rl_file, batch_size=2, reservoir_size=8, warmup_transitions=2, max_prefetch=2,
+                        sampling_mode="reservoir",
                     )
                     try:
                         with self.assertRaises(
@@ -1617,7 +1624,7 @@ class TestStructuredV2FinalFixes(unittest.TestCase):
             _assert_state_close(bc5_c["sampler"], bc5_r["sampler"], atol=0.0, rtol=0.0)
 
             # 1B. CPU IQL CLI: continuous step 5 vs step 3 (final non-periodic) -> resume step 5
-            iql_extra = [f"training_data={rl_file.as_posix()}", "replay_buffer_size=32", "warmup_transitions=4"]
+            iql_extra = ["allow_from_scratch=true", f"training_data={rl_file.as_posix()}", "replay_buffer_size=32", "warmup_transitions=4"]
             _run_cli(
                 "kanachan.training.iql.train",
                 "v2_joint",
@@ -1803,7 +1810,8 @@ class TestStructuredV2FinalFixes(unittest.TestCase):
             cu_iq_p3 = root / "cu_iq_p3/joint-iql-3.pt"
             self.assertTrue(cu_iq_p3.is_file())
             iq_cu_r5, iq_sc_r5, iq_sh_r5, _ = _run_cuda_iql("r5", 5, cu_iq_p3)
-            _assert_state_close(iq_cu_c5.state_dict(), iq_cu_r5.state_dict(), atol=0.0, rtol=0.0)
+            # CUDA torch.gather backward uses atomicAdd (1 float32 ULP ~3e-8 on unit-scale embeddings).
+            _assert_state_close(iq_cu_c5.state_dict(), iq_cu_r5.state_dict(), atol=1e-6, rtol=1e-6)
             _assert_state_close(iq_sh_c5.state_dict(), iq_sh_r5.state_dict(), atol=0.0, rtol=0.0)
             _assert_state_close(iq_sc_c5.state_dict(), iq_sc_r5.state_dict(), atol=0.0, rtol=0.0)
 

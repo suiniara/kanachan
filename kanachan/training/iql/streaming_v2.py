@@ -6,6 +6,7 @@ import copy
 import gzip
 import math
 import queue
+import random
 import threading
 from collections.abc import Iterator, Sequence
 from pathlib import Path
@@ -26,6 +27,8 @@ from kanachan.constants import (
     SEAT_INDEX,
     SEAT_OFFSET,
 )
+from kanachan.data.validation import check_terminal_identity
+from kanachan.training.core.public_actions import SKIP, compatible_calls, override_limit
 from kanachan.structured_v2 import (
     DEFAULT_REWARD_WEIGHTS,
     OFFSETS_136,
@@ -50,6 +53,40 @@ from kanachan.training.grp import FrozenGRP, FrozenGRPPBRSReward, load_frozen_gr
 from kanachan.training.iql.joint_v2 import attach_structured_v2_transition_features
 
 _SENTINEL = object()
+
+
+def _episode_returns(reward: Tensor, discount: Tensor, done: Tensor) -> Tensor:
+    """Compute observed returns on the ordered CPU trajectory before sampling."""
+    # Iterate Python scalars rather than dispatching several ops per CPU row.
+    values = reward.float().tolist()
+    gamma = discount.float().tolist()
+    stop = done.tolist()
+    future = 0.0
+    for i in reversed(range(len(values))):
+        future = values[i] + (0.0 if stop[i] else gamma[i] * future)
+        values[i] = future
+    return torch.tensor(values, dtype=torch.float32, device="cpu")
+
+
+def _overridden_skips(
+    sp: Tensor, pr: Tensor, ca: Tensor, act: Tensor, npr: Tensor, eor: Tensor, rs: Tensor,
+) -> Tensor:
+    # Restrict Python decoding to actual skips with a legal call. The next
+    # decision's progression contains the public response at the old length.
+    limits = torch.zeros_like(act, dtype=torch.long)
+    chosen = ca.gather(1, act.long()[:, None]).squeeze(1)
+    skip = (chosen == SKIP) & ((ca >= 222) & (ca < 543)).any(-1)
+    lengths = (pr != NUM_TYPES_OF_PROGRESSION_FEATURES).sum(-1)
+    for i in skip.nonzero().flatten().tolist():
+        length = int(lengths[i])
+        following = None
+        if not eor[i] and length < npr.shape[1]:
+            following = int(npr[i, length])
+        limits[i] = override_limit(
+            int(sp[i, SEAT_INDEX]) - SEAT_OFFSET, int(pr[i, length - 1]),
+            following, rs[i].tolist() if eor[i] else (),
+        )
+    return compatible_calls(ca, limits).any(-1)
 
 
 def _splitmix64(x: int) -> int:
@@ -207,7 +244,7 @@ def _apply_suit_perm_transition(
 
 
 class _CompactTransitionReservoir:
-    """Fixed-capacity raw transition store using Vitter Algorithm R with LIFO rollback support.
+    """Fixed-capacity raw transition store with LIFO rollback support.
 
     Algorithm R maintains uniform expected slot inclusion per ingested transition *appearance*
     over the ingested prefix (``M / total_seen``). Across multiple passes, the same logical
@@ -244,6 +281,9 @@ class _CompactTransitionReservoir:
             "done": ((), torch.bool),
             "eog": ((), torch.bool),
             "final_rank": ((), torch.int8),
+            "final_rank_weight": ((), torch.float32),
+            "mc_return": ((), torch.float32),
+            "overridden_skip": ((), torch.bool),
         }
         new_bufs: dict[str, Tensor] = {}
         for name, (shape_tail, dtype) in specs.items():
@@ -263,6 +303,8 @@ class _CompactTransitionReservoir:
         n_rows = int(game["act"].shape[0])
         if n_rows == 0:
             return [], prev_len, prev_seen
+        if "overridden_skip" not in game:
+            game = {**game, "overridden_skip": torch.zeros(n_rows, dtype=torch.bool)}
         self._ensure_capacity(min(self.max_size, self.length + n_rows))
         undo: list[tuple[int, dict[str, Tensor] | None]] = []
 
@@ -334,6 +376,65 @@ class _CompactTransitionReservoir:
             idx = torch.randint(0, self.length, (batch_size,), generator=rng)
         return {k: v[idx].clone() for k, v in self._bufs.items()}
 
+    def shuffle_batch(
+        self,
+        incoming: list[dict[str, Tensor]],
+        batch_size: int,
+        rng: torch.Generator,
+        snap: dict[str, Any],
+    ) -> dict[str, Tensor]:
+        """Emit a random live row per incoming row, then drain at EOF.
+
+        Simulate the swaps on integer indices first. This handles repeated
+        draws of a slot (even when batch_size > capacity) without copying
+        every field of every transition in a Python loop.
+        """
+        n = self.length
+        count = sum(int(chunk["act"].shape[0]) for chunk in incoming)
+        # Stage rows [0, count) from the stream followed by the old contents
+        # of touched slots. At most 2 * batch_size old rows need undo data.
+        old_slots: list[int] = []
+        live: dict[int, int] = {}
+        emitted: list[int] = []
+
+        def stage_index(slot: int) -> int:
+            if slot not in live:
+                live[slot] = count + len(old_slots)
+                old_slots.append(slot)
+            return live[slot]
+
+        if count:
+            for i, slot in enumerate(torch.randint(n, (count,), generator=rng).tolist()):
+                emitted.append(stage_index(slot))
+                live[slot] = i
+        while n and len(emitted) < batch_size:
+            # Uniformly remove one row by moving the last live row into its slot.
+            slot = int(torch.randint(n, (), generator=rng).item())
+            emitted.append(stage_index(slot))
+            n -= 1
+            if slot != n:
+                live[slot] = stage_index(n)
+            del live[n]
+
+        old_idx = torch.tensor(old_slots, dtype=torch.long)
+        emit_idx = torch.tensor(emitted, dtype=torch.long)
+        dst_idx = torch.tensor(list(live), dtype=torch.long)
+        src_idx = torch.tensor(list(live.values()), dtype=torch.long)
+        backup: dict[str, Tensor] = {}
+        if snap["res_len"]:
+            snap["shuffle_undo"] = old_idx, backup
+        raw: dict[str, Tensor] = {}
+        for k, buf in self._bufs.items():
+            old = buf.index_select(0, old_idx)
+            backup[k] = old
+            staged = torch.cat([chunk[k] for chunk in incoming] + [old]) if count else old
+            raw[k] = staged.index_select(0, emit_idx)
+            if live:
+                buf.index_copy_(0, dst_idx, staged.index_select(0, src_idx))
+        self.length = n
+        self.total_seen += count
+        return raw
+
     def state_dict(self) -> dict[str, Any]:
         return {
             "max_size": self.max_size,
@@ -354,18 +455,28 @@ class _CompactTransitionReservoir:
             self._ensure_capacity(length)
             saved_bufs = state["buffers"]
             for k, buf in self._bufs.items():
+                # Legacy checkpoints without these targets can resume with
+                # auxiliaries disabled. Their recipes never enable dense labels.
+                if k not in saved_bufs and k in ("final_rank_weight", "mc_return", "overridden_skip"):
+                    buf[:length].zero_()
+                    continue
                 buf[:length].copy_(saved_bufs[k][:length].to(dtype=buf.dtype))
             self.length = length
 
 
 class StreamingIQLDataset:
-    """Bounded-memory streaming RL dataset with transition-uniform Algorithm R & multi-pass accounting.
+    """Bounded-memory streaming RL dataset with per-pass shuffle or cumulative Algorithm R.
 
-    Multi-pass policy:
-    - ``_reservoir`` and ``_reservoir.total_seen`` remain **cumulative** across ``reset_pass()`` calls
-      so after ``p`` complete passes over ``N`` owned transitions, every transition ``i`` has been
-      presented ``p`` times and retains equal marginal inclusion probability ``min(1, M / N)`` without
-      biasing later passes toward pass start or re-running warmup filtering.
+    In ``shuffle`` mode, every owned transition is emitted exactly once per
+    complete pass (apart from a dropped partial batch). The default warmup
+    fills the buffer before the first draw. A shorter warmup grows the window
+    by up to one batch each subsequent step. Full prefill selects the legacy
+    reservoir mode even when shuffle was requested.
+
+    Reservoir multi-pass policy:
+    - ``_reservoir`` and ``_reservoir.total_seen`` remain cumulative across ``reset_pass()`` calls.
+      After ``p`` complete passes over ``N`` owned transitions, each occurrence has marginal
+      inclusion probability ``min(1, M / (p*N))``. Retained rows can be sampled repeatedly.
     - ``pass_transitions_seen``, ``pass_target_batches``, and ``pass_batches_emitted`` measure ONLY the
       current source traversal and are reset to ``(0, None, 0)`` in ``reset_pass()`` while
       ``pass_index`` increments by 1.
@@ -410,6 +521,7 @@ class StreamingIQLDataset:
         require_nonempty_uuid: bool = False,
         verify_source_per_rank: bool = False,
         prefill_full_pass: bool = False,
+        sampling_mode: str = "shuffle",
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1.")
@@ -417,6 +529,8 @@ class StreamingIQLDataset:
             raise ValueError(f"Invalid distributed coordinates rank={rank}, world_size={world_size}.")
         if max_prefetch < 0:
             raise ValueError("max_prefetch must be >= 0.")
+        if sampling_mode not in ("shuffle", "reservoir"):
+            raise ValueError(f"Unknown IQL sampling_mode: {sampling_mode!r}.")
 
         is_ddp = bool(
             int(world_size) > 1 and dist.is_available() and dist.is_initialized()
@@ -429,12 +543,17 @@ class StreamingIQLDataset:
         self.batch_size = int(batch_size)
         self.reservoir_size = int(reservoir_size)
         self.prefill_full_pass = bool(prefill_full_pass)
+        self.sampling_mode = "reservoir" if self.prefill_full_pass else sampling_mode
         self.warmup_transitions = (
             min(self.reservoir_size, max(0, int(warmup_transitions)))
             if warmup_transitions is not None
             else self.reservoir_size
         )
         self.reward_scheme = str(reward_scheme)
+        self._custom_placement = (
+            reward_weights is not None and reward_fn is None
+            and self.reward_scheme in ("placement", "round_and_placement")
+        )
         self.score_unit = float(score_unit)
         self.round_weight = float(round_weight)
         self.discount_factor = float(discount_factor)
@@ -552,6 +671,7 @@ class StreamingIQLDataset:
             schema_version=self.schema_version,
             reward_weights=self.reward_weights,
             prefill_full_pass=self.prefill_full_pass,
+            sampling_mode=self.sampling_mode,
         )
         self.data_sha256 = combine_dataset_identity(
             self.source_data_sha256, self.preprocess_recipe_sha256
@@ -572,6 +692,7 @@ class StreamingIQLDataset:
         self._parse_line = self._parser_helper._DataIterator__parse_line
 
         self._reservoir = _CompactTransitionReservoir(self.reservoir_size)
+        self._pending_game: dict[str, Tensor] | None = None
         self._ingest_rng = torch.Generator(device="cpu").manual_seed(self.seed + self.rank * 1_000_003 + 17)
         self._sample_rng = torch.Generator(device="cpu").manual_seed(self.seed + self.rank * 1_000_003 + 31)
         self._aug_rng = torch.Generator(device="cpu").manual_seed(self.aug_seed + self.rank * 1_000_003)
@@ -582,8 +703,10 @@ class StreamingIQLDataset:
         self._game_idx: int = 0
         self._cur_game_uuid: str = ""
         self._cur_game_term_mask: int = 0
+        self._cur_game_scores: tuple[int, ...] = ()
         self._eof: bool = False
         self.pass_index: int = 0
+        self._file_order = self._pass_file_order()
         self.pass_transitions_seen: int = 0
         self.pass_target_batches: int | None = None
         self.pass_batches_emitted: int = 0
@@ -610,15 +733,21 @@ class StreamingIQLDataset:
             self._perm_cache = (blk, _block_owner_perm(self.seed, blk, self.world_size))
         return self._perm_cache[1][off]
 
+    def _pass_file_order(self) -> list[int]:
+        # Rank-independent and separate from the replay and augmentation RNGs.
+        order = list(range(len(self.source_files)))
+        random.Random(_splitmix64(self.seed + self.pass_index)).shuffle(order)
+        return order
+
     def _open_current_file(self) -> bool:
         while self._file_idx < len(self.source_files):
             if self._fp is None:
-                self._fp = _open_rl_text(self.source_files[self._file_idx])
+                self._fp = _open_rl_text(self.source_files[self._file_order[self._file_idx]])
                 for _ in range(self._line_in_file):
                     skipped = self._fp.readline()
                     if not skipped:
                         raise RuntimeError(
-                            f"Resume cursor line={self._line_in_file} past EOF of {self.source_files[self._file_idx]}."
+                            f"Resume cursor line={self._line_in_file} past EOF of {self.source_files[self._file_order[self._file_idx]]}."
                         )
             return True
         return False
@@ -659,7 +788,7 @@ class StreamingIQLDataset:
                 continue
 
             self._line_in_file += 1
-            loc = f"{self.source_files[self._file_idx]}:{self._line_in_file}"
+            loc = f"{self.source_files[self._file_order[self._file_idx]]}:{self._line_in_file}"
             stripped = line.rstrip("\r\n")
             if not stripped:
                 raise RuntimeError(f"Blank line at {loc}.")
@@ -724,16 +853,17 @@ class StreamingIQLDataset:
             is_eog = n_cols == 8
             if is_eog:
                 if row_uuid.strip():
-                    seat_bit = 1 << row_seat
-                    if row_uuid == self._cur_game_uuid:
-                        if (self._cur_game_term_mask & seat_bit) != 0:
-                            raise RuntimeError(
-                                f"Duplicate terminal trajectory for (uuid={row_uuid!r}, seat={row_seat}) at {loc}."
-                            )
-                        self._cur_game_term_mask |= seat_bit
-                    else:
-                        self._cur_game_uuid = row_uuid
-                        self._cur_game_term_mask = seat_bit
+                    previous = (
+                        (self._cur_game_term_mask, self._cur_game_scores)
+                        if row_uuid == self._cur_game_uuid else None
+                    )
+                    try:
+                        self._cur_game_term_mask, self._cur_game_scores = check_terminal_identity(
+                            row_uuid, row_seat, map(int, cols[-1].split(",")[10:14]), previous
+                        )
+                    except ValueError as exc:
+                        raise RuntimeError(f"{exc} at {loc}") from exc
+                    self._cur_game_uuid = row_uuid
                 expected_next_raw = None
                 cur_uuid = None
                 cur_seat = None
@@ -820,13 +950,24 @@ class StreamingIQLDataset:
                 raise RuntimeError(f"Reward plugin must produce next.{name} of shape ({n},).")
             if not torch.isfinite(value.float()).all():
                 raise RuntimeError(f"Reward plugin produced non-finite next.{name} in float32.")
-        done = done.bool()
+        if done.dtype != torch.bool:
+            raise RuntimeError("Reward plugin next.done must be boolean.")
+        if not ((discount >= 0) & (discount <= 1)).all():
+            raise RuntimeError("Reward plugin next.discount must be in [0, 1].")
+        if (eog.bool() & ~done).any():
+            raise RuntimeError("Reward plugin must mark end_of_game as done.")
 
         final_scores = res[-1:, 10:14].long()
         own_seat = sp[-1, SEAT_INDEX].long() - SEAT_OFFSET
         ranks = scores_to_ranks(final_scores)
         own_rank = int(ranks[0, own_seat].item())
         final_rank = torch.full((n,), own_rank, dtype=torch.int8)
+        if self._custom_placement:
+            reward = reward.clone()
+            reward[-1] += self.reward_weights[own_rank] - DEFAULT_REWARD_WEIGHTS[own_rank]
+        mc_return = _episode_returns(reward, discount, done)
+        if not torch.isfinite(mc_return).all():
+            raise RuntimeError("Reward plugin produced non-finite mc_return.")
 
         return {
             "sp": sp.to(torch.int16),
@@ -843,10 +984,103 @@ class StreamingIQLDataset:
             "done": done,
             "eog": eog.bool(),
             "final_rank": final_rank,
+            "final_rank_weight": torch.full((n,), 1.0 / n, dtype=torch.float32),
+            "mc_return": mc_return,
+            "overridden_skip": _overridden_skips(sp, pr, ca, act, npr, eor, rs),
         }
 
+    def _set_pass_budget(self, budget: int) -> None:
+        if self.drop_last:
+            self.pass_target_batches = budget // self.batch_size
+        else:
+            self.pass_target_batches = math.ceil(budget / self.batch_size)
+        if self.pass_target_batches == 0:
+            self._rank_has_zero_games = True
+
+    def _next_reservoir_batch(self, snap: dict[str, Any]) -> dict[str, Tensor] | None:
+        needed_pass_transitions = (self.pass_batches_emitted + 1) * self.batch_size
+        need_full_prefill = (
+            self.prefill_full_pass
+            and self.pass_index == 0
+            and self.pass_batches_emitted == 0
+        )
+        while not self._eof and (
+            need_full_prefill
+            or self._reservoir.length < self.warmup_transitions
+            or self.pass_transitions_seen < needed_pass_transitions
+        ):
+            game = self._read_next_owned_game()
+            if game is None:
+                break
+            n_rows = int(game["act"].shape[0])
+            # A rollback to an empty reservoir only needs the old counters.
+            # Discard each game's transient log immediately during full prefill.
+            undo = self._reservoir.ingest_game(game, self._ingest_rng)
+            if snap["res_len"] > 0:
+                snap["undos"].append(undo)
+            del undo
+            self.pass_transitions_seen += n_rows
+
+        prefilled = self.prefill_full_pass and self.pass_index == 0
+        if self._eof and self.pass_target_batches is None:
+            self._set_pass_budget(self._reservoir.length if prefilled else self.pass_transitions_seen)
+        if self._eof and self.pass_target_batches is not None:
+            if self.pass_batches_emitted >= self.pass_target_batches or self._reservoir.length == 0:
+                return None
+
+        sample_size = self.batch_size
+        if prefilled:
+            remaining = self._reservoir.length - self.pass_batches_emitted * self.batch_size
+            sample_size = min(sample_size, remaining)
+        return self._reservoir.sample_batch(sample_size, self._sample_rng)
+
+    def _take_shuffle_rows(self, count: int) -> Iterator[dict[str, Tensor]]:
+        """Slice complete, reward-labelled games, retaining at most one immutable suffix."""
+        while count > 0:
+            game = self._pending_game
+            if game is None:
+                if self._eof:
+                    return
+                game = self._read_next_owned_game()
+                if game is None:
+                    return
+                self.pass_transitions_seen += int(game["act"].shape[0])
+            n = int(game["act"].shape[0])
+            take = min(n, count)
+            self._pending_game = {k: v[take:] for k, v in game.items()} if take < n else None
+            yield {k: v[:take] for k, v in game.items()}
+            count -= take
+
+    def _next_shuffle_batch(self, snap: dict[str, Any]) -> dict[str, Tensor] | None:
+        store = self._reservoir
+        target = min(
+            store.max_size,
+            max(1, self.warmup_transitions) + self.pass_batches_emitted * self.batch_size,
+        )
+        for chunk in self._take_shuffle_rows(target - store.length):
+            n = int(chunk["act"].shape[0])
+            end = store.length + n
+            store._ensure_capacity(end)
+            for k, buf in store._bufs.items():
+                buf[store.length:end].copy_(chunk[k])
+            store.length = end
+            store.total_seen += n
+
+        incoming = list(self._take_shuffle_rows(self.batch_size))
+        if self._eof and self.pass_target_batches is None:
+            self._set_pass_budget(self.pass_transitions_seen)
+        if self.pass_target_batches is not None and self.pass_batches_emitted >= self.pass_target_batches:
+            # With drop_last, the remaining live and incoming rows are the tail.
+            store.total_seen += sum(int(chunk["act"].shape[0]) for chunk in incoming)
+            store.length = 0
+            return None
+        raw = store.shuffle_batch(incoming, self.batch_size, self._sample_rng, snap)
+        if self.drop_last and self.pass_batches_emitted + 1 == self.pass_target_batches:
+            store.length = 0
+        return raw
+
     def _produce_next_raw_with_rollback(self) -> tuple[dict[str, Tensor] | None, dict[str, Any] | None]:
-        """Advance current-pass stream and cumulative reservoir while recording exact LIFO rollback state."""
+        """Advance the current pass while recording exact LIFO rollback state."""
         if self.max_batches is not None and self.total_batches_emitted >= int(self.max_batches):
             return None, None
         if self._eof and self.pass_target_batches is not None:
@@ -859,6 +1093,7 @@ class StreamingIQLDataset:
             "game_idx": self._game_idx,
             "cur_game_uuid": self._cur_game_uuid,
             "cur_game_term_mask": self._cur_game_term_mask,
+            "cur_game_scores": self._cur_game_scores,
             "eof": self._eof,
             "pass_index": self.pass_index,
             "pass_transitions_seen": self.pass_transitions_seen,
@@ -869,6 +1104,7 @@ class StreamingIQLDataset:
             "rank_has_zero_games": self._rank_has_zero_games,
             "res_len": self._reservoir.length,
             "res_seen": self._reservoir.total_seen,
+            "pending_game": self._pending_game,
             "ingest_rng": self._ingest_rng.get_state().clone(),
             "sample_rng": self._sample_rng.get_state().clone(),
             "aug_rng": self._aug_rng.get_state().clone(),
@@ -878,48 +1114,12 @@ class StreamingIQLDataset:
             snap["reward_fn_state"] = copy.deepcopy(self.reward_fn.state_dict())
 
         try:
-            needed_pass_transitions = (self.pass_batches_emitted + 1) * self.batch_size
-            need_full_prefill = (
-                self.prefill_full_pass
-                and self.pass_index == 0
-                and self.pass_batches_emitted == 0
-            )
-            while not self._eof and (
-                need_full_prefill
-                or self._reservoir.length < self.warmup_transitions
-                or self.pass_transitions_seen < needed_pass_transitions
-            ):
-                game = self._read_next_owned_game()
-                if game is None:
-                    break
-                n_rows = int(game["act"].shape[0])
-                # A rollback to an empty reservoir only needs the old counters.
-                # Discard each game's transient log immediately during full prefill.
-                undo = self._reservoir.ingest_game(game, self._ingest_rng)
-                if snap["res_len"] > 0:
-                    snap["undos"].append(undo)
-                del undo
-                self.pass_transitions_seen += n_rows
-
-            prefilled = self.prefill_full_pass and self.pass_index == 0
-            if self._eof and self.pass_target_batches is None:
-                budget = self._reservoir.length if prefilled else self.pass_transitions_seen
-                if self.drop_last:
-                    self.pass_target_batches = budget // self.batch_size
-                else:
-                    self.pass_target_batches = math.ceil(budget / self.batch_size)
-                if self.pass_target_batches == 0:
-                    self._rank_has_zero_games = True
-
-            if self._eof and self.pass_target_batches is not None:
-                if self.pass_batches_emitted >= self.pass_target_batches or self._reservoir.length == 0:
-                    return None, snap
-
-            sample_size = self.batch_size
-            if prefilled:
-                remaining = self._reservoir.length - self.pass_batches_emitted * self.batch_size
-                sample_size = min(sample_size, remaining)
-            raw = self._reservoir.sample_batch(sample_size, self._sample_rng)
+            if self.sampling_mode == "shuffle":
+                raw = self._next_shuffle_batch(snap)
+            else:
+                raw = self._next_reservoir_batch(snap)
+            if raw is None:
+                return None, snap
             perm_idx = (
                 int(torch.randint(0, 6, (1,), generator=self._aug_rng).item())
                 if self.suit_augmentation
@@ -942,6 +1142,8 @@ class StreamingIQLDataset:
                 "progression": raw["pr"].to(torch.int32),
                 "candidates": raw["ca"].to(torch.int32),
                 "action": raw["act"].to(torch.int64),
+                "mc_return": raw["mc_return"],
+                "overridden_skip": raw["overridden_skip"],
                 "batch_weight": torch.full((bsz,), float(batch_weight), dtype=torch.float32),
                 "next": {
                     "sparse": raw["nsp"].to(torch.int32),
@@ -953,6 +1155,7 @@ class StreamingIQLDataset:
                     "done": raw["done"].bool(),
                     "end_of_game": raw["eog"].bool(),
                     "final_rank": raw["final_rank"].to(torch.int64),
+                    "final_rank_weight": raw["final_rank_weight"],
                 },
             },
             batch_size=[bsz],
@@ -970,6 +1173,11 @@ class StreamingIQLDataset:
 
     def _rollback_snapshot(self, snap: dict[str, Any]) -> None:
         self._close_fp()
+        self._pending_game = snap["pending_game"]
+        if "shuffle_undo" in snap:
+            slots, backup = snap["shuffle_undo"]
+            for k, rows in backup.items():
+                self._reservoir._bufs[k].index_copy_(0, slots, rows)
         for undo, prev_len, prev_seen in reversed(snap["undos"]):
             self._reservoir.rollback_ingest(undo, prev_len, prev_seen)
         self._reservoir.length = int(snap["res_len"])
@@ -979,6 +1187,7 @@ class StreamingIQLDataset:
         self._game_idx = int(snap["game_idx"])
         self._cur_game_uuid = str(snap.get("cur_game_uuid", ""))
         self._cur_game_term_mask = int(snap.get("cur_game_term_mask", 0))
+        self._cur_game_scores = tuple(snap.get("cur_game_scores", ()))
         self._eof = bool(snap["eof"])
         self.pass_index = int(snap["pass_index"])
         self.pass_transitions_seen = int(snap["pass_transitions_seen"])
@@ -1179,6 +1388,9 @@ class StreamingIQLDataset:
             "done": torch.ones((bsz,), dtype=torch.bool),
             "eog": torch.ones((bsz,), dtype=torch.bool),
             "final_rank": torch.zeros((bsz,), dtype=torch.int8),
+            "final_rank_weight": torch.zeros((bsz,), dtype=torch.float32),
+            "mc_return": torch.zeros((bsz,), dtype=torch.float32),
+            "overridden_skip": torch.zeros(bsz, dtype=torch.bool),
         }
         td = self._build_tensordict_batch(raw, batch_weight=0.0)
         self._cached_zero_ghost = td
@@ -1206,6 +1418,7 @@ class StreamingIQLDataset:
         with self._lock:
             return {
                 "format": "kanachan_iql_stream_v2",
+                "file_order": self._file_order.copy(),
                 "data_sha256": self.data_sha256,
                 "source_data_sha256": self.source_data_sha256,
                 "preprocess_recipe_sha256": self.preprocess_recipe_sha256,
@@ -1213,11 +1426,17 @@ class StreamingIQLDataset:
                 "world_size": self.world_size,
                 "batch_size": self.batch_size,
                 "reservoir_size": self.reservoir_size,
+                "sampling_mode": self.sampling_mode,
+                "pending_game": (
+                    {k: v.clone() for k, v in self._pending_game.items()}
+                    if self._pending_game is not None else None
+                ),
                 "file_idx": self._file_idx,
                 "line_in_file": self._line_in_file,
                 "game_idx": self._game_idx,
                 "cur_game_uuid": self._cur_game_uuid,
                 "cur_game_term_mask": self._cur_game_term_mask,
+                "cur_game_scores": self._cur_game_scores,
                 "eof": self._eof,
                 "pass_index": self.pass_index,
                 "pass_transitions_seen": self.pass_transitions_seen,
@@ -1250,6 +1469,8 @@ class StreamingIQLDataset:
             self._error_raised = False
             if state.get("format") != "kanachan_iql_stream_v2":
                 raise ValueError("Invalid StreamingIQLDataset checkpoint state format (expected v2).")
+            if state.get("sampling_mode", "reservoir") != self.sampling_mode:
+                raise ValueError("StreamingIQLDataset checkpoint sampling_mode mismatch.")
             if state.get("source_data_sha256") != self.source_data_sha256:
                 raise ValueError(
                     "StreamingIQLDataset checkpoint source_data_sha256 mismatch (Fail-Closed)."
@@ -1270,8 +1491,12 @@ class StreamingIQLDataset:
             self._game_idx = int(state["game_idx"])
             self._cur_game_uuid = str(state.get("cur_game_uuid", ""))
             self._cur_game_term_mask = int(state.get("cur_game_term_mask", 0))
+            self._cur_game_scores = tuple(state.get("cur_game_scores", ()))
             self._eof = bool(state["eof"])
             self.pass_index = int(state["pass_index"])
+            self._file_order = self._pass_file_order()
+            if state.get("file_order") != self._file_order:
+                raise ValueError("StreamingIQLDataset checkpoint file_order mismatch.")
             self.pass_transitions_seen = int(state["pass_transitions_seen"])
             self.pass_target_batches = state["pass_target_batches"]
             self.pass_batches_emitted = int(state["pass_batches_emitted"])
@@ -1282,11 +1507,15 @@ class StreamingIQLDataset:
             self._sample_rng.set_state(state["sample_rng"].cpu())
             self._aug_rng.set_state(state["aug_rng"].cpu())
             self._reservoir.load_state_dict(state["reservoir"])
+            pending = state.get("pending_game")
+            self._pending_game = (
+                {k: v.cpu().clone() for k, v in pending.items()} if pending is not None else None
+            )
             if state.get("reward_fn_state") is not None and hasattr(self.reward_fn, "load_state_dict"):
                 self.reward_fn.load_state_dict(copy.deepcopy(state["reward_fn_state"]))
 
     def reset_pass(self) -> None:
-        """Reset current-pass cursor/counters for another epoch while keeping cumulative reservoir & RNGs."""
+        """Restart the source, preserving RNGs and only the legacy replay population."""
         self._stop_prefetcher(rollback_queued=False, raise_worker_error=False)
         with self._lock:
             self._worker_error = None
@@ -1298,6 +1527,9 @@ class StreamingIQLDataset:
             self._cur_game_uuid = ""
             self._cur_game_term_mask = 0
             self._owned_games_in_pass = 0
+            self._pending_game = None
+            if self.sampling_mode == "shuffle":
+                self._reservoir.length = 0
             if self._rank_has_zero_games:
                 self._eof = True
                 self.pass_target_batches = 0
@@ -1305,6 +1537,8 @@ class StreamingIQLDataset:
                 self._eof = False
                 self.pass_target_batches = None
             self.pass_index += 1
+            self._file_order = self._pass_file_order()
+            self._cur_game_scores = ()
             self.pass_transitions_seen = 0
             self.pass_batches_emitted = 0
 

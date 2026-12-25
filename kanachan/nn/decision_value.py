@@ -30,7 +30,7 @@ def _transfer_structured_bc(backbone: StructuredDualDecoder, head, bc_model):
         return (
             body.dimension, body.num_heads, body.dim_feedforward,
             body.n_d1_layers, body.n_d2_layers, body.use_rel_bias,
-            body.cand_self_attn, body.head_type, body.enable_early_shape_hint,
+            body.cand_self_attn, body.normalize_cand_branches, body.head_type, body.enable_early_shape_hint,
             body.rope_base,
         )
 

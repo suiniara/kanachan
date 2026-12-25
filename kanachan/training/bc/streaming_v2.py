@@ -58,6 +58,8 @@ from kanachan.training.core.dataset_fingerprint import (
 
 _INDEX_STRUCT = struct.Struct("<QIIIIbB6x")  # 32 bytes/round
 assert _INDEX_STRUCT.size == 32
+# The last six bytes are available for policy normalization statistics.
+_POLICY_INDEX = struct.Struct("<HHB")  # choices, ambiguous skips, grade
 _INDEX_DTYPE = np.dtype(
     [
         ("offset", "<u8"),
@@ -67,7 +69,10 @@ _INDEX_DTYPE = np.dtype(
         ("num_steps", "<u4"),
         ("final_rank", "i1"),
         ("obs_seat", "u1"),
-        ("pad", "V6"),
+        ("choices", "<u2"),
+        ("ambiguous", "<u2"),
+        ("grade", "u1"),
+        ("pad", "u1"),
     ]
 )
 assert _INDEX_DTYPE.itemsize == _INDEX_STRUCT.size
@@ -320,6 +325,7 @@ def _pack_round_record(rec: dict[str, Any]) -> bytes:
         ca_mask.sum(axis=1, dtype=np.uint8).tobytes(),
         ca[ca_mask].astype(np.uint16, copy=False).tobytes(),
         act_t.numpy().astype(np.uint8, copy=False).tobytes(),
+        rec["override_limits"].numpy().astype(np.uint16, copy=False).tobytes(),
         uuid_bytes,
     ]
     return b"".join(parts)
@@ -343,6 +349,7 @@ def _stage_and_pack_leaf_bucket(
 ) -> _PackedLeaf:
     """Keep parsed tensors in the worker and encode offsets relative to this leaf."""
     from kanachan.training.bc.trajectory_v2 import _validate_and_stage_bc_lines
+    from kanachan.training.core.public_actions import compatible_calls
 
     with leaf_path.open("r", encoding="utf-8") as fp:
         lines = (line.split("\t", 1) for line in fp)
@@ -369,6 +376,9 @@ def _stage_and_pack_leaf_bucket(
             int(rec["final_rank"]) if rec["final_rank"] is not None else -1,
             int(rec["observer_seat"]),
         ))
+        choices = int((rec["ca_t"][:, 1] < PAD_ACTION_ID).sum())
+        ambiguous = int(compatible_calls(rec["ca_t"], rec["override_limits"]).any(-1).sum())
+        _POLICY_INDEX.pack_into(index, len(index) - 6, choices, ambiguous, rec["observer_grade"])
         index.extend(hashlib.sha256(raw_rec).digest())
         packed.extend(raw_rec)
     return packed, index, labeled, games
@@ -416,6 +426,8 @@ def _unpack_round_record(
 
     acts = np.frombuffer(buf, dtype=np.uint8, count=t_steps, offset=pos)
     pos += t_steps
+    limits = np.frombuffer(buf, dtype=np.uint16, count=t_steps, offset=pos)
+    pos += t_steps * 2
     if pos + uuid_len != len(buf):
         raise ValueError(
             f"Corrupted/truncated round record: expected {pos + uuid_len} bytes, got {len(buf)}."
@@ -462,6 +474,7 @@ def _unpack_round_record(
         "pr_t": pr_t,
         "ca_t": ca_t,
         "act_t": torch.from_numpy(acts.astype(np.int64, copy=True)),
+        "override_limits": torch.from_numpy(limits.astype(np.int16, copy=True)),
         "final_rank": int(final_rank),
         "observer_total_steps": int(observer_total_steps),
         "observer_seat": int(obs_seat),
@@ -956,7 +969,7 @@ class DiskLengthBucketBatchSampler:
 
     def _expected_schedule_meta(self, epoch: int) -> dict[str, Any]:
         return {
-            "format": "kanachan_bc_disk_schedule_v2",
+            "format": "kanachan_bc_disk_schedule_v3",
             "index_sha256": self.index_sha256,
             "ordered_sample_sha256": self.ordered_sample_sha256,
             "num_items": self.num_items,
@@ -1260,6 +1273,9 @@ class DiskLengthBucketBatchSampler:
                         carry = work[full_n:].copy()
 
                 if carry.shape[0] > 0:
+                    if self.drop_last:
+                        # Still in permutation order. Drop before sorting by length.
+                        carry = carry[: (len(carry) // self.batch_size) * self.batch_size]
                     carry.sort(order=["ev_len", "key", "round_id"])
                     for b in range(0, int(carry.shape[0]), self.batch_size):
                         sl = carry[b : b + self.batch_size]
@@ -1524,6 +1540,7 @@ class SpoolingRoundBCDataSource:
         schema_version: str | None = None,
         verify_source_per_rank: bool = False,
         spool_workers: int = 1,
+        split: str = "train",
     ) -> None:
         if num_hash_buckets < 1:
             raise ValueError("num_hash_buckets must be >= 1.")
@@ -1538,7 +1555,7 @@ class SpoolingRoundBCDataSource:
 
         is_ddp = bool(cache_dir is not None and dist.is_available() and dist.is_initialized())
         self.source_files, manifest_entries = ddp_sync_local_call(
-            lambda: resolve_dataset_source_with_manifest(source, kind="bc", split="train"),
+            lambda: resolve_dataset_source_with_manifest(source, kind="bc", split=split),
             is_ddp=is_ddp,
             phase="bc_resolve_source",
         )
@@ -1737,7 +1754,7 @@ class SpoolingRoundBCDataSource:
             return False
         if not isinstance(meta, dict):
             return False
-        if meta.get("format") != "kanachan_bc_round_spool_v3":
+        if meta.get("format") != "kanachan_bc_round_spool_v4":
             return False
         if "num_rounds" not in meta:
             return False
@@ -1774,13 +1791,30 @@ class SpoolingRoundBCDataSource:
             return False
         if self.index_path.stat().st_size != exp_idx_bytes or self.rounds_path.stat().st_size != exp_rds_bytes:
             return False
-        idx_sz, idx_sha = sha256_file_bytes(self.index_path)
+        # Validate the cached normalization counts in the same bounded pass as the index hash.
+        policy = np.zeros((2, 16), dtype=np.int64)
+        digest = hashlib.sha256()
+        with self.index_path.open("rb") as fp:
+            while chunk := fp.read(_INDEX_STRUCT.size * 32768):
+                digest.update(chunk)
+                records = np.frombuffer(chunk, dtype=_INDEX_DTYPE)
+                if (records["grade"] >= 16).any():
+                    return False
+                for row, name in enumerate(("choices", "ambiguous")):
+                    policy[row] += np.bincount(
+                        records["grade"], weights=records[name], minlength=16
+                    ).astype(np.int64)
+            idx_sz, idx_sha = fp.tell(), digest.hexdigest()
+        if policy.tolist() != [meta.get("choices_by_grade"), meta.get("ambiguous_by_grade")]:
+            return False
         rds_sz, rds_sha = sha256_file_bytes(self.rounds_path)
         if idx_sz != exp_idx_bytes or idx_sha != meta.get("index_sha256"):
             return False
         if rds_sz != exp_rds_bytes or rds_sha != meta.get("rounds_sha256"):
             return False
 
+        self.choices_by_grade = meta["choices_by_grade"]
+        self.ambiguous_by_grade = meta["ambiguous_by_grade"]
         self.num_games = int(meta["num_games"])
         self.num_rounds = n_rounds
         self.index_sha256 = idx_sha
@@ -1933,6 +1967,9 @@ class SpoolingRoundBCDataSource:
                     offset += len(packed)
 
             # Canonicalize global sample order by source-file appearance (`first_line`) regardless of hash buckets.
+            self.choices_by_grade = [0] * 16
+            self.ambiguous_by_grade = [0] * 16
+
             def _write_canonical_index(chunks: Iterator[bytes]) -> None:
                 nonlocal num_rounds_total
                 limit = int(self.max_rounds) if self.max_rounds is not None else None
@@ -1952,6 +1989,9 @@ class SpoolingRoundBCDataSource:
                                 )
                             idx_b = rec["idx_bytes"].tobytes()
                             rec_sha_b = rec["rec_sha256"].tobytes()
+                            choices, ambiguous, grade = _POLICY_INDEX.unpack_from(idx_b, len(idx_b) - 6)
+                            self.choices_by_grade[grade] += choices
+                            self.ambiguous_by_grade[grade] += ambiguous
                             idx_fp.write(idx_b)
                             idx_hasher.update(idx_b)
                             ord_hasher.update(struct.pack("<Q", num_rounds_total))
@@ -1978,7 +2018,9 @@ class SpoolingRoundBCDataSource:
             self.ordered_sample_sha256 = ord_hasher.hexdigest()
 
             meta_obj = {
-                "format": "kanachan_bc_round_spool_v3",
+                "format": "kanachan_bc_round_spool_v4",
+                "choices_by_grade": self.choices_by_grade,
+                "ambiguous_by_grade": self.ambiguous_by_grade,
                 "source_files": self.source_file_fingerprints,
                 "source_data_sha256": self.source_data_sha256,
                 "spool_recipe_sha256": self.spool_recipe_sha256,
@@ -2185,6 +2227,8 @@ class SpoolingRoundBCDataSource:
                     observer_total_steps=int(rec["observer_total_steps"]),
                     uuid=str(rec["uuid"]),
                     observer_seat=int(rec["observer_seat"]),
+                    observer_grade=int(rec["sp_t"][0, 2 + rec["observer_seat"]]) - 7 - 16 * rec["observer_seat"],
+                    override_limits=rec["override_limits"],
                 )
             )
         return out

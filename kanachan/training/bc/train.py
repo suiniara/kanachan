@@ -45,7 +45,6 @@ from kanachan.training.core import decision_checkpoint
 from kanachan.nn import DecodeConverter, Decoder, Encoder
 from kanachan.training.common import (
     get_distributed_environment,
-    average_tensor,
     with_last,
     rescale_gradients,
     checked_clip_gradients,
@@ -140,6 +139,11 @@ def run_v2_trajectory_bc(
             f"ddp_timeout_seconds must be positive, got {ddp_timeout_seconds}."
         )
     prepare_spool_only = bool(getattr(config, "prepare_spool_only", False))
+    validation_data = getattr(config, "validation_data", None)
+    validation_interval = int(getattr(config, "validation_interval", 0))
+    validation_max_rounds = int(getattr(config, "validation_max_rounds", 2048))
+    if validation_interval < 0 or validation_max_rounds < 1:
+        raise ValueError("validation_interval must be nonnegative and validation_max_rounds positive.")
     verify_source_per_rank = bool(getattr(config, "verify_source_per_rank", False))
     require_optimizer_progress = bool(
         getattr(config, "require_optimizer_progress", True)
@@ -243,6 +247,7 @@ def run_v2_trajectory_bc(
         initialized_pg = True
 
     data_source = None
+    validation_source = None
     sampler = None
     try:
         output_prefix = Path(HydraConfig.get().runtime.output_dir)
@@ -281,6 +286,18 @@ def run_v2_trajectory_bc(
             verify_source_per_rank=verify_source_per_rank,
             spool_workers=max(1, int(getattr(config, "num_workers", None) or 1)),
         )
+        if validation_data is not None and validation_interval > 0:
+            validation_source = SpoolingRoundBCDataSource(
+                Path(validation_data), split="validation", cache_dir=cache_dir / "validation",
+                num_hash_buckets=int(config.spool_num_buckets),
+                max_bucket_bytes=int(config.spool_max_bucket_bytes),
+                max_rounds=validation_max_rounds,
+                allow_unlabeled=bool(config.allow_unlabeled),
+                allow_incomplete=bool(config.allow_incomplete),
+                enable_early_shape_hint=data_source.enable_early_shape_hint,
+                verify_source_per_rank=verify_source_per_rank,
+                spool_workers=max(1, int(getattr(config, "num_workers", None) or 1)),
+            )
         sampler = data_source.create_sampler(
             batch_size=int(config.batch_size),
             seed=int(config.sampler_seed),
@@ -301,6 +318,7 @@ def run_v2_trajectory_bc(
             n_d2_layers=int(config.encoder.n_d2_layers),
             use_rel_bias=bool(config.encoder.use_rel_bias),
             cand_self_attn=bool(config.encoder.cand_self_attn),
+            normalize_cand_branches=bool(getattr(config.encoder, "normalize_cand_branches", True)),
             head_type=str(config.encoder.head_type),
             enable_early_shape_hint=bool(getattr(config.encoder, "enable_early_shape_hint", False)),
             rope_base=float(config.encoder.rope_base),
@@ -309,6 +327,9 @@ def run_v2_trajectory_bc(
             use_final_rank_head=bool(config.use_final_rank_head),
             final_rank_weight=float(config.final_rank_weight),
             label_smoothing=float(config.label_smoothing),
+            handle_overridden_skips=str(getattr(config, "handle_overridden_skips", "partial_label")),
+            min_observer_grade=getattr(config, "min_observer_grade", None),
+            grade_weights=getattr(config, "grade_weights", None),
             checkpointing=bool(config.checkpointing),
             device=device,
             dtype=dtype,
@@ -356,10 +377,18 @@ def run_v2_trajectory_bc(
             "epsilon": float(config.optimizer.epsilon),
             "use_zero": bool(config.optimizer.use_zero),
             "warmup_steps": int(getattr(config.optimizer, "warmup_steps", 0)),
+            "annealing_schedule": str(getattr(config.optimizer, "annealing_schedule", "cosine")),
+            "min_lr_ratio": float(getattr(config.optimizer, "min_lr_ratio", 0.05)),
             "annealing_steps": int(getattr(config.optimizer, "annealing_steps", 0)),
             "annealing_steps_factor": int(getattr(config.optimizer, "annealing_steps_factor", 1)),
             "warmup_start_lr": float(getattr(config.optimizer, "warmup_start_lr", 0.0)),
         }
+        if validation_source is not None:
+            training_cfg.update({
+                "validation_interval": validation_interval,
+                "validation_max_rounds": validation_max_rounds,
+                "validation_sha256": validation_source.ordered_sample_sha256,
+            })
         recipe = raw_model.recipe(
             data_sha256=data_source.data_sha256,
             source_data_sha256=data_source.source_data_sha256,
@@ -433,6 +462,8 @@ def run_v2_trajectory_bc(
                 grad_scaler=scaler,
                 ckpt_dir=ckpt_dir,
                 checkpoint_every=int(config.snapshot_interval),
+                validation_rounds=validation_source,
+                validation_interval=validation_interval,
                 resume_from=config.resume_from,
                 data_sha256=data_source.data_sha256,
                 recipe=recipe,
@@ -522,6 +553,8 @@ def run_v2_trajectory_bc(
     finally:
         if sampler is not None:
             sampler.close()
+        if validation_source is not None:
+            validation_source.close()
         if data_source is not None:
             data_source.close()
         if initialized_pg and torch.distributed.is_initialized():
@@ -589,16 +622,17 @@ def _training(
 
     batch_count = 0
     pending_samples = 0
+    pending_choices = 0
+    pending_nll = 0.0
     epoch_start_samples = num_samples
     configured_batch_size = batch_size
+    nominal_choices = configured_batch_size * gradient_accumulation_steps
     progress = TrainingProgress(
         summary_writer,
         batch_size,
         gradient_accumulation_steps,
         initial_optimizer_steps=initial_optimizer_steps,
     )
-
-    loss_function = nn.NLLLoss()
 
     decision_checkpoint.restore(initial_rng_state)
     for data, is_last in with_last(data_loader):
@@ -629,33 +663,41 @@ def _training(
         per_sample_loss = nn.functional.nll_loss(
             log_probs, action.long(), reduction="none"
         )
-        choice_mask = has_choice.to(per_sample_loss.dtype)
-        loss: Tensor = (per_sample_loss * choice_mask).sum() / choice_mask.sum().clamp_min(1.0)
-
-        _loss = loss.detach().clone()
+        loss_sum = per_sample_loss.masked_fill(~has_choice, 0.0).sum()
+        stats = torch.stack((loss_sum.detach().double(), has_choice.sum()))
         if world_size >= 2:
-            average_tensor(_loss)
-        loss_to_display = float(_loss.item())
+            all_reduce(stats, op=ReduceOp.SUM)
+        nll, choices = stats.tolist()
+        pending_nll += nll
+        pending_choices += int(choices)
+        loss_to_display = pending_nll / max(1, pending_choices)
 
         if not math.isfinite(loss_to_display):
             errmsg = "Training loss becomes non-finite."
             raise RuntimeError(errmsg)
 
-        loss = loss * (local_batch_size / (configured_batch_size * gradient_accumulation_steps))
-        grad_scaler.scale(loss).backward()  # type: ignore
+        # Use one provisional divisor throughout the window to keep AMP
+        # gradients near mean-loss scale, even on ranks with no choices.
+        grad_scaler.scale(loss_sum / nominal_choices).backward()  # type: ignore
 
         num_samples += local_batch_size * world_size
         pending_samples += local_batch_size * world_size
         batch_count += 1
 
         if batch_count % gradient_accumulation_steps == 0 or is_last:
-            normalization = (
-                configured_batch_size * world_size * gradient_accumulation_steps
-                / pending_samples
-            )
-            rescale_gradients(network_tdm, normalization)
             pending_samples = 0
+            pending_nll = 0.0
+            if not pending_choices:
+                # All ranks completed backward. Skip momentum, decay and LR
+                # scheduling together for a window of forced moves.
+                optimizer.zero_grad()
+                continue
+            # DDP averages gradients over ranks. Undo that average and the
+            # provisional divisor, then normalize by actual choices before clip.
+            normalization = nominal_choices * world_size / pending_choices
+            pending_choices = 0
             grad_scaler.unscale_(optimizer)
+            rescale_gradients(network_tdm, normalization)
             norm = checked_clip_gradients(network_tdm, max_gradient_norm)
             if norm is None:
                 if rank == 0:
@@ -697,7 +739,7 @@ def _training(
                             "LR", scheduler.get_last_lr()[0], num_samples
                         )
         else:
-            if rank == 0:
+            if rank == 0 and pending_choices:
                 logging.info(
                     "sample = %d, loss = %E", num_samples, loss_to_display
                 )

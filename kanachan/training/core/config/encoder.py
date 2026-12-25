@@ -30,6 +30,7 @@ class EncoderConfig:
     n_d2_layers: int | None = None
     use_rel_bias: bool = True
     cand_self_attn: bool = True
+    normalize_cand_branches: bool = True
     head_type: str = "factorized"
     enable_early_shape_hint: bool = False
     include_room_level: bool = False
@@ -71,6 +72,7 @@ class StructuredV2BaseEncoderConfig(EncoderConfig):
     n_d2_layers: int | None = 4
     use_rel_bias: bool = True
     cand_self_attn: bool = True
+    normalize_cand_branches: bool = True
     head_type: str = "factorized"
 
 

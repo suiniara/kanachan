@@ -387,6 +387,7 @@ flowchart TB
    - `45..45+K-1`（`K <= 32`，仅 `head_type == "factorized"` 存在）：
      - 将可学习 `null_tile_emb [1, 1, d]` 拼在 `e_tile` 尾部得 `e_tile_ext [B, 35, d]`，将 `null_source_emb [1, 1, d]` 拼在 `e_player` 尾部得 `e_player_ext [B, 5, d]`；
      - **`ModeRoutedCandDyn`（100% DDP 安全无分支模态路由）**：参数 `weights [7, 8, 64]` 与 `biases [7, 64]`，通过 `einsum("bki,mio->bkmo", cand_dyn, weights) + biases` 与 `one_hot(cand_mode, 7)` 加权求和后接 `RMSNorm(SiLU(·))` 输出 `e_dyn [B, K, 64]`；
+     - 新建 factorized 模型默认启用 `encoder.normalize_cand_branches=true`。下式中每个拼接项都先独立做 RMSNorm，逐通道增益初始为 1，全零特征保持为零。单步、整局和 KVCache 推理共用这组参数。缺少该字段的旧 actor 加载时取 false，迁移旧 BC 时需显式配置相同选项。
      - 拼接全部槽位特征（维度 `4 * d_model + 32 + 64 + 4 + 4`）线性投影至 `d_model`：
        $$e_{\text{cand}, k} = W_{\text{cand}}\Big[e_{\text{tile\_ext}}[\text{target}_k] \;\|\; e_{\text{tile\_ext}}[c_{k,0}] \;\|\; e_{\text{tile\_ext}}[c_{k,1}] \;\|\; e_{\text{player\_ext}}[\text{src}_k] \;\|\; \text{Emb}_{\text{type}}(\text{type}_k) \;\|\; e_{\text{dyn}, k} \;\|\; \text{has\_slot}_k \;\|\; \text{static\_flags}_k\Big] + \text{token\_type\_emb}[5]$$
      - **严禁给 `CAND` 施加任何候选下标位置编码或 RoPE**，确保严格候选排列等变。
@@ -471,8 +472,10 @@ flowchart TB
 ### 4.2 Stage 1：BC + 可选结构自监督 + 分动作家族验证
 
 1. **主损失（掩码交叉熵，`ignore_k1_forced = True`）**：
-   $$\log \pi_\theta(k \mid o_t) = \operatorname{log\_softmax}_{j:\,m_{t,j}=1}\!\big(z_{t,j}^{(\text{fp32})}\big), \qquad \mathcal{L}_{\text{BC}} = \frac{\sum_t \mathbb{1}[K_t \ge 2] \cdot \big(-\log \pi_\theta(k^*_t \mid o_t)\big)}{\max\big(1,\, \sum_t \mathbb{1}[K_t \ge 2]\big)}$$
-   支持可选 `label_smoothing ∈ [0, 1)`（仅在合法候选集 $m_{t,j}=1$ 上均匀平滑）。
+   令 $w_t$ 为选择步的观察者权重（强制步、填充和显式屏蔽步取零），$D_{\rm ref}$ 为固定的全局参考分母。设 $A_t$ 为与观测相容的动作集，明确标签时只含日志动作。不使用平滑时，每次更新的策略项为
+   $$\mathcal L_{\rm BC} = \frac{1}{D_{\rm ref}}\sum_t w_t \left(-\log\sum_{a\in A_t}\pi_\theta(a\mid o_t)\right).$$
+   若 $D_{\rm ref}=0$，策略项为零。
+   明确标签支持可选 `label_smoothing ∈ [0, 1)`，仅在合法候选集上均匀平滑。歧义标签直接使用上式。
 2. **可选辅助头 1：`NextEventHead`（Decoder 1 序列自监督，默认关闭，开启时权重 `0.20`）**：
    - 由 `h_ev[:, :-1]` 经 `RMSNorm` 分别线性预测下一条有效事件 `events[:, 1:]` 的 4 个属性：
      - `kind_loss`（11 类 CE，权重 `w_kind = 1.0`）；
@@ -485,8 +488,12 @@ flowchart TB
      $$\mathcal{L}_{\text{rank}} = \frac{\sum_{t \in \text{valid}} w_t \cdot \operatorname{CE}(r_{\text{logits}}(h_{\text{val},t}),\, y_{\text{rank},t})}{\max(\epsilon,\, \sum_{t \in \text{valid}} w_t)}$$
      使得每局每个观察者无论实际出手步数多少，对终局顺位辅助头的总梯度权重恒为 $T_{\text{ref}}$，并通过跨梯度累积微批与多卡 DDP 的全局分母归约保持数学等价。
 4. **9 类动作家族拆分验证指标（防止 85% 弃牌淹没关键决策质量）**：
-   - 验证集除汇总 `val_nll` 与 `val_top1_acc`（仅统计 $K \ge 2$）外，强制按 9 个动作家族分别输出样本数、NLL 与 Top-1 准确率：`DISCARD_DAMA`, `DISCARD_RIICHI`, `CHI`, `PON`, `KAN (ANKAN/KAKAN/DAIMINKAN)`, `TSUMO`, `RON`, `SKIP/PASS`, `KYUSHU`。
-5. **预更新数值安全与优化步守卫**：在 `train_trajectory_bc_steps` 与 `train_joint_iql_batches` 中，**所有优化器更新、梯度裁剪、Target Q EMA 与学习率调度之前**必须校验 loss 与梯度（FP32 模长归约 + `GradScaler` `found_inf` 汇总 + DDP `ReduceOp.MAX` 跨卡同步）。在 CUDA Fused AdamW 且无 `scheduler` 时，通过张量化 `grad_scale / found_inf` 注入与 `update_targets(valid=~step_bad)` 实现**零主机同步**原位屏蔽；非 fused / CPU / 启用调度器路径则在步前检查并跳过 `optimizer.step()` / `scheduler.step()` / Target EMA（同时正确触发 `GradScaler.update()` 回退尺度），杜绝 NaN/Inf 污染在线与目标权重，并持久记录 `optimizer_steps / skipped_steps / nonfinite_loss_steps / nonfinite_grad_steps`。 gradient 裁剪前用 `safe_norm` 替换非有限范数防 `0 * Inf` 传播，梯度累积末尾不足 `grad_accum_steps` 的残余微批按 `grad_accum_steps / accum_counter` 精确重缩梯度。
+   - 训练时固定策略分母为全数据每条观察者轨迹的平均有效选择权重乘每步计划处理的全局轨迹数（上限为数据集大小）。短尾和长度桶共用同一分母。内存及落盘采样均在长度排序前随机确定丢弃项。日志和验证按实际有效权重归一化。
+   - 始终解析全部座位。可用 `min_observer_grade` 和 `grade_weights`（段位 0 至 15 的 16 个非负权重）仅调整策略损失。逐事件校验牌种、赤牌、摸切、立直、副露来源和荣和来源，保留庄家首打摸切规范化例外。
+   - 注释词表中跳过为 221，543 至 545 为荣和。其他人碰或大明杠压过吃，荣和压过所有吃碰明杠。仅在紧随弃牌的公开事件或相符的局末荣和摘要可判定时标记。默认 `handle_overridden_skips=partial_label` 使用跳过及所有被压过候选的概率总和计算负对数似然，`mask` 忽略该选择，`none` 仅监督跳过。
+   - 配置 `validation_data` 和正数 `validation_interval` 后，每隔指定步数评估独立留出集（`validation_max_rounds=2048`）。跨卡合并加权原始计数，排除填充、强制步和歧义跳过，报告九类动作、Top-1、Top-2、NLL 以及立直、副露、和牌的精确率、召回率和 F1。选择 NLL 改善时写入 `snapshots/model.best.kanachan`。单步评估同时报告全步和选择步的准确率、NLL。
+   - 两阶段均可配置 `optimizer.annealing_schedule=cosine`（默认）。正数 `annealing_steps` 指预热后的单次衰减长度，到期后各层保持各自峰值的 `min_lr_ratio`（默认 0.05）。旧周期行为可用 `warm_restarts`。
+5. **预更新数值安全与优化步守卫**：在 `train_trajectory_bc_steps` 与 `train_joint_iql_batches` 中，**所有优化器更新、梯度裁剪、Target Q EMA 与学习率调度之前**必须校验 loss 与梯度（FP32 模长归约 + `GradScaler` `found_inf` 汇总 + DDP `ReduceOp.MAX` 跨卡同步）。在 CUDA Fused AdamW 且无 `scheduler` 时，通过张量化 `grad_scale / found_inf` 注入与 `update_targets(valid=~step_bad)` 实现**零主机同步**原位屏蔽；非 fused / CPU / 启用调度器路径则在步前检查并跳过 `optimizer.step()` / `scheduler.step()` / Target EMA（同时正确触发 `GradScaler.update()` 回退尺度），杜绝 NaN/Inf 污染在线与目标权重，并持久记录 `optimizer_steps / skipped_steps / nonfinite_loss_steps / nonfinite_grad_steps`。 各损失按其全局分母缩放，尾批不额外放大策略梯度。
 
 ---
 
@@ -525,7 +532,11 @@ flowchart TB
 - CQL 正则项 $\alpha \big(T \log\sum_{k:\,m_k=1} \exp(Q_k / T) - Q_{k^*}\big)$ 严格仅在合法候选且 $K \ge 2$ 样本上归约。
 
 #### 轨道 B：Offline IQL + Twin Dueling Q + AWR（含可选分布式 QR-DQN CQL）
-> **单主干共享 vs 旧 5 网络独立副本显存警示**：现有 [iql/train.py](iql/train.py#L1174-L1308) 默认针对小模型实例化 `value / q1_source / q2_source / q1_target / q2_target` 共 **5 份完整 Encoder 主干**并拆分 3 个优化器，在 `v2_base` / `v2_large` 主力尺度下会造成 5 倍主干显存与前向开销。因此 V2 轨道 B 首选实现**单共享双 Decoder 主干联合模块**（仅对轻量级 `DuelingQHead` 做双胞独立初始化与 Polyak Target 复制，单次主干前向同时产出 `logits`、`V`、`Q1/Q2`，并在 `torch.autocast(..., cache_enabled=False)` 下计算 `no_grad` 目标前向防止缓存脱离梯度的 AMP 权重）；若在 `v2_tiny/v2_small` 对照旧分离式 `iql/train.py`，通过 §5 第 3 条的打包 `encode: [B, 33, D]` 契约同样兼容。
+> 联合 IQL 在线策略、V、双 Q 与可选分位数头共享一个主干。`ema_backbone=true` 时为目标双 Q 和目标分位数另存一份冻结的 eval 主干。BC 迁移后同步一次，随后只在成功更新时与目标头一起做 Polyak 更新。恢复时直接读回目标参数，保留滞后。可设置 false 复用在线编码以节约显存。
+>
+> `v2_joint` 需要 `bc_initial_model` 或 `resume_from`。从头实验需显式启用 `allow_from_scratch=true`。自定义顺位收益绝对值超过 5 时先归一化，或显式启用 `allow_unscaled_payoffs=true`。迁移日志记录 BC 文件 SHA-256，有锚点时在首次更新前校验 KL。预计算的当前和下一状态均按本次收益覆盖全局特征的 44 至 47 列，冻结锚点仍用 BC 收益。
+>
+> 默认 `mask_overridden_skips=true` 排除歧义跳过的标量 Q、分位数 Q、CQL 和 AWR 监督，保留 V、转移、辅助标签和锚点 KL。各项独立聚合有效分母。奖励插件须给出布尔 done，终局必须 done，折扣位于 [0,1]，奖励及累计回报必须有限。跨分片审计可调用 `kanachan.data.validation.validate_rl_terminals(lines)`，检查重复座位和同场终局分数。
 1. **头部结构**：
    - 状态价值头 $V_\psi(s)$：`RMSNorm(d) -> Linear(d, d) -> SiLU -> Linear(d, 1)` 作用于 `h_val`（末层零初始化）；
    - 双胞独立初始化 **`DuelingQHead`** $Q_{\theta_1}, Q_{\theta_2}$（及对应 Polyak EMA 目标头 $Q_{\bar{\theta}_1}, Q_{\bar{\theta}_2}$，$\tau_{\text{EMA}} = 0.005$）：
@@ -540,14 +551,17 @@ flowchart TB
      > **温度参数符号统一警示**：`kanachan` 旧 `awr/train.py` 定义为 $\exp((Q-V)/\beta_{\text{temp}})$（温度在分母），而本 V2 联合 IQL 定义 `awr_beta` 为**逆温度乘子**（默认 `awr_beta = 3.0` 在分子，等价于旧 `awr` 的 `beta = 1/3`）！实现时必须通过显式命名 `awr_inv_temp_beta = 3.0` 区分，严禁混用：
      $$w_t = \min\!\Big(w_{\max},\; \exp\big(\min(\beta_{\text{awr}} \cdot (\hat{Q}_t - V_\psi(s_t).\text{detach}()),\; 10.0)\big)\Big), \quad w_{\max} = 20.0\text{ (或 }100.0\text{)}$$
      $$\mathcal{L}_\pi = \frac{\sum_t \mathbb{1}[K_t \ge 2]\Big[-w_t \log\pi_\theta(k^*_t \mid o_t) + \beta_{\text{KL}}\,\mathrm{KL}\big(\pi_\theta(\cdot\mid o_t)\,\|\,\pi_{\text{BC}}(\cdot\mid o_t)\big)\Big]}{\max\big(1,\, \sum_t \mathbb{1}[K_t \ge 2]\big)}$$
-   - 同时保留并复用 `kanachan` 全局聚合 AWR 权重诊断（全 Rank gather 后统计有效样本量比例 $\text{ESS} = (\sum w)^2 / (N \sum w^2)$、clipping 比例与分阶段权重占比）。
+   - 新建模型默认使用 `zero_init_critics=true`。两个 Q 头的隐藏层独立初始化，价值和优势末层清零后再复制目标头。可选分位数头也清零末层。恢复检查点时沿用已保存的权重和 EMA 差值。若 BC 与 GRP 的顺位收益不同，在线模型在迁移时补偿全局投影偏置，保持初始策略一致。
+   - `awr_warmup_steps=N` 按成功更新次数把逆温度从 0 线性升至配置值，默认 0 表示关闭预热。所有微批使用同一逆温度。记录 `loss_awr`、未乘系数的 `loss_kl`、`awr_weight_mean`、`awr_adv_mean`、有效样本量比例和截断比例，均只统计真实选择。
+   - `final_rank_weight>0` 时，流式数据在打乱前给每位玩家整场的 $T$ 条决策附加真实最终顺位和 $1/T$ 权重。训练按本次更新各微批、各进程有效标签权重之和归一化。只有终局标签的旧输入按终局数归一化。单独记录 `loss_rank` 和 `rank_den`，`loss_v` 仅含 expectile 项。
+   - `mc_value_weight>0` 时使用独立的 `mc_value_head` 优化 $\mathbb E[(V_{MC}(s_t)-G_t)^2]$，期望分位 V 头仅用 expectile 目标，默认关闭。打乱前从整场末尾倒推 $G_t=r_t+\gamma_t(1-d_t)G_{t+1}$，使用奖励插件处理后的奖励、逐步折扣和终止标志。该辅助项拟合日志策略的实际回报，单独记录为 `loss_mc`。
 3. **分歧学习率与共享 `DecomposedTileEmbedding` 冻结耦合守卫**：
-   - Stage 2 默认对 Decoder 1 非共享层施加低学习率乘子 **`decoder1_lr_scale = 0.25`**，保护 Stage-1 已训好的长程事件表征不被早期噪声 Q 梯度冲垮；
+   - Decoder 1 默认使用 `decoder1_lr_scale=0.25`，共享牌嵌入沿用该乘子，也可通过 `shared_tile_emb_lr_scale` 覆盖。零学习率组冻结并排除在优化器和梯度裁剪之外。
    - 若开启 `freeze_decoder1 = True`，由于 `tile_emb` 被 Decoder 1 与 Decoder 2 共享，默认同步冻结 `tile_emb`（`freeze_shared_tile_emb = None -> True`），防止已冻结的 Decoder 1 底层牌嵌入发生输入漂移；同时强制将未参与损失的辅助头参数置 `requires_grad_(False)`，确保 DDP 零孤儿参数报错。
 4. **可选分布式 QR-DQN + CQL 头（`use_cql_quantile_head: bool = False`, `qr_double_q: bool = True`）**：
    - `QuantileQHead` 与对应 Polyak 目标头 $Q^{\text{tgt}}_{\bar{\theta}}$（`quantile_q_target_head`，随 `update_targets(valid=...)` 仅在合法优化步后同步更新，检查点恢复保留 Polyak lag）：`RMSNorm(2d) -> Linear(2d, d) -> SiLU -> Linear(d, M)` 预测动作回报的 $M$ 个分位数 $\tau_m = \frac{m + 0.5}{M}$；
    - **完整分布式 Bellman 目标**（严格 `.detach()` 零目标梯度，且 `done=True` 或 `discount == 0` 时严格不自举、不访问伪造 `next` 哨兵索引）：令 $a^* = \arg\max_{j:\,m_{t+1,j}=1}\frac{1}{M}\sum_m Q_{\theta}^{\text{sel}}(s_{t+1}, a_j)_m$（`qr_double_q=True` 使用在线头、否则目标头，同分按最小 `global_id` 决胜），目标分布 $Z_{\text{tgt}, k} = r_t + \gamma (1-\text{done}_t)\cdot \mathbb{1}[\gamma \ne 0] \cdot Q^{\text{tgt}}_{\bar{\theta}}(s_{t+1}, a^*)_k$；
-   - 损失为成对分位数 Huber 回归（对目标分位取均值、对预测分位求和再对批取均值，$\kappa \ge 0$ 且有限）加在分位均值 $\bar{Q}(s,a) = \frac{1}{M}\sum_m Q_m(s,a)$ 上计算的合法候选 CQL 保守项（严格仅限 $K \ge 2$，`quantile_cql_alpha` 与 `cql_temperature` 写入不可变训练配方绑定）。
+   - 原始 `qr_loss` 对目标分位取均值、对预测分位求和，再对批取均值。联合模块和 `v2_joint` 入口默认乘以 $1/M$，显式设置 `qr_loss_weight=1` 可复现旧求和尺度。CQL 单独按 `quantile_cql_alpha` 加权，只约束分位数头且仅使用 $K\ge2$ 的行。策略优势仍来自两个标量 Q 头。
 
 ---
 
@@ -595,7 +609,7 @@ flowchart TB
    - **双重内容与配方 SHA-256 指纹**（[core/dataset_fingerprint.py](core/dataset_fingerprint.py)）：
      - `source_data_sha256` 直接对所有源文件的原始磁盘字节（`.gz` 文件直接流式哈希压缩字节，保持多文件有序列表与 `schema_version`，不依赖路径与 `mtime`）计算 SHA-256，防止同字节数或回拨 `mtime` 篡改漏检；
      - `preprocess_recipe_sha256` 独立哈希完整解析配置、奖励方案与插件字节摘要、`FrozenGRP` 校验和/规则集摘要、`reservoir_size`/`warmup_transitions`/`batch_size`/`bucket_mult`/`drop_last`、`suit_augmentation` 与种子；
-     - `SpoolingRoundBCDataSource` 在 `meta.json` (`kanachan_bc_round_spool_v3`) 绑定 `index.bin`、`rounds.bin` 与按源文件出现序规范化后的 `ordered_sample_sha256` 并在命中缓存前完成校验；BC/IQL 检查点与 TensorBoard `architecture/summary` 均持久化两类身份及 `ordered_sample_sha256`，任一不匹配 Fail-Closed 拒绝恢复或重建缓存；
+     - `SpoolingRoundBCDataSource` 在 `meta.json` (`kanachan_bc_round_spool_v4`) 绑定 `index.bin`、`rounds.bin` 与按源文件出现序规范化后的 `ordered_sample_sha256` 并在命中缓存前完成校验；BC/IQL 检查点与 TensorBoard `architecture/summary` 均持久化两类身份及 `ordered_sample_sha256`，任一不匹配 Fail-Closed 拒绝恢复或重建缓存；
    - 检查点完整绑定：架构超参字典（含 `preset, d_model, n_heads, n_d1_layers, n_d2_layers, use_rel_bias, cand_self_attn, head_type, enable_early_shape_hint, include_room_level`）、IQL 分布式超参（`quantile_cql_alpha`, `cql_temperature`, `qr_double_q`）、完整 `training_config`、`source_data_sha256` / `preprocess_recipe_sha256` / `ordered_sample_sha256` / `data_sha256`、奖励/GRP SHA256、精度配方、数值安全统计（`numerical_stats`）、优化器（含 ZeRO 恢复前全 rank `consolidate_optimizer_state`）/调度器/`GradScaler`、外部/流式回放游标（`sampler_by_rank` / `stream_state_by_rank`）以及多卡独立 `rng_by_rank` 状态；任一摘要或 `world_size` 不一致直接抛错拒绝恢复；
    - **严格有界资源外存 BC 磁盘索引与线程隔离并发读取**（[bc/streaming_v2.py](bc/streaming_v2.py)）：
      - `SpoolingRoundBCDataSource` 与 `DiskLengthBucketBatchSampler` 不再将 `round_event_lens`、全部批列表或全部归并 Run 路径列表常驻内存，显式绑定 `uint32` 样本上限 `MAX_BC_ROUNDS = 4,294,967,295`（`UINT32_MAX`）并在超出范围时 Fail-Closed 拒绝建池与排程：
@@ -603,9 +617,12 @@ flowchart TB
        2. `DiskLengthBucketBatchSampler` 在初始化即校验 `index.bin` 记录数与 `num_items <= MAX_BC_ROUNDS`，在构建每个 epoch 调度时使用递归 MSB SplitMix64 基数分区（并发打开文件数 `<= radix + 1 <= max_merge_fan_in + 2`）、`O(window_items + batch_size * bucket_mult)` 窗口内存排序分桶及基于磁盘清单的固定扇入 `max_merge_fan_in` 多轮外存归并（仅常驻当前扇入组 `<= max_merge_fan_in` 切片元信息，并发句柄严格 `<= max_merge_fan_in + 1`，总归并读缓冲 `<= 256 KiB`、`O(log_{fan_in}(N))` 趟磁盘读写），稳态迭代与预取仅持有当前预取窗口张量与每线程 `2` 个只读句柄；
        3. `SpoolingRoundBCDataSource.close_thread_readers()`、`DiskLengthBucketBatchSampler.close_thread_readers()` 与 `BoundedRoundPrefetcher` 在后台消费者线程及全部 `ThreadPoolExecutor` 工作线程退出 `finally` 块中显式释放并注销本线程独占文件句柄，且 `close()` 无超时限制等待全部后台线程与任务彻底退出，不干扰其它独立活跃读取线程；
        4. 多卡构建统一进入 Rank-0 决定缓存复用/构建后的全体系 `broadcast_object_list`，消除先完成 rank 提前返回导致的 collective 分支失配；
-   - **IQL 多遍严格 transition 均匀水塘与块置换分片**（[iql/streaming_v2.py](iql/streaming_v2.py)）：
-     - `_reservoir.total_seen` 保持跨遍累计供 Vitter Algorithm R（保证不等长对局下严格按**决策步**均匀采样 $\min(1, M/N)$，且跨遍由单调递增的 RNG 推进产生可复现但互异的采样序列）；
-     - `pass_transitions_seen` / `pass_target_batches` / `pass_batches_emitted` 在每次 `reset_pass()` 清零且以 `(pass_batches_emitted + 1) * batch_size` 节流摄取，消除预热双计与超长单局多发批，prefetch 回滚同步恢复未消费批与预读 EOF 快照；
+   - **IQL 流式打乱与分片**（[iql/streaming_v2.py](iql/streaming_v2.py)）
+     - `v2_joint` 和 `StreamingIQLDataset` 默认使用 `sampling_mode=shuffle`、`prefill_full_pass=false`、`drop_last=false`。每次遍历按 `seed` 和 `pass_index` 生成全卡统一的文件顺序，断点恢复校验该顺序。预热小于一个批次且缓冲区容量足够时发出警告。每个进程先填充容量为 `replay_buffer_size` 的缓冲区，每来一条新转移就随机取出一条用于训练并用新行替换。读完后随机排空缓冲区。设置较小的 `warmup_transitions` 可提前开始训练，窗口随后逐批扩大。
+     - 完整遍历时每条转移恰好出现在一个批次中。窗口大小控制局部混合范围，数据顺序仍会影响相邻批次。显式 `drop_last=true` 会丢弃每个进程最后不足一批的样本。设置 `max_steps` 或 `max_batches` 可提前结束遍历。检查点保存已读对局中尚未入池的行、缓冲区、游标和随机数状态，预取数据在保存前回滚。
+     - 日志和 TensorBoard 在整个 `log_interval` 内累计所有成功步的原始分子和分母，跨卡合并后计算损失、优势均值和标准差、ESS、权重均值、截断比例、绝对 TD 误差和终局数。零权重填充不计入 `num_transitions` 或 `num_choice_steps`。存在锚点时始终记录 `anchor_kl`，系数为零时该项无梯度。区间内检查点保留未输出的统计量。
+     - 本次训练配方、目标网络参数和采样状态发生变化。旧模型可按上文方式加载，旧训练断点不能直接续训，旧 BC 缓存需重建。
+     - 复现旧采样时使用 `sampling_mode=reservoir`。旧配置 `prefill_full_pass=true` 也会选择该模式，并将第一遍的抽样预算限制为池长。Algorithm R 跨遍保留池中样本和累计读入条数，同一行可以反复参与训练，未入池的行没有训练机会。恢复训练需匹配采样方式和损失配方。已有旧版顺位损失的检查点需用导出的策略重新开始新配方。
      - 多卡对局分配采用按 `world_size` 连续块的确定性 SplitMix64 置换（消除固定模运算导致的 4 家起手席位周期性混叠），零对局空 Rank 自动生成零权重合成 `ghost_batch()`；
    - **可移植验证环境约定**：实盘验证路径与严格模式统一通过 `KANACHAN_VAL_BC_DATA`、`KANACHAN_VAL_RL_DATA`、`KANACHAN_STRICT_ACCEPTANCE=1`、`KANACHAN_TEST_DISTRIBUTED=1` 与 `KANACHAN_SKIP_CUDA=1` 控制（严禁在源码或测试内硬编码本地磁盘路径）；
    - 便携导出归一化：`dump_actor()` 强制将 `state["state_dict"]` 中的浮点权重统一转移为 `(device="cpu", dtype=save_dtype)`（非浮点张量至 `cpu`）后原子落盘，确保从 GPU/混精训练导出的 `model.kanachan` 在任意 CPU/CUDA 设备均可零报错 `weights_only=True` 重载并对接 `DecisionMaker`。

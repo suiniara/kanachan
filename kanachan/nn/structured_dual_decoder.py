@@ -116,9 +116,10 @@ STRUCTURED_V2_PRESETS: dict[str, dict[str, Any]] = {
 }
 
 
-def structured_v2_schema() -> dict[str, Any]:
+def structured_v2_schema(normalize_cand_branches: bool = True) -> dict[str, Any]:
     return {
         "architecture": ARCHITECTURE_ID,
+        "normalize_cand_branches": normalize_cand_branches,
         "structured_schema": STRUCTURED_V2_SCHEMA_ID,
         "feature_version": STRUCTURED_V2_FEATURE_VERSION,
         "manifest_sha256": KANACHAN_ACTION_MANIFEST_SHA256,
@@ -919,6 +920,7 @@ class DecisionStitchDecoder(nn.Module):
         *,
         use_rel_bias: bool = True,
         cand_self_attn: bool = True,
+        normalize_cand_branches: bool = True,
         head_type: str = "factorized",
         checkpointing: bool = False,
         device: torch.device,
@@ -940,15 +942,18 @@ class DecisionStitchDecoder(nn.Module):
         self.d1_slot_emb = nn.Embedding(5, d_model, device=device, dtype=dtype)
         self.seat_rel_emb = nn.Embedding(4, d_model, device=device, dtype=dtype)
         self.action_type_emb = nn.Embedding(11, 32, device=device, dtype=dtype)
-        for emb in (self.token_type_emb, self.d1_slot_emb, self.seat_rel_emb, self.action_type_emb):
+        for emb in (self.token_type_emb, self.d1_slot_emb, self.seat_rel_emb):
             nn.init.normal_(emb.weight, mean=0.0, std=0.02)
+        cand_emb_std = 1.0 if (head_type == "factorized" and normalize_cand_branches) else 0.02
+        nn.init.normal_(self.action_type_emb.weight, mean=0.0, std=cand_emb_std)
 
         # Single-slot vectors MUST be 1D nn.Parameter so AdamW does NOT weight-decay them!
         self.val_token_emb = nn.Parameter(torch.empty((d_model,), device=device, dtype=dtype))
         self.null_tile_emb = nn.Parameter(torch.empty((d_model,), device=device, dtype=dtype))
         self.null_source_emb = nn.Parameter(torch.empty((d_model,), device=device, dtype=dtype))
-        for p in (self.val_token_emb, self.null_tile_emb, self.null_source_emb):
-            nn.init.normal_(p, mean=0.0, std=0.02)
+        nn.init.normal_(self.val_token_emb, mean=0.0, std=0.02)
+        for p in (self.null_tile_emb, self.null_source_emb):
+            nn.init.normal_(p, mean=0.0, std=cand_emb_std)
 
         self.global_proj = nn.Linear(GLOBAL_FEATS_DIM, d_model, device=device, dtype=dtype)
         self.player_proj = nn.Linear(PLAYER_FEATS_DIM, d_model, device=device, dtype=dtype)
@@ -957,6 +962,15 @@ class DecisionStitchDecoder(nn.Module):
             _init_linear(lin)
 
         self.cand_dyn_router: ModeRoutedCandDyn | None = None
+        self.cand_branch_norms = nn.ModuleList()
+        if head_type == "factorized" and normalize_cand_branches:
+            # ModeRoutedCandDyn already ends in a learned RMSNorm. Applying
+            # it twice would amplify gradients on zero dynamic features.
+            self.cand_branch_norms.extend(
+                RMSNorm(width, device=device, dtype=dtype, epsilon=1e-6)
+                if width is not None else nn.Identity()
+                for width in (d_model, d_model, d_model, d_model, 32, None, 4, 4)
+            )
         self.cand_proj: nn.Linear | None = None
         if head_type == "factorized":
             self.cand_dyn_router = ModeRoutedCandDyn(device=device, dtype=dtype)
@@ -1131,7 +1145,12 @@ class DecisionStitchDecoder(nn.Module):
             e_atype = self.action_type_emb(atype)
             e_dyn = self.cand_dyn_router(cand_dyn, cand_mode)
 
-            cand_in = torch.cat([et, ec0, ec1, esrc, e_atype, e_dyn, has_slot, s_flags], dim=-1)
+            branches = [et, ec0, ec1, esrc, e_atype, e_dyn, has_slot, s_flags]
+            if self.cand_branch_norms:
+                branches = [
+                    norm(x) for norm, x in zip(self.cand_branch_norms, branches, strict=True)
+                ]
+            cand_in = torch.cat(branches, dim=-1)
             e_cand = self.cand_proj(cand_in) + self.token_type_emb.weight[5]
             e_cand = e_cand.masked_fill(~cand_mask_b.unsqueeze(-1), 0.0)
             x = torch.cat([e_d1, e_global, e_player, e_tile, e_val, e_cand], dim=1)
@@ -1186,6 +1205,7 @@ class StructuredDualDecoder(nn.Module):
         n_d2_layers: int | None = None,
         use_rel_bias: bool | None = None,
         cand_self_attn: bool = True,
+        normalize_cand_branches: bool = True,
         head_type: str | None = None,
         enable_early_shape_hint: bool = False,
         reward_weights: Sequence[float] = DEFAULT_REWARD_WEIGHTS,
@@ -1199,7 +1219,8 @@ class StructuredDualDecoder(nn.Module):
         super().__init__()
         if include_room_level:
             raise ValueError("structured_dual_v2 requires include_room_level=False.")
-        if schema is not None and schema != structured_v2_schema():
+        self.normalize_cand_branches = bool(normalize_cand_branches)
+        if schema is not None and schema != structured_v2_schema(self.normalize_cand_branches):
             raise ValueError(
                 "Structured V2 schema mismatch: expected exact structured_v2_schema()."
             )
@@ -1249,6 +1270,7 @@ class StructuredDualDecoder(nn.Module):
         self.decoder2 = DecisionStitchDecoder(
             d_model, heads, ffn_dim, d2_l, self.tile_emb,
             use_rel_bias=rel_bias, cand_self_attn=cand_self_attn, head_type=ht,
+            normalize_cand_branches=self.normalize_cand_branches,
             checkpointing=checkpointing, device=device, dtype=dtype,
         )
         self.freeze_static_inactive_params(use_d1_seq=False)
@@ -1720,9 +1742,12 @@ class NextEventHead(nn.Module):
             if ev_denom is None:
                 denom_ev = local_ev_cnt.clamp_min(1.0)
                 ev_inv = torch.where(local_ev_cnt > 0.0, scale_t / denom_ev, torch.zeros_like(denom_ev))
-            else:
-                denom_ev = torch.as_tensor(ev_denom, device=device, dtype=torch.float32).reshape(())
+            elif isinstance(ev_denom, Tensor):
+                denom_ev = ev_denom.to(device=device, dtype=torch.float32).reshape(())
                 ev_inv = torch.where(denom_ev > 0.0, scale_t / denom_ev.clamp_min(1e-8), torch.zeros_like(denom_ev))
+            else:
+                den_f = float(ev_denom)
+                ev_inv = (scale_t * (1.0 / max(1e-8, den_f))) if den_f > 0.0 else torch.zeros_like(scale_t)
 
             k_sum = (
                 F.cross_entropy(k_logits.reshape(-1, 11), next_ev[..., 0].reshape(-1), reduction="none")
@@ -1754,9 +1779,12 @@ class NextEventHead(nn.Module):
             if td_denom is None:
                 denom_td = local_td_cnt.clamp_min(1.0)
                 td_inv = torch.where(local_td_cnt > 0.0, scale_t / denom_td, torch.zeros_like(denom_td))
-            else:
-                denom_td = torch.as_tensor(td_denom, device=device, dtype=torch.float32).reshape(())
+            elif isinstance(td_denom, Tensor):
+                denom_td = td_denom.to(device=device, dtype=torch.float32).reshape(())
                 td_inv = torch.where(denom_td > 0.0, scale_t / denom_td.clamp_min(1e-8), torch.zeros_like(denom_td))
+            else:
+                den_f = float(td_denom)
+                td_inv = (scale_t * (1.0 / max(1e-8, den_f))) if den_f > 0.0 else torch.zeros_like(scale_t)
             td_sum = (td_raw * td_mask).sum()
             td_loss = td_sum * td_inv
 

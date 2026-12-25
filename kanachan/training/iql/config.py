@@ -40,6 +40,19 @@ class Config:
     snapshot_interval: int = 0
     # Structured V2 Joint IQL options (used when training_mode="v2_joint")
     training_mode: str = "legacy_five_net"
+    sampling_mode: str = "shuffle"
+    ema_backbone: bool = True
+    mask_overridden_skips: bool = True
+    allow_from_scratch: bool = False
+    allow_unscaled_payoffs: bool = False
+    shared_tile_emb_lr_scale: float | None = None
+    reward_weights: list[float] | None = None
+    log_interval: int = 50
+    zero_init_critics: bool = True
+    mc_value_weight: float = 0.0
+    awr_warmup_steps: int = 0
+    # None averages over predicted quantiles. 1.0 restores the original sum.
+    qr_loss_weight: float | None = None
     reward_scheme: str = "placement"
     grp_checkpoint: Path | None = None
     score_unit: float = 10000.0

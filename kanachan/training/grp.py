@@ -73,7 +73,20 @@ def _try_reconstruct_round_start_numeric_ints(
             int(results_row[8]),
             int(results_row[9]),
         )
-        if (p0 + p1 + p2 + p3 + 1000 * next_liq) == 100000:
+        post_sum = p0 + p1 + p2 + p3
+        rem_post = 100000 - post_sum
+        post_conserved = (post_sum + 1000 * next_liq) == 100000
+        # Legacy C++ annotator Bug #3: abortive draw omitted non-seat-0 final riichi
+        # stick(s) from results[5], leaving post_sum + 1000*next_liq < 100000 with pure
+        # riichi-deposit deltas in {0, -1000}.
+        legacy_abortive_post = (
+            not post_conserved
+            and rem_post > 1000 * next_liq
+            and rem_post % 1000 == 0
+            and (rem_post // 1000) < 255
+            and all(d in (0, -1000) for d in (d0, d1, d2, d3))
+        )
+        if post_conserved or legacy_abortive_post:
             s0, s1, s2, s3 = p0 - d0, p1 - d1, p2 - d2, p3 - d3
             rem = 100000 - (s0 + s1 + s2 + s3)
             if rem >= 0 and rem % 1000 == 0 and (rem // 1000) < 255:
