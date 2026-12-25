@@ -143,12 +143,18 @@ def build_joint_iql_recipe(
     weight_decay: float,
     decoder1_lr_scale: float,
     shared_tile_emb_lr_scale: float | None = None,
+    critic_lr_scale: float = 1.0,
     grp: FrozenGRP | None = None,
     data_sha256: str = "",
     source_data_sha256: str = "",
     preprocess_recipe_sha256: str = "",
     training_config: Mapping[str, Any] | None = None,
 ) -> dict[str, Any]:
+    critic_scale_f = float(critic_lr_scale)
+    if not math.isfinite(critic_scale_f) or critic_scale_f <= 0.0:
+        raise ValueError(
+            f"critic_lr_scale must be finite and positive, got {critic_lr_scale}."
+        )
     iql_cfg: dict[str, Any] = {
         "expectile": module.expectile,
         "discount_factor": module.discount_factor,
@@ -168,6 +174,8 @@ def build_joint_iql_recipe(
         "decoder1_lr_scale": float(decoder1_lr_scale),
         "use_cql_quantile_head": module.quantile_q_head is not None,
     }
+    if critic_scale_f != 1.0:
+        iql_cfg["critic_lr_scale"] = critic_scale_f
     # Keep inactive options compatible with pre-auxiliary checkpoints. The
     # previous rank objective used a different mask and transition denominator.
     if module.final_rank_weight > 0.0:
@@ -233,6 +241,7 @@ def build_joint_iql_optimizer(
     eps: float = 1e-8,
     decoder1_lr_scale: float = 0.25,
     shared_tile_emb_lr_scale: float | None = None,
+    critic_lr_scale: float = 1.0,
     device: torch.device | None = None,
     fused: bool | None = None,
 ) -> torch.optim.AdamW:
@@ -244,6 +253,7 @@ def build_joint_iql_optimizer(
         weight_decay=weight_decay,
         decoder1_lr_scale=decoder1_lr_scale,
         shared_tile_emb_lr_scale=shared_tile_emb_lr_scale,
+        critic_lr_scale=critic_lr_scale,
     )
     opt = torch.optim.AdamW(groups, eps=float(eps), fused=use_fused)
     validate_optimizer_parameter_coverage(
@@ -1424,6 +1434,20 @@ def train_joint_iql_batches(
         return metrics_f, stats
 
     tb_disabled = False
+    policy_param_ids = {id(p) for p in raw.policy_head.parameters()}
+    critic_param_ids = {
+        id(p)
+        for m in (raw.value_head, raw.q1_head, raw.q2_head)
+        for p in m.parameters()
+    }
+    base_lr_group_idx = 0
+    critic_lr_group_idx: int | None = None
+    for g_idx, g in enumerate(optimizer.param_groups):
+        g_ids = {id(p) for p in g["params"]}
+        if g_ids & policy_param_ids:
+            base_lr_group_idx = g_idx
+        if critic_lr_group_idx is None and (g_ids & critic_param_ids):
+            critic_lr_group_idx = g_idx
 
     def _emit_step_telemetry(
         metrics_f: dict[str, float], stats_d: dict[str, int], cur_step: int
@@ -1431,13 +1455,23 @@ def train_joint_iql_batches(
         nonlocal tb_disabled
         if rank != 0:
             return
-        lr = float(optimizer.param_groups[0]["lr"]) if optimizer.param_groups else 0.0
+        lr = float(optimizer.param_groups[base_lr_group_idx]["lr"]) if optimizer.param_groups else 0.0
+        critic_lr = (
+            float(optimizer.param_groups[critic_lr_group_idx]["lr"])
+            if critic_lr_group_idx is not None and optimizer.param_groups
+            else lr
+        )
+        distinct_critic_lr = critic_lr_group_idx is not None and not math.isclose(
+            critic_lr, lr, rel_tol=1e-9, abs_tol=0.0
+        )
         if summary_writer is not None and not tb_disabled:
             try:
                 for k, v in metrics_f.items():
                     if math.isfinite(float(v)):
                         summary_writer.add_scalar(f"{log_prefix}/{k}", float(v), int(cur_step))
                 summary_writer.add_scalar(f"{log_prefix}/lr", lr, int(cur_step))
+                if distinct_critic_lr:
+                    summary_writer.add_scalar(f"{log_prefix}/critic_lr", critic_lr, int(cur_step))
                 for k, v in stats_d.items():
                     summary_writer.add_scalar(f"{log_prefix}/{k}", float(v), int(cur_step))
             except Exception as exc:  # noqa: BLE001
@@ -1448,8 +1482,9 @@ def train_joint_iql_batches(
                     int(cur_step),
                     exc,
                 )
+        critic_lr_str = f" critic_lr={critic_lr:.3e}" if distinct_critic_lr else ""
         logging.info(
-            "%s step=%d loss=%.6f loss_v=%.6f loss_q=%.6f loss_pi=%.6f opt_steps=%d skipped=%d lr=%.3e "
+            "%s step=%d loss=%.6f loss_v=%.6f loss_q=%.6f loss_pi=%.6f opt_steps=%d skipped=%d lr=%.3e%s "
             "num_transitions=%g num_choice_steps=%g interval_metrics=%s",
             log_prefix,
             int(cur_step),
@@ -1460,6 +1495,7 @@ def train_joint_iql_batches(
             int(stats_d.get("optimizer_steps", 0)),
             int(stats_d.get("skipped_steps", 0)),
             lr,
+            critic_lr_str,
             metrics_f["num_transitions"],
             metrics_f["num_choice_steps"],
             metrics_f,

@@ -105,21 +105,48 @@ def _parse_arguments() -> Namespace:
 
 
 def _main():
-    from kanachan.simulation import simulate
-
     config = _parse_arguments()
     if config.torch_threads < 1:
         raise ValueError("--torch-threads must be positive.")
-    torch.set_num_threads(config.torch_threads)
-    from torch._dynamo import config as dynamo_config
-
-    dynamo_config.disable = not config.compile or os.environ.get("TORCHDYNAMO_DISABLE") == "1"
     if config.seed is None:
         config.seed = secrets.randbits(63)
     if not 0 <= config.seed < 2**64:
         raise ValueError("--seed must be in [0, 2**64).")
     if config.bootstrap_samples < 100 or not 0 < config.confidence < 1:
         raise ValueError("Invalid bootstrap sample count or confidence level.")
+
+    if config.n < 1:
+        msg = f"{config.n}: An invalid value for the `-n` option."
+        raise RuntimeError(msg)
+
+    if config.batch_size < 1:
+        msg = (
+            f"{config.batch_size}: An invalid value for the"
+            " `--batch-size` option."
+        )
+        raise RuntimeError(msg)
+
+    if config.concurrency is None:
+        config.concurrency = config.batch_size * 2
+    if config.concurrency < 1:
+        msg = (
+            f"{config.concurrency}: An invalid value for the"
+            " `--concurrency` option."
+        )
+        raise RuntimeError(msg)
+    min_concurrency = config.batch_size * 2 - 1
+    if config.concurrency < min_concurrency:
+        raise ValueError(
+            f"`--concurrency` ({config.concurrency}) must be at least "
+            f"`2 * --batch-size - 1` ({min_concurrency}) for --batch-size={config.batch_size}."
+        )
+
+    from kanachan.simulation import simulate
+
+    torch.set_num_threads(config.torch_threads)
+    from torch._dynamo import config as dynamo_config
+
+    dynamo_config.disable = not config.compile or os.environ.get("TORCHDYNAMO_DISABLE") == "1"
 
     if config.device is not None:
         match = re.fullmatch(r"cpu|cuda(?::[0-9]+)?", config.device)
@@ -213,26 +240,6 @@ def _main():
         mode |= 2
     if config.mode == "1vs3":
         mode |= 4
-
-    if config.n < 1:
-        msg = f"{config.n}: An invalid value for the `-n` option."
-        raise RuntimeError(msg)
-
-    if config.batch_size < 1:
-        msg = (
-            f"{config.batch_size}: An invalid value for the"
-            " `--batch-size` option."
-        )
-        raise RuntimeError(msg)
-
-    if config.concurrency is None:
-        config.concurrency = config.batch_size * 2
-    if config.concurrency < 1:
-        msg = (
-            f"{config.concurrency}: An invalid value for the"
-            " `--concurrency` option."
-        )
-        raise RuntimeError(msg)
 
     if mode & 1 != 0:
         num_total_games = config.n

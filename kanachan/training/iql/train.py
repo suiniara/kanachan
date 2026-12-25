@@ -171,6 +171,11 @@ def run_joint_v2_iql(
         raise ValueError(
             f"decoder1_lr_scale must be finite and non-negative, got {config.decoder1_lr_scale}."
         )
+    critic_lr_scale = float(getattr(config, "critic_lr_scale", 1.0))
+    if not math.isfinite(critic_lr_scale) or critic_lr_scale <= 0.0:
+        raise ValueError(
+            f"critic_lr_scale must be finite and positive, got {critic_lr_scale}."
+        )
     if (
         (float(config.kl_coef) > 0.0 or bool(config.keep_bc_anchor))
         and config.bc_initial_model is None
@@ -492,6 +497,7 @@ def run_joint_v2_iql(
             eps=float(config.optimizer.epsilon),
             decoder1_lr_scale=float(config.decoder1_lr_scale),
             shared_tile_emb_lr_scale=getattr(config, "shared_tile_emb_lr_scale", None),
+            critic_lr_scale=critic_lr_scale,
             device=device,
         )
 
@@ -562,6 +568,7 @@ def run_joint_v2_iql(
             weight_decay=float(config.optimizer.weight_decay),
             decoder1_lr_scale=float(config.decoder1_lr_scale),
             shared_tile_emb_lr_scale=getattr(config, "shared_tile_emb_lr_scale", None),
+            critic_lr_scale=critic_lr_scale,
             grp=resolved_grp,
             data_sha256=dataset.data_sha256,
             source_data_sha256=dataset.source_data_sha256,
@@ -580,7 +587,10 @@ def run_joint_v2_iql(
             "sampling_mode": dataset.sampling_mode,
             "zero_init_critics": zero_init_critics,
             "mc_value_weight": mc_value_weight,
+            "awr_inv_temp_beta": float(config.awr_inv_temp_beta),
             "awr_warmup_steps": awr_warmup_steps,
+            "critic_lr_scale": critic_lr_scale,
+            "target_ema_tau": float(config.target_update_rate),
             "qr_loss_weight": qr_loss_weight,
             "kl_coef": recipe["iql"]["kl_coef"],
             "data_sha256": recipe["data_sha256"],
@@ -601,7 +611,15 @@ def run_joint_v2_iql(
                 "Sampling mode=%s, buffer=%d, prefill_full_pass=%s",
                 dataset.sampling_mode, dataset.reservoir_size, dataset.prefill_full_pass,
             )
-            logging.info("Architecture: %s (preset=%s, reward=%s)", arch_meta["architecture"], arch_meta["preset"], reward_scheme)
+            logging.info(
+                "Architecture: %s (preset=%s, reward=%s, beta=%g, critic_lr_scale=%g, ema_tau=%g)",
+                arch_meta["architecture"],
+                arch_meta["preset"],
+                reward_scheme,
+                float(config.awr_inv_temp_beta),
+                critic_lr_scale,
+                float(config.target_update_rate),
+            )
             _config.device.dump(
                 world_size=world_size,
                 rank=rank,

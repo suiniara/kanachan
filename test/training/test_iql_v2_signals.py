@@ -438,3 +438,159 @@ class TestIQLSignals(unittest.TestCase):
                     ds.reset_pass()
                 # Pass 2 reshuffles into [0, 2, 1] -> 3 groups -> rank 0 gets group 2!
                 self.assertGreater(max(seen_per_pass), 0)
+
+    def test_critic_lr_scale_grouping_recipe_scheduler_resume_and_telemetry(self):
+        from kanachan.training.core.config.optimizer import AdamWOptimizerConfig, build_scheduler
+        from kanachan.training.iql.joint_v2 import build_joint_iql_recipe
+
+        model = _model(
+            final_rank=True,
+            final_rank_weight=0.1,
+            mc_value_weight=0.2,
+            use_cql_quantile_head=True,
+            num_quantiles=8,
+        )
+        for bad in (0.0, -1.0, float("nan"), float("inf")):
+            with self.assertRaisesRegex(ValueError, "critic_lr_scale"):
+                model.parameter_groups(base_lr=1e-4, weight_decay=0.01, critic_lr_scale=bad)
+            with self.assertRaisesRegex(ValueError, "critic_lr_scale"):
+                build_joint_iql_recipe(
+                    model, base_lr=1e-4, weight_decay=0.01, decoder1_lr_scale=0.25, critic_lr_scale=bad
+                )
+
+        groups = model.parameter_groups(
+            base_lr=1e-4,
+            weight_decay=0.01,
+            decoder1_lr_scale=0.25,
+            shared_tile_emb_lr_scale=0.5,
+            critic_lr_scale=5.0,
+        )
+        lr_by_id = {id(p): g["lr"] for g in groups for p in g["params"]}
+        wd_by_id = {id(p): g["weight_decay"] for g in groups for p in g["params"]}
+
+        critic_mods = (
+            model.value_head,
+            model.q1_head,
+            model.q2_head,
+            model.mc_value_head,
+            model.quantile_q_head,
+        )
+        for mod in critic_mods:
+            for p in mod.parameters():
+                self.assertAlmostEqual(lr_by_id[id(p)], 5e-4, places=12)
+                if p.ndim < 2:
+                    self.assertEqual(wd_by_id[id(p)], 0.0)
+        self.assertEqual(wd_by_id[id(model.q1_head.v_norm.weight)], 0.0)
+        self.assertEqual(wd_by_id[id(model.q1_head.v_fc1.weight)], 0.01)
+        for p in model.policy_head.parameters():
+            self.assertAlmostEqual(lr_by_id[id(p)], 1e-4, places=12)
+        for p in model.backbone.tile_emb.parameters():
+            self.assertAlmostEqual(lr_by_id[id(p)], 5e-5, places=12)
+
+        rec_default = build_joint_iql_recipe(
+            model, base_lr=1e-4, weight_decay=0.01, decoder1_lr_scale=0.25, critic_lr_scale=1.0
+        )
+        self.assertNotIn("critic_lr_scale", rec_default["iql"])
+        rec_scaled = build_joint_iql_recipe(
+            model, base_lr=1e-4, weight_decay=0.01, decoder1_lr_scale=0.25, critic_lr_scale=5.0
+        )
+        self.assertEqual(rec_scaled["iql"]["critic_lr_scale"], 5.0)
+
+        # Scheduler ratio preservation, telemetry logging, and fail-closed resume.
+        batch = _batch()
+        opt_cfg = AdamWOptimizerConfig(
+            learning_rate=1e-4,
+            warmup_start_lr=2e-5,
+            warmup_steps=2,
+            annealing_steps=4,
+            annealing_schedule="cosine",
+            min_lr_ratio=0.1,
+            weight_decay=0.01,
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            m1 = _model()
+            opt1 = build_joint_iql_optimizer(
+                m1, base_lr=1e-4, weight_decay=0.01, decoder1_lr_scale=0.25, critic_lr_scale=5.0
+            )
+            sched1 = build_scheduler(opt1, opt_cfg)
+            rec1 = build_joint_iql_recipe(
+                m1, base_lr=1e-4, weight_decay=0.01, decoder1_lr_scale=0.25, critic_lr_scale=5.0
+            )
+            writer = Mock()
+            train_joint_iql_batches(
+                m1,
+                [batch, batch, batch],
+                opt1,
+                recipe=rec1,
+                scheduler=sched1,
+                device=CPU,
+                log_interval=1,
+                ckpt_dir=Path(tmp),
+                checkpoint_every=1,
+                summary_writer=writer,
+            )
+            scalars = {(c.args[2], c.args[0]): c.args[1] for c in writer.add_scalar.call_args_list}
+            for step in (1, 2, 3):
+                self.assertAlmostEqual(
+                    scalars[step, "iql_v2/critic_lr"],
+                    5.0 * scalars[step, "iql_v2/lr"],
+                    places=12,
+                )
+            # Step 1 was logged after 1 warmup step: 2e-5 -> 6e-5.
+            self.assertAlmostEqual(scalars[1, "iql_v2/lr"], 6e-5, places=10)
+            self.assertAlmostEqual(scalars[2, "iql_v2/lr"], 1e-4, places=10)
+
+            # Fail-closed resume rejects mismatched critic_lr_scale.
+            m_bad = _model()
+            opt_bad = build_joint_iql_optimizer(
+                m_bad, base_lr=1e-4, weight_decay=0.01, decoder1_lr_scale=0.25, critic_lr_scale=1.0
+            )
+            sched_bad = build_scheduler(opt_bad, opt_cfg)
+            rec_bad = build_joint_iql_recipe(
+                m_bad, base_lr=1e-4, weight_decay=0.01, decoder1_lr_scale=0.25, critic_lr_scale=1.0
+            )
+            with self.assertRaisesRegex(ValueError, "recipe"):
+                train_joint_iql_batches(
+                    m_bad,
+                    [batch, batch, batch],
+                    opt_bad,
+                    recipe=rec_bad,
+                    scheduler=sched_bad,
+                    device=CPU,
+                    resume_from=Path(tmp) / "joint-iql-1.pt",
+                )
+
+            # Matching resume reproduces step-3 weights bit-for-bit.
+            m2 = _model()
+            opt2 = build_joint_iql_optimizer(
+                m2, base_lr=1e-4, weight_decay=0.01, decoder1_lr_scale=0.25, critic_lr_scale=5.0
+            )
+            sched2 = build_scheduler(opt2, opt_cfg)
+            train_joint_iql_batches(
+                m2,
+                [batch, batch, batch],
+                opt2,
+                recipe=rec1,
+                scheduler=sched2,
+                device=CPU,
+                resume_from=Path(tmp) / "joint-iql-1.pt",
+            )
+            torch.testing.assert_close(m1.state_dict(), m2.state_dict(), rtol=0, atol=0)
+
+    def test_simulation_run_rejects_low_concurrency_before_loading_models(self):
+        from unittest.mock import patch
+        from kanachan.simulation import run as sim_run
+
+        argv = [
+            "run.py",
+            "--baseline-model", "nonexistent_a.kanachan",
+            "--baseline-grade", "12",
+            "--proposed-model", "nonexistent_b.kanachan",
+            "--proposed-grade", "12",
+            "--room", "jade",
+            "--batch-size", "4",
+            "--concurrency", "4",
+        ]
+        with patch("sys.argv", argv):
+            with self.assertRaisesRegex(ValueError, "concurrency"):
+                sim_run._main()

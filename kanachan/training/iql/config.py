@@ -62,6 +62,7 @@ class Config:
     kl_coef: float = 0.0
     keep_bc_anchor: bool = False
     decoder1_lr_scale: float = 0.25
+    critic_lr_scale: float = 1.0
     freeze_decoder1: bool = False
     freeze_shared_tile_emb: bool | None = None
     use_cql_quantile_head: bool = False

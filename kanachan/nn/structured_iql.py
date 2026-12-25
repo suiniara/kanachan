@@ -874,8 +874,9 @@ class JointStructuredIQLModule(nn.Module):
         weight_decay: float,
         decoder1_lr_scale: float = 0.25,
         shared_tile_emb_lr_scale: float | None = None,
+        critic_lr_scale: float = 1.0,
     ) -> list[dict[str, Any]]:
-        """Split AdamW groups with _no_weight_decay_param_ids and decoder1_lr_scale."""
+        """Split AdamW groups with _no_weight_decay_param_ids, decoder1_lr_scale, and critic_lr_scale."""
         if not math.isfinite(float(base_lr)) or float(base_lr) < 0.0:
             raise ValueError(f"base_lr must be finite and non-negative, got {base_lr}.")
         if not math.isfinite(float(weight_decay)) or float(weight_decay) < 0.0:
@@ -883,6 +884,11 @@ class JointStructuredIQLModule(nn.Module):
         if not math.isfinite(float(decoder1_lr_scale)) or float(decoder1_lr_scale) < 0.0:
             raise ValueError(
                 f"decoder1_lr_scale must be finite and non-negative, got {decoder1_lr_scale}."
+            )
+        critic_scale = float(critic_lr_scale)
+        if not math.isfinite(critic_scale) or critic_scale <= 0.0:
+            raise ValueError(
+                f"critic_lr_scale must be finite and positive, got {critic_lr_scale}."
             )
         no_decay: set[int] = {
             id(p)
@@ -901,6 +907,12 @@ class JointStructuredIQLModule(nn.Module):
             for p in self.backbone.decoder1.parameters()
             if id(p) not in tile_ids
         }
+        critic_modules: list[nn.Module] = [self.value_head, self.q1_head, self.q2_head]
+        if self.mc_value_head is not None:
+            critic_modules.append(self.mc_value_head)
+        if self.quantile_q_head is not None:
+            critic_modules.append(self.quantile_q_head)
+        critic_ids = {id(p) for m in critic_modules for p in m.parameters()}
 
         tile_scale = decoder1_lr_scale if shared_tile_emb_lr_scale is None else shared_tile_emb_lr_scale
         if not math.isfinite(tile_scale) or tile_scale < 0:
@@ -909,13 +921,21 @@ class JointStructuredIQLModule(nn.Module):
         for p in self.parameters():
             if not p.requires_grad:
                 continue
-            scale = tile_scale if id(p) in tile_ids else (decoder1_lr_scale if id(p) in d1_non_shared else 1.0)
+            pid = id(p)
+            if pid in tile_ids:
+                scale = tile_scale
+            elif pid in d1_non_shared:
+                scale = decoder1_lr_scale
+            elif pid in critic_ids:
+                scale = critic_scale
+            else:
+                scale = 1.0
             lr = float(base_lr * scale)
             if lr == 0.0:
                 p.requires_grad_(False)
                 p.grad = None
                 continue
-            decay = weight_decay if p.ndim >= 2 and id(p) not in no_decay else 0.0
+            decay = weight_decay if p.ndim >= 2 and pid not in no_decay else 0.0
             groups.setdefault((lr, decay), []).append(p)
         return [
             {"params": groups[key], "lr": key[0], "weight_decay": key[1]}
