@@ -1165,11 +1165,14 @@ class JointStructuredIQLModule(nn.Module):
                 q_den = local_q_den
                 kl_den = local_kl_den
 
-            # 1. Expectile Value loss (normalized over real transitions)
+            # V regresses against the same logged action as Q. Ambiguous
+            # skips still have valid state-level rank and MC labels.
+            v_w = q_w
+            v_den = denom_overrides.get("v_den", q_den) if denom_overrides is not None else local_q_den
             v_f = v_pred.float()
             u = q_hat - v_f
-            v_num = (torch.abs(self.expectile - (u < 0).float()) * u.square() * row_w).sum()
-            loss_v = _normalize_weighted_loss(v_num, t_den, world_mul)
+            v_num = (torch.abs(self.expectile - (u < 0).float()) * u.square() * v_w).sum()
+            loss_v = _normalize_weighted_loss(v_num, v_den, world_mul)
             zero = torch.zeros_like(local_trans_den)
             rk_num = local_rank_den = loss_rank = mc_num = loss_mc = zero
             if self.final_rank_weight > 0.0 and rank_logits is not None:
@@ -1284,7 +1287,8 @@ class JointStructuredIQLModule(nn.Module):
                 0.5 * ((q1_sa.detach() - td_target).abs() + (q2_sa.detach() - td_target).abs()) * q_w
             ).sum()
             terminal = nxt["end_of_game"] if "end_of_game" in nxt else done
-            terminal_count = (terminal.float() * row_w).sum()
+            # A bridged terminal is also present on the original masked skip.
+            terminal_count = (terminal.float() * q_w).sum()
             adv_sum = (adv * choice_w).sum()
             awr_w_sq_sum = (weights.square() * choice_w).sum()
             awr_clip_hits = ((weights >= self.awr_max_weight - 1e-6).float() * choice_w).sum()

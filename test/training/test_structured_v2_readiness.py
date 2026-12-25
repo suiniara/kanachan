@@ -949,12 +949,16 @@ class TestStructuredV2Readiness(unittest.TestCase):
         bm = TrajectoryBCModel(
             preset="v2_tiny", dimension=64, num_heads=4, dim_feedforward=128,
             n_d1_layers=1, n_d2_layers=1, use_next_event_head=False, use_final_rank_head=False,
+            grade_weights=[1.0, 0.0] + [1.0] * 14,
             device=dev, dtype=torch.float32,
         )
         bopt = torch.optim.AdamW(adamw_parameter_groups(bm, 0.01), lr=1e-4, fused=True)
         train_trajectory_bc_steps(
             bm, rounds, bopt, batch_size=2, max_steps=1, device=dev, amp_dtype=torch.bfloat16
         )
+        # Each epoch now has one supervised and one empty window.
+        for r in rounds[1:]:
+            r.observer_grade = 1
         prev_det = torch.are_deterministic_algorithms_enabled()
         torch.use_deterministic_algorithms(False)
         torch.cuda.synchronize()
@@ -962,10 +966,12 @@ class TestStructuredV2Readiness(unittest.TestCase):
         try:
             with warnings.catch_warnings(record=True) as caught:
                 warnings.simplefilter("always")
-                train_trajectory_bc_steps(
-                    bm, rounds, bopt, batch_size=2, max_steps=4, device=dev,
+                result = train_trajectory_bc_steps(
+                    bm, rounds, bopt, batch_size=2, max_steps=8, device=dev,
                     amp_dtype=torch.bfloat16, log_interval=0, check_finite_interval=0,
                 )
+                self.assertEqual(result["optimizer_steps"], 4)
+                self.assertEqual(result["empty_windows"], 4)
                 torch.cuda.synchronize()
         finally:
             torch.cuda.set_sync_debug_mode(0)

@@ -70,9 +70,9 @@ def _episode_returns(reward: Tensor, discount: Tensor, done: Tensor) -> Tensor:
 
 def _overridden_skips(
     sp: Tensor, pr: Tensor, ca: Tensor, act: Tensor, npr: Tensor, eor: Tensor, rs: Tensor,
+    *, histories: dict[tuple[int, int, int], list[int]] | None = None, nu: Tensor | None = None,
 ) -> Tensor:
-    # Restrict Python decoding to actual skips with a legal call. The next
-    # decision's progression contains the public response at the old length.
+    # Restrict Python decoding to actual skips with a legal call.
     limits = torch.zeros_like(act, dtype=torch.long)
     chosen = ca.gather(1, act.long()[:, None]).squeeze(1)
     skip = (chosen == SKIP) & ((ca >= 222) & (ca < 543)).any(-1)
@@ -80,13 +80,47 @@ def _overridden_skips(
     for i in skip.nonzero().flatten().tolist():
         length = int(lengths[i])
         following = None
-        if not eor[i] and length < npr.shape[1]:
+        if histories is not None:
+            assert nu is not None
+            key = (int(sp[i, 7]) - 75, int(sp[i, 8]) - 78, int(nu[i, 0]))
+            history = histories[key]
+            if history[:length] != pr[i, :length].tolist():
+                raise RuntimeError(f"Conflicting cross-seat public history in round {key}.")
+            if length < len(history):
+                following = history[length]
+        elif not eor[i] and length < npr.shape[1]:
             following = int(npr[i, length])
         limits[i] = override_limit(
             int(sp[i, SEAT_INDEX]) - SEAT_OFFSET, int(pr[i, length - 1]),
-            following, rs[i].tolist() if eor[i] else (),
+            following, rs[i].tolist() if following is None and eor[i] else (),
         )
     return compatible_calls(ca, limits).any(-1)
+
+
+def _bridge_overridden_skips(game: dict[str, Tensor]) -> None:
+    """Fold each run into its trusted predecessor, stopping at plugin episode boundaries."""
+    mask = game["overridden_skip"]
+    predecessors = (mask[1:] & ~mask[:-1]).nonzero().flatten().tolist()
+    if not predecessors:
+        return
+    # Plugins may return views, including expanded scalars with stride zero.
+    for key in ("reward", "discount", "done"):
+        game[key] = game[key].clone()
+    reward, discount, done = game["reward"], game["discount"], game["done"]
+    for start in predecessors:
+        if done[start]:
+            continue
+        end = start
+        r, gamma = float(reward[start]), float(discount[start])
+        while end + 1 < len(mask) and mask[end + 1] and not done[end]:
+            end += 1
+            r += gamma * float(reward[end])
+            gamma *= float(discount[end])
+        reward[start], discount[start] = r, gamma
+        for name in ("nsp", "nnu", "npr", "nca", "done", "eog"):
+            game[name][start].copy_(game[name][end])
+    if not torch.isfinite(reward).all():
+        raise RuntimeError("Non-finite reward after folding overridden skips.")
 
 
 def _splitmix64(x: int) -> int:
@@ -522,6 +556,7 @@ class StreamingIQLDataset:
         verify_source_per_rank: bool = False,
         prefill_full_pass: bool = False,
         sampling_mode: str = "shuffle",
+        mask_overridden_skips: bool = True,
     ) -> None:
         if batch_size < 1:
             raise ValueError("batch_size must be >= 1.")
@@ -544,6 +579,7 @@ class StreamingIQLDataset:
         self.reservoir_size = int(reservoir_size)
         self.prefill_full_pass = bool(prefill_full_pass)
         self.sampling_mode = "reservoir" if self.prefill_full_pass else sampling_mode
+        self.mask_overridden_skips = bool(mask_overridden_skips)
         self.warmup_transitions = (
             min(self.reservoir_size, max(0, int(warmup_transitions)))
             if warmup_transitions is not None
@@ -672,6 +708,7 @@ class StreamingIQLDataset:
             reward_weights=self.reward_weights,
             prefill_full_pass=self.prefill_full_pass,
             sampling_mode=self.sampling_mode,
+            mask_overridden_skips=self.mask_overridden_skips,
         )
         self.data_sha256 = combine_dataset_identity(
             self.source_data_sha256, self.preprocess_recipe_sha256
@@ -700,6 +737,7 @@ class StreamingIQLDataset:
         self._file_idx: int = 0
         self._line_in_file: int = 0
         self._fp: Any = None
+        self._lookahead: str | None = None
         self._game_idx: int = 0
         self._cur_game_uuid: str = ""
         self._cur_game_term_mask: int = 0
@@ -753,12 +791,27 @@ class StreamingIQLDataset:
         return False
 
     def _close_fp(self) -> None:
+        self._lookahead = None
         if self._fp is not None:
             self._fp.close()
             self._fp = None
 
+    def _next_seat_matches(self, uuid: str) -> bool:
+        # The cursor counts consumed lines only. On rollback/resume the
+        # unread line is re-read from that cursor, including in gzip files.
+        while self._open_current_file():
+            self._lookahead = self._fp.readline()
+            if self._lookahead:
+                return self._lookahead.partition("\t")[0] == uuid
+            self._close_fp()
+            self._file_idx += 1
+            self._line_in_file = 0
+        return False
+
     def _read_next_owned_game(self) -> dict[str, Tensor] | None:
-        """Stream lines cleanly across files until rank's next complete observer game ends."""
+        """Shard consecutive seats as one physical game, with separate reward episodes."""
+        seats: list[list[tuple[Tensor, ...]]] = []
+        histories: dict[tuple[int, int, int], list[int]] = {}
         cur_rows: list[tuple[Tensor, ...]] = []
         non_owned_in_progress = False
         cur_uuid: str | None = None
@@ -778,7 +831,8 @@ class StreamingIQLDataset:
                 self._eof = True
                 break
 
-            line = self._fp.readline()
+            line = self._lookahead if self._lookahead is not None else self._fp.readline()
+            self._lookahead = None
             if not line:
                 self._close_fp()
                 if cur_rows or non_owned_in_progress:
@@ -885,22 +939,35 @@ class StreamingIQLDataset:
             if owned:
                 row = self._parse_line(stripped)
                 cur_rows.append(row)
+                if len(prog_tokens) > len(histories.get(round_key, ())):
+                    histories[round_key] = prog_tokens
                 if is_eog:
-                    self._game_idx += 1
-                    self._owned_games_in_pass += 1
-                    return self._finalize_game(cur_rows)
+                    seats.append(cur_rows)
+                    cur_rows = []
             else:
-                if is_eog:
-                    non_owned_in_progress = False
-                    self._game_idx += 1
-                else:
-                    non_owned_in_progress = True
+                non_owned_in_progress = not is_eog
+
+            if not is_eog:
+                continue
+            # Anonymous synthetic episodes have no reliable cross-seat key.
+            if row_uuid.strip() and self._cur_game_term_mask != 0b1111 and self._next_seat_matches(row_uuid):
+                continue
+            self._game_idx += 1
+            if owned:
+                self._owned_games_in_pass += 1
+                games = [self._finalize_game(rows, histories=histories) for rows in seats]
+                if len(games) == 1:
+                    return games[0]
+                return {k: torch.cat([g[k] for g in games]) for k in games[0]}
 
         if cur_rows or non_owned_in_progress:
             raise RuntimeError("Incomplete episode at EOF of RL replay stream.")
         return None
 
-    def _finalize_game(self, rows: list[tuple[Tensor, ...]]) -> dict[str, Tensor]:
+    def _finalize_game(
+        self, rows: list[tuple[Tensor, ...]], *,
+        histories: dict[tuple[int, int, int], list[int]] | None = None,
+    ) -> dict[str, Tensor]:
         n = len(rows)
         sp = torch.stack([r[0] for r in rows], dim=0)
         nu = torch.stack([r[1] for r in rows], dim=0)
@@ -969,7 +1036,8 @@ class StreamingIQLDataset:
         if not torch.isfinite(mc_return).all():
             raise RuntimeError("Reward plugin produced non-finite mc_return.")
 
-        return {
+        # State labels above always use the original unbridged trajectory.
+        game = {
             "sp": sp.to(torch.int16),
             "nu": nu.to(torch.int32),
             "pr": pr.to(torch.int16),
@@ -986,16 +1054,20 @@ class StreamingIQLDataset:
             "final_rank": final_rank,
             "final_rank_weight": torch.full((n,), 1.0 / n, dtype=torch.float32),
             "mc_return": mc_return,
-            "overridden_skip": _overridden_skips(sp, pr, ca, act, npr, eor, rs),
+            "overridden_skip": _overridden_skips(
+                sp, pr, ca, act, npr, eor, rs, histories=histories, nu=nu,
+            ),
         }
+        if self.mask_overridden_skips:
+            _bridge_overridden_skips(game)
+        return game
 
     def _set_pass_budget(self, budget: int) -> None:
         if self.drop_last:
             self.pass_target_batches = budget // self.batch_size
         else:
             self.pass_target_batches = math.ceil(budget / self.batch_size)
-        if self.pass_target_batches == 0:
-            self._rank_has_zero_games = True
+        self._rank_has_zero_games = self._owned_games_in_pass == 0
 
     def _next_reservoir_batch(self, snap: dict[str, Any]) -> dict[str, Tensor] | None:
         needed_pass_transitions = (self.pass_batches_emitted + 1) * self.batch_size

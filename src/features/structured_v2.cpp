@@ -916,7 +916,7 @@ void encode_single_sample(
         std::uint8_t const tb = static_cast<std::uint8_t>(tile34(pev.t37));
         ++public37[pev.t37];
         if (is_red5_tile37(pev.t37)) flags |= 16u;
-        int kslot = 0;
+        int kslot = -1;
         for (std::size_t mi = 0; mi < melds_all[s].size(); ++mi) {
           if (melds_all[s][mi].kind == MjsoulEval::MeldKind::PON &&
               melds_all[s][mi].tiles34[0] == tb) {
@@ -924,6 +924,9 @@ void encode_single_sample(
             kslot = static_cast<int>(mi);
             break;
           }
+        }
+        if (kslot < 0) {
+          throw std::runtime_error("Kakan without a matching pon.");
         }
         row[9] = static_cast<std::uint8_t>(kslot);
         ++meld34[s][tb];

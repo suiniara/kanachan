@@ -703,7 +703,7 @@ def compute_bc_spool_recipe_fingerprint(
     """Hash BC parsing / disk-spool layout parameters."""
     rw = validate_reward_weights(reward_weights)
     payload = {
-        "kind": "bc_spool_recipe_v2",
+        "kind": "bc_spool_recipe_v3",
         "schema": structured_v2_schema(),
         "schema_version": str(schema_version or SOURCE_V3_BC_FORMAT_VERSION),
         "manifest_sha256": KANACHAN_ACTION_MANIFEST_SHA256,
@@ -736,7 +736,7 @@ def compute_bc_preprocess_fingerprint(
     """Hash full BC preprocessing + deterministic replay/augmentation configuration."""
     rw = validate_reward_weights(reward_weights)
     payload = {
-        "kind": "bc_preprocess_recipe_v2",
+        "kind": "bc_preprocess_recipe_v3",
         "schema": structured_v2_schema(),
         "schema_version": str(schema_version or SOURCE_V3_BC_FORMAT_VERSION),
         "manifest_sha256": KANACHAN_ACTION_MANIFEST_SHA256,
@@ -789,6 +789,7 @@ def compute_iql_preprocess_fingerprint(
     reward_weights: tuple[float, float, float, float] | None = None,
     prefill_full_pass: bool = False,
     sampling_mode: str = "shuffle",
+    mask_overridden_skips: bool = True,
 ) -> str:
     """Hash full IQL preprocessing, reward/GRP identity, reservoir & replay configuration."""
     grp_meta = None
@@ -806,7 +807,8 @@ def compute_iql_preprocess_fingerprint(
     if rw is None:
         rw = (1.5, 0.5, -0.5, -1.5)
     payload = {
-        "kind": "iql_preprocess_recipe_v2",
+        "kind": "iql_preprocess_recipe_v3",
+        "mask_overridden_skips": bool(mask_overridden_skips),
         "schema": structured_v2_schema(),
         "schema_version": str(schema_version or SOURCE_V3_RL_FORMAT_VERSION),
         "manifest_sha256": KANACHAN_ACTION_MANIFEST_SHA256,
@@ -830,7 +832,7 @@ def compute_iql_preprocess_fingerprint(
         "suit_augmentation": bool(suit_augmentation),
         "aug_seed": int(aug_seed) if suit_augmentation else None,
     }
-    # Retain the original fingerprint for explicit Algorithm R runs.
+    # Full prefill always uses Algorithm R.
     if sampling_mode != "reservoir" and not prefill_full_pass:
         payload["sampling_mode"] = sampling_mode
     return hashlib.sha256(

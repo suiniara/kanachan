@@ -58,8 +58,8 @@ from kanachan.training.core.dataset_fingerprint import (
 
 _INDEX_STRUCT = struct.Struct("<QIIIIbB6x")  # 32 bytes/round
 assert _INDEX_STRUCT.size == 32
-# The last six bytes are available for policy normalization statistics.
-_POLICY_INDEX = struct.Struct("<HHB")  # choices, ambiguous skips, grade
+# A round has at most 108 public responses/discards. Keep the 32-byte stride.
+_SUPERVISION_INDEX = struct.Struct("<HBBBB")
 _INDEX_DTYPE = np.dtype(
     [
         ("offset", "<u8"),
@@ -70,12 +70,43 @@ _INDEX_DTYPE = np.dtype(
         ("final_rank", "i1"),
         ("obs_seat", "u1"),
         ("choices", "<u2"),
-        ("ambiguous", "<u2"),
+        ("ambiguous", "u1"),
+        ("all_legal", "u1"),
         ("grade", "u1"),
-        ("pad", "u1"),
+        ("discards", "u1"),
     ]
 )
 assert _INDEX_DTYPE.itemsize == _INDEX_STRUCT.size
+
+
+class _SupervisionCounts:
+    """Accumulate exactly the indexed prefix, including when max_rounds cuts a game."""
+
+    def __init__(self) -> None:
+        self.policy = np.zeros((3, 16), dtype=np.int64)
+        self.events = self.discards = 0
+        self.rank_mass = 0.0
+
+    def add(self, records: np.ndarray) -> None:
+        for row, name in enumerate(("choices", "ambiguous", "all_legal")):
+            self.policy[row] += np.bincount(
+                records["grade"], weights=records[name], minlength=16
+            ).astype(np.int64)
+        self.events += int(records["ev_len"].sum()) - len(records)
+        self.discards += int(records["discards"].sum())
+        self.rank_mass += float((records["num_steps"] / records["obs_total"]).sum())
+
+    def metadata(self) -> dict[str, Any]:
+        choices, ambiguous, all_legal = self.policy.tolist()
+        return {
+            "choices_by_grade": choices,
+            "ambiguous_by_grade": ambiguous,
+            "all_legal_by_grade": all_legal,
+            "event_count": self.events,
+            "discard_count": self.discards,
+            "rank_mass": self.rank_mass,
+        }
+
 
 _REC_HDR_STRUCT = struct.Struct("<HHHHbB")  # 10 bytes header per round in rounds.bin
 assert _REC_HDR_STRUCT.size == 10
@@ -377,8 +408,14 @@ def _stage_and_pack_leaf_bucket(
             int(rec["observer_seat"]),
         ))
         choices = int((rec["ca_t"][:, 1] < PAD_ACTION_ID).sum())
-        ambiguous = int(compatible_calls(rec["ca_t"], rec["override_limits"]).any(-1).sum())
-        _POLICY_INDEX.pack_into(index, len(index) - 6, choices, ambiguous, rec["observer_grade"])
+        # Only logged skips can have a positive override limit.
+        lower = compatible_calls(rec["ca_t"], rec["override_limits"])
+        ambiguous = lower.any(-1)
+        all_legal = ambiguous & (lower.sum(-1) + 1 == (rec["ca_t"] < PAD_ACTION_ID).sum(-1))
+        _SUPERVISION_INDEX.pack_into(
+            index, len(index) - _SUPERVISION_INDEX.size, choices, int(ambiguous.sum()),
+            int(all_legal.sum()), rec["observer_grade"], rec["num_discards"],
+        )
         index.extend(hashlib.sha256(raw_rec).digest())
         packed.extend(raw_rec)
     return packed, index, labeled, games
@@ -1754,7 +1791,7 @@ class SpoolingRoundBCDataSource:
             return False
         if not isinstance(meta, dict):
             return False
-        if meta.get("format") != "kanachan_bc_round_spool_v4":
+        if meta.get("format") != "kanachan_bc_round_spool_v5":
             return False
         if "num_rounds" not in meta:
             return False
@@ -1792,29 +1829,31 @@ class SpoolingRoundBCDataSource:
         if self.index_path.stat().st_size != exp_idx_bytes or self.rounds_path.stat().st_size != exp_rds_bytes:
             return False
         # Validate the cached normalization counts in the same bounded pass as the index hash.
-        policy = np.zeros((2, 16), dtype=np.int64)
+        counts = _SupervisionCounts()
         digest = hashlib.sha256()
         with self.index_path.open("rb") as fp:
             while chunk := fp.read(_INDEX_STRUCT.size * 32768):
                 digest.update(chunk)
                 records = np.frombuffer(chunk, dtype=_INDEX_DTYPE)
-                if (records["grade"] >= 16).any():
+                if (records["grade"] >= 16).any() or (records["obs_total"] == 0).any():
                     return False
-                for row, name in enumerate(("choices", "ambiguous")):
-                    policy[row] += np.bincount(
-                        records["grade"], weights=records[name], minlength=16
-                    ).astype(np.int64)
+                counts.add(records)
             idx_sz, idx_sha = fp.tell(), digest.hexdigest()
-        if policy.tolist() != [meta.get("choices_by_grade"), meta.get("ambiguous_by_grade")]:
-            return False
+        for key, value in counts.metadata().items():
+            if key == "rank_mass":
+                # Merge output and cache reads may have different chunk boundaries.
+                if not isinstance(meta.get(key), (int, float)) or not math.isclose(meta[key], value, rel_tol=1e-12):
+                    return False
+            elif meta.get(key) != value:
+                return False
         rds_sz, rds_sha = sha256_file_bytes(self.rounds_path)
         if idx_sz != exp_idx_bytes or idx_sha != meta.get("index_sha256"):
             return False
         if rds_sz != exp_rds_bytes or rds_sha != meta.get("rounds_sha256"):
             return False
 
-        self.choices_by_grade = meta["choices_by_grade"]
-        self.ambiguous_by_grade = meta["ambiguous_by_grade"]
+        for key in counts.metadata():
+            setattr(self, key, meta[key])
         self.num_games = int(meta["num_games"])
         self.num_rounds = n_rounds
         self.index_sha256 = idx_sha
@@ -1967,8 +2006,7 @@ class SpoolingRoundBCDataSource:
                     offset += len(packed)
 
             # Canonicalize global sample order by source-file appearance (`first_line`) regardless of hash buckets.
-            self.choices_by_grade = [0] * 16
-            self.ambiguous_by_grade = [0] * 16
+            counts = _SupervisionCounts()
 
             def _write_canonical_index(chunks: Iterator[bytes]) -> None:
                 nonlocal num_rounds_total
@@ -1980,18 +2018,16 @@ class SpoolingRoundBCDataSource:
                         if limit is not None and num_rounds_total >= limit:
                             break
                         arr = np.frombuffer(chunk, dtype=_UNSORTED_INDEX_DTYPE)
+                        if limit is not None:
+                            arr = arr[:limit - num_rounds_total]
+                        counts.add(arr["idx_bytes"].view(_INDEX_DTYPE))
                         for rec in arr:
-                            if limit is not None and num_rounds_total >= limit:
-                                break
                             if num_rounds_total >= MAX_BC_ROUNDS:
                                 raise ValueError(
                                     f"BC source exceeds MAX_BC_ROUNDS={MAX_BC_ROUNDS} (uint32 round ID limit)."
                                 )
                             idx_b = rec["idx_bytes"].tobytes()
                             rec_sha_b = rec["rec_sha256"].tobytes()
-                            choices, ambiguous, grade = _POLICY_INDEX.unpack_from(idx_b, len(idx_b) - 6)
-                            self.choices_by_grade[grade] += choices
-                            self.ambiguous_by_grade[grade] += ambiguous
                             idx_fp.write(idx_b)
                             idx_hasher.update(idx_b)
                             ord_hasher.update(struct.pack("<Q", num_rounds_total))
@@ -2017,10 +2053,11 @@ class SpoolingRoundBCDataSource:
             self.index_sha256 = idx_hasher.hexdigest()
             self.ordered_sample_sha256 = ord_hasher.hexdigest()
 
+            for key, value in counts.metadata().items():
+                setattr(self, key, value)
             meta_obj = {
-                "format": "kanachan_bc_round_spool_v4",
-                "choices_by_grade": self.choices_by_grade,
-                "ambiguous_by_grade": self.ambiguous_by_grade,
+                "format": "kanachan_bc_round_spool_v5",
+                **counts.metadata(),
                 "source_files": self.source_file_fingerprints,
                 "source_data_sha256": self.source_data_sha256,
                 "spool_recipe_sha256": self.spool_recipe_sha256,

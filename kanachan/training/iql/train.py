@@ -362,6 +362,7 @@ def run_joint_v2_iql(
             verify_source_per_rank=verify_source_per_rank,
             prefill_full_pass=bool(getattr(config, "prefill_full_pass", False)),
             sampling_mode=str(getattr(config, "sampling_mode", "shuffle")),
+            mask_overridden_skips=bool(getattr(config, "mask_overridden_skips", True)),
         )
 
         _validate_payoff_scale(dataset.reward_weights, allow_unscaled_payoffs=allow_unscaled)
@@ -730,6 +731,7 @@ def run_joint_v2_iql(
                 scheduler=scheduler,
                 grad_scaler=scaler,
                 numerical_stats={
+                    "anchor_pending": int(result.get("anchor_pending", False)),
                     "optimizer_steps": int(result["optimizer_steps"]),
                     "skipped_steps": int(result["skipped_steps"]),
                     "nonfinite_loss_steps": int(result["nonfinite_loss_steps"]),

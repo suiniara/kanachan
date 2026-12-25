@@ -494,6 +494,15 @@ class AuditFixesRegressionTests(unittest.TestCase):
             bc = config(TrajectoryV2Config, src)
             bc.spool_cache_dir = Path(tmp) / "spool"
             bc.prepare_spool_only = True
+            bc.validation_data = src
+            with self.assertRaisesRegex(ValueError, "overlaps training_data"):
+                run_v2_trajectory_bc(bc, **runtime)
+            copy_path = Path(tmp) / "validation.bc.tsv"
+            copy_path.write_bytes(src.read_bytes())
+            bc.validation_data = copy_path
+            with self.assertRaisesRegex(ValueError, "identical file contents"):
+                run_v2_trajectory_bc(bc, **runtime)
+            bc.validation_data = None
             self.assertEqual(run_v2_trajectory_bc(bc, **runtime)["status"], "spool_prepared")
             bc.prepare_spool_only = False
             with (
@@ -2225,7 +2234,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
         self.assertEqual(_make_hash((csr, csc)), _make_hash((csr.clone(), csc.clone())))
         self.assertNotEqual(_make_hash(csr), _make_hash(torch.eye(3).mul(2).to_sparse_csr()))
 
-        # B. StreamingIQLDataset max_games closes _fp; drop_last==0 sets _rank_has_zero_games; FIFO ok before err
+        # B. max_games closes _fp, a dropped tail still owns a game, FIFO ok before err
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             rl_short = root / "short.rl.tsv"
@@ -2243,7 +2252,7 @@ class AuditFixesRegressionTests(unittest.TestCase):
                 rl_one, batch_size=8, reservoir_size=16, warmup_transitions=1, drop_last=True, max_prefetch=0
             ) as ds_drop0:
                 self.assertEqual(list(ds_drop0), [])
-                self.assertTrue(ds_drop0._rank_has_zero_games)
+                self.assertFalse(ds_drop0._rank_has_zero_games)
 
             with StreamingIQLDataset(
                 rl_short, batch_size=2, reservoir_size=16, warmup_transitions=1, max_prefetch=2

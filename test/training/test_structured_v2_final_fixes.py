@@ -5,7 +5,7 @@ from __future__ import annotations
 import ast
 import builtins
 import ctypes
-from dataclasses import is_dataclass
+from dataclasses import is_dataclass, replace
 import errno
 import gc
 import gzip
@@ -64,7 +64,7 @@ from kanachan.training.bc.streaming_v2 import (
 from kanachan.training.bc.trajectory_v2 import (
     LengthBucketBatchSampler,
     TrajectoryBCModel,
-    _compute_microgroup_denoms,
+    _bc_reference_denoms,
     collate_round_batch,
     load_trajectory_bc_checkpoint,
     save_trajectory_bc_checkpoint,
@@ -698,10 +698,7 @@ def _worker_01_ddp_production_accum(
                         grp_0 = m0[start : start + grad_accum]
                         grp_1 = m1[start : start + grad_accum]
                         grp_all = grp_0 + grp_1
-                        denoms = _compute_microgroup_denoms(grp_all, is_dist=False, world_size=1, device=dev)
-                        # Apply the same per-choice scale to full and partial windows.
-                        n_choices = sum(int((r.v2_cand_mask.sum(-1) >= 2).sum()) for r in rounds_14)
-                        denoms["policy_den"] = n_choices * 2 * world_size * grad_accum / len(rounds_14)
+                        denoms = _bc_reference_denoms(rounds_14, m_ref, 2 * world_size * grad_accum)
                         opt_ref.zero_grad(set_to_none=True)
                         for mb in grp_all:
                             m_ref(mb, denom_overrides=denoms, ddp_world_size=1)["loss"].backward()
@@ -709,9 +706,31 @@ def _worker_01_ddp_production_accum(
                             [p for p in m_ref.parameters() if p.grad is not None], 1.0
                         )
                         opt_ref.step()
+                    # policy_head.mlp.2.bias is a shift-invariant scalar softmax bias whose exact
+                    # mathematical gradient is 0; float32 rounding (~1e-8) straddles AdamW eps=1e-8.
+                    ddp_sd = {k: v for k, v in m_ddp.state_dict().items() if k != "policy_head.mlp.2.bias"}
+                    ref_sd = {k: v for k, v in m_ref.state_dict().items() if k != "policy_head.mlp.2.bias"}
                     _assert_state_close(
-                        m_ddp.state_dict(), m_ref.state_dict(), atol=1e-5, rtol=1e-5, path=f"bc_ref_{grad_accum}"
+                        ddp_sd, ref_sd, atol=1e-5, rtol=1e-5, path=f"bc_ref_{grad_accum}"
                     )
+
+        # Only one rank has a single supervised microbatch. Both ranks must
+        # make the same update and skip the other entire accumulation window.
+        sparse_rounds = [replace(r, observer_grade=int(i == 0)) for i, r in enumerate(rounds_14[:8])]
+        sparse_model = TrajectoryBCModel(
+            preset="v2_tiny", dimension=16, num_heads=2, dim_feedforward=32,
+            n_d1_layers=1, n_d2_layers=1, use_next_event_head=False, use_final_rank_head=False,
+            min_observer_grade=1, device=dev, dtype=torch.float32,
+        )
+        sparse_ddp = DistributedDataParallel(sparse_model)
+        sparse_opt = torch.optim.AdamW(adamw_parameter_groups(sparse_model, 0.01), lr=5e-4)
+        sparse_sched = torch.optim.lr_scheduler.StepLR(sparse_opt, step_size=1)
+        result = train_trajectory_bc_steps(
+            sparse_ddp, sparse_rounds, sparse_opt, device=dev, batch_size=1,
+            grad_accum_steps=2, scheduler=sparse_sched,
+        )
+        assert result["optimizer_steps"] == result["empty_windows"] == sparse_sched.last_epoch == 1
+        assert result["step"] == 2
 
         # Part B1: Joint IQL list[TensorDict] DDP with equal microbatch count + ghost (weight=0) + grad_accum=2/3 + NaN
         r0_list = [_make_rl_transition_batch(3, 10 + i, weight=1.0) for i in range(5)]

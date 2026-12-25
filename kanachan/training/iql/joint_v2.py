@@ -968,7 +968,7 @@ def _sync_iql_microgroup_pull_and_denoms(
     if not (is_dist and world_size > 1):
         den = (
             {"trans_den": trans_den, "choice_den": choice_den, "rank_den": rank_den,
-             "q_den": q_den, "kl_den": kl_den}
+             "q_den": q_den, "v_den": q_den, "kl_den": kl_den}
             if n_micro > 1
             else None
         )
@@ -997,7 +997,7 @@ def _sync_iql_microgroup_pull_and_denoms(
     micro_len_mismatch = (sum_n_sq_i * int(world_size)) != (sum_n_i * sum_n_i)
     return (
         {"trans_den": g_trans, "choice_den": g_choice, "rank_den": g_rank,
-         "q_den": g_q, "kl_den": g_kl},
+         "q_den": g_q, "v_den": g_q, "kl_den": g_kl},
         (int(round(fatal_cnt)) > 0),
         int(round(active_cnt)),
         (int(round(exhausted_cnt)) >= world_size),
@@ -1046,7 +1046,7 @@ def _metrics_from_iql_step_stats(
     kl_mean = kl_num / max(1e-8, kl_den) if kl_den > 0 else 0.0
     trans_inv = 1.0 / max(1e-8, trans_den) if trans_den > 0.0 else 0.0
     choice_inv = 1.0 / max(1e-8, choice_den) if choice_den > 0.0 else 0.0
-    loss_v = v_num * trans_inv
+    loss_v = v_num * q_inv  # V and Q share the trusted-action denominator.
     loss_q = q_num * q_inv
     loss_pi = awr_num * choice_inv + (kl_coef * kl_mean if kl_coef > 0 else 0.0)
     awr_ess_ratio = (
@@ -1148,6 +1148,8 @@ def train_joint_iql_batches(
         assert isinstance(raw, JointStructuredIQLModule)
         if verify_initial_anchor and raw.bc_anchor_backbone is None:
             raise ValueError("Initial transfer verification requires a BC anchor.")
+        if getattr(batches, "mask_overridden_skips", raw.mask_overridden_skips) != raw.mask_overridden_skips:
+            raise ValueError("IQL stream and model must agree on mask_overridden_skips.")
 
         stream_grp = getattr(batches, "grp", None)
         if stream_grp is not None:
@@ -1330,6 +1332,7 @@ def train_joint_iql_batches(
     global_interval: list[float] = []
 
     step = start_step
+    anchor_pending = bool(stats_restored.get("anchor_pending", verify_initial_anchor and step == 0))
     last_metrics: dict[str, float] = {}
     last_stats: dict[str, int] = {
         "optimizer_steps": start_optimizer_steps,
@@ -1663,7 +1666,7 @@ def train_joint_iql_batches(
             local_fatal_msg = last_fatal_msg
             local_fatal_exc: BaseException | None = None
             loss_bad = zero_b
-            first_batch_stats = step_stats = zero_stats_f64
+            step_stats = zero_stats_f64
             # All microbatches share one beta. Count successful optimizer
             # updates only and keep the counter on device across AMP skips.
             awr_beta_scale = (
@@ -1703,7 +1706,6 @@ def train_joint_iql_batches(
                                 last_forward_armed_reducer = True
                             mb_stats = out["_metric_stats"]
                             if m_idx == 0:
-                                first_batch_stats = mb_stats
                                 step_stats = mb_stats.clone()
                             else:
                                 step_stats.add_(mb_stats)
@@ -1841,14 +1843,18 @@ def train_joint_iql_batches(
                 device=device,
             )
             step_bad = loss_bad | grad_bad | fatal_any
-            if verify_initial_anchor and step == 0 and not bool(fatal_any.item()):
-                # The forward stats still describe the exact transferred policy.
-                initial, _ = _flush_metrics(first_batch_stats)
-                kl = initial["anchor_kl"]
-                if rank == 0:
-                    logging.info("initial transfer anchor_kl=%.8g", kl)
-                if not math.isfinite(kl) or abs(kl) > 1e-3:
-                    raise ValueError(f"BC transfer failed initial anchor_kl check ({kl}).")
+            if anchor_pending and (denom_overrides is None or denom_overrides["choice_den"] > 0):
+                # Check the first informative global window before its update.
+                # The first microbatch (or a whole rank) may have only forced moves.
+                if not bool(fatal_any.item()):
+                    initial, _ = _flush_metrics(step_stats)
+                    if initial["num_choice_steps"] > 0:
+                        kl = initial["anchor_kl"]
+                        if rank == 0:
+                            logging.info("initial transfer anchor_kl=%.8g", kl)
+                        if not math.isfinite(kl) or abs(kl) > 1e-3:
+                            raise ValueError(f"BC transfer failed initial anchor_kl check ({kl}).")
+                        anchor_pending = False
 
             if not can_gpu_fused_guard:
                 fatal_host, bad_host = torch.stack([fatal_any, step_bad]).cpu().tolist()
@@ -1982,7 +1988,7 @@ def train_joint_iql_batches(
                     recipe=recipe,
                     scheduler=scheduler,
                     grad_scaler=scaler,
-                    numerical_stats=last_stats,
+                    numerical_stats={**last_stats, "anchor_pending": int(anchor_pending)},
                     interval_totals=global_interval,
                     stream_state=cur_stream_state,
                     export_actor=(
@@ -2041,6 +2047,7 @@ def train_joint_iql_batches(
         "step": step,
         "last_flushed_step": last_flushed_step,
         "last_saved_ckpt_step": last_saved_ckpt_step,
+        "anchor_pending": anchor_pending,
         "optimizer_steps": last_stats["optimizer_steps"],
         "skipped_steps": last_stats["skipped_steps"],
         "nonfinite_loss_steps": last_stats["nonfinite_loss_steps"],

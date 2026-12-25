@@ -444,13 +444,21 @@ def _validate_games_completeness(
                 is_riichi = kind == "dahai" and bool(event_action & 1)
             except ValueError as exc:
                 raise ValueError(f"{r_ctx}: {exc}") from exc
-            if (not riichi_active[actor]) or (kind != "dahai"):
-                prefix_i = max_pr[:i]
+            prefix_i = max_pr[:i]
+            chosen_acts = seat_pr_actions.get((actor, prefix_i), set())
+            # A riichi player can SKIP an opponent discard at prefix_i (e.g., pass ron)
+            # before automatically tsumogiri-discarding their own draw without an own-turn row.
+            forced = (
+                riichi_active[actor]
+                and kind == "dahai"
+                and (event_action & 3) == 2
+                and (not chosen_acts or chosen_acts == {SKIP})
+            )
+            if not forced:
                 if prefix_i not in seat_prs.get(actor, ()):
                     raise ValueError(
                         f"{r_ctx}: Incomplete round (missing seat {actor} decision at progression length {i} for {kind})."
                     )
-                chosen_acts = seat_pr_actions.get((actor, prefix_i), set())
                 _check_public_action(
                     max_pr[i], max_pr[i - 1], chosen_acts,
                     dealer=ju, opening=i == 1, ctx=f"{r_ctx}, progression length {i}",
@@ -576,14 +584,14 @@ def _validate_games_completeness(
             c_init = curr_info["init_nu"]
             # Legacy C++ annotator Bug #3: on abortive draw (RecordLiuJu), onLiuju() only
             # incremented liqibang on the declaring player while outputting player_states[0],
-            # omitting non-seat-0 final riichi sticks from prev_res[5] even though c_init
+            # omitting one non-seat-0 final riichi stick from prev_res[5] even though c_init
             # starts the next round with the exact 100,000-conserved scores and riichi sticks.
             legacy_abortive_riichi_bug = (
                 prev_rs == (28,)
                 and c_init[0] == cb
                 and c_init[2:6] == prev_res[6:10]
                 and (sum(prev_res[6:10]) + 1000 * c_init[1]) == 100000
-                and prev_res[5] < c_init[1]
+                and c_init[1] - prev_res[5] == 1
             )
             if (
                 c_init[0] != cb
@@ -841,6 +849,7 @@ def _validate_and_stage_bc_lines(
                         "observer_grade": grade,
                         "override_limits": limits,
                         "round_event_len": l_r,
+                        "num_discards": int((feats["v2_events"][last_i, 1:l_r, 0] == 3).sum()),
                         "sp_t": sp_t[sub_idx],
                         "nu_t": nu_t[sub_idx],
                         "pr_t": pr_t[sub_idx],
@@ -878,6 +887,8 @@ class InMemoryRoundBCDataSource(list[RoundTrajectory]):
         reward_weights: tuple[float, float, float, float] = DEFAULT_REWARD_WEIGHTS,
         source_data_sha256: str = "",
         ordered_sample_sha256: str = "",
+        source_files: Sequence[Path] = (),
+        source_file_fingerprints: Sequence[dict[str, Any]] = (),
         allow_unlabeled: bool = False,
         allow_incomplete: bool = False,
         enable_early_shape_hint: bool = False,
@@ -886,6 +897,8 @@ class InMemoryRoundBCDataSource(list[RoundTrajectory]):
         super().__init__(rounds)
         self.reward_weights = validate_reward_weights(reward_weights)
         self.source_data_sha256 = str(source_data_sha256)
+        self.source_files = tuple(source_files)
+        self.source_file_fingerprints = tuple(source_file_fingerprints)
         self.ordered_sample_sha256 = str(ordered_sample_sha256)
         self.allow_unlabeled = bool(allow_unlabeled)
         self.allow_incomplete = bool(allow_incomplete)
@@ -929,7 +942,7 @@ def parse_bc_rounds(
 ) -> InMemoryRoundBCDataSource:
     """Read source-v3 BC TSV/TSV.GZ lines, validate isolation/completeness, and group rounds."""
     rw_valid = validate_reward_weights(reward_weights)
-    src_sha, _ = compute_source_data_fingerprint(
+    src_sha, file_fingerprints = compute_source_data_fingerprint(
         [Path(path)],
         source_format=SOURCE_V3_BC_FORMAT_VERSION,
         max_items=max_rounds,
@@ -954,6 +967,8 @@ def parse_bc_rounds(
         rounds,
         reward_weights=rw_valid,
         source_data_sha256=src_sha,
+        source_files=(Path(path).resolve(),),
+        source_file_fingerprints=file_fingerprints,
         ordered_sample_sha256=_compute_in_memory_rounds_sha256(rounds),
         allow_unlabeled=allow_unlabeled,
         allow_incomplete=allow_incomplete,
@@ -1283,6 +1298,22 @@ def _round_override_limits(r: RoundTrajectory) -> Tensor:
     return higher.short() * PON
 
 
+def _choice_weights(
+    batch: Mapping[str, Tensor], mode: str, grade_weights: Tensor | None,
+) -> Tensor:
+    """Effective per-decision policy weights on the caller's device, before batch weighting."""
+    legal = batch["candidates"] < NUM_TYPES_OF_ACTIONS
+    choice = batch["decision_mask"].bool() & (legal.sum(-1) >= 2)
+    if mode == "mask" and "overridden_skip" in batch:
+        choice &= ~batch["overridden_skip"].bool()
+    elif mode == "partial_label" and "compat_mask" in batch:
+        choice &= (legal & ~batch["compat_mask"].bool()).any(-1)
+    weights = choice.float()
+    if grade_weights is not None and "observer_grade" in batch:
+        weights *= grade_weights[batch["observer_grade"].long()][:, None]
+    return weights
+
+
 def collate_round_batch(
     rounds: Sequence[RoundTrajectory],
     *,
@@ -1553,9 +1584,18 @@ class TrajectoryBCModel(nn.Module):
         if len(weights) != 16 or not all(math.isfinite(w) and w >= 0.0 for w in weights):
             raise ValueError("grade_weights must contain 16 nonnegative finite weights.")
         self.handle_overridden_skips = handle_overridden_skips
-        self.grade_weights = tuple(0.0 if i < (min_observer_grade or 0) else w for i, w in enumerate(weights))
+        # Use the same FP32 weights for the host counts and the training loss.
+        effective = torch.tensor(
+            [0.0 if i < (min_observer_grade or 0) else w for i, w in enumerate(weights)],
+            device="cpu", dtype=torch.float32,
+        )
+        self.grade_weights = tuple(effective.tolist())
+        if not all(math.isfinite(w) for w in self.grade_weights):
+            raise ValueError("grade_weights must be finite in float32.")
+        if not any(self.grade_weights):
+            raise ValueError("grade_weights must leave at least one positive weight after min_observer_grade.")
         self.register_buffer(
-            "_grade_weights", torch.tensor(self.grade_weights, device=device, dtype=torch.float32),
+            "_grade_weights", effective.to(device=device),
             persistent=False,
         )
         self.backbone = StructuredDualDecoder(
@@ -1659,13 +1699,7 @@ class TrajectoryBCModel(nn.Module):
         with torch.autocast(device_type=encode.device.type, enabled=False):
             logits = self.policy_head(cands, encode).float()
             cand_mask = cands < NUM_TYPES_OF_ACTIONS
-            has_choice = dmask & (cand_mask.sum(dim=-1) >= 2)
-            has_f = has_choice.float() * bw
-            if "observer_grade" in batch:
-                grades = batch["observer_grade"].long()
-                has_f = has_f * self._grade_weights[grades].repeat_interleave(tmax)
-            if self.handle_overridden_skips == "mask" and "overridden_skip" in batch:
-                has_f = has_f * ~batch["overridden_skip"].bool().reshape(ntot)
+            has_f = _choice_weights(batch, self.handle_overridden_skips, self._grade_weights).reshape(ntot) * bw
 
             # Padded decision steps may have all-False cand_mask; avoid all-(-inf) log_softmax NaN on masked slots.
             safe_cand_mask = torch.where(
@@ -1717,9 +1751,15 @@ class TrajectoryBCModel(nn.Module):
                 )
 
             loss_total = policy_loss
+            informative = (has_f > 0).float()
+            nll_sum = (nll_per_step.detach() * informative).sum()
+            n_choices = informative.sum()
+            nll_mean = nll_sum / n_choices.clamp_min(1)
             metrics: dict[str, Tensor] = {
-                "loss_policy": policy_loss.detach(),
-                "num_choice_steps": local_pol_den.detach(),
+                "loss_policy": nll_mean,
+                "nll_policy": nll_mean,
+                "loss_policy_opt": policy_loss.detach(),
+                "num_choice_steps": n_choices,
                 "policy_den": local_pol_den.detach(),
             }
             bw64 = bw.detach().double()
@@ -1797,6 +1837,7 @@ class TrajectoryBCModel(nn.Module):
                 metrics["final_rank_den"] = local_fr_den.detach()
 
         metrics["loss"] = loss_total
+        metrics["loss_opt"] = loss_total.detach()
         if return_metric_stats:
             metrics["_metric_stats"] = torch.stack(
                 [
@@ -1810,6 +1851,10 @@ class TrajectoryBCModel(nn.Module):
                     local_td_den,
                     fr_num,
                     local_fr_den_stat,
+                    nll_sum.double(),
+                    n_choices.double(),
+                    policy_loss.detach().double() / world_mul,
+                    loss_total.detach().double() / world_mul,
                 ]
             )
         return metrics
@@ -2236,32 +2281,51 @@ def _expected_inactive_bc_param_ids(model: TrajectoryBCModel) -> set[int]:
     return model.static_inactive_param_ids()
 
 
-def _policy_reference(
+def _bc_reference_denoms(
     rounds: Any, model: TrajectoryBCModel, global_rounds: int,
-) -> float:
-    """One fixed policy denominator, including for a short final accumulation window."""
-    if not len(rounds):
-        return 0.0
-    mask = model.handle_overridden_skips == "mask"
+) -> dict[str, float]:
+    """Scale every head by the dataset mean for one nominal global window."""
+    mode = model.handle_overridden_skips
     if hasattr(rounds, "choices_by_grade"):
         counts = list(rounds.choices_by_grade)
-        if mask:
-            counts = [n - a for n, a in zip(counts, rounds.ambiguous_by_grade, strict=True)]
+        if mode != "none":
+            excluded = rounds.ambiguous_by_grade if mode == "mask" else rounds.all_legal_by_grade
+            counts = [n - a for n, a in zip(counts, excluded, strict=True)]
+        events, discards, rank_mass = rounds.event_count, rounds.discard_count, rounds.rank_mass
     else:
         counts = [0] * 16
+        events = discards = 0
+        rank_mass = 0.0
         for r in rounds:
-            choice = (r.candidates < NUM_TYPES_OF_ACTIONS).sum(-1) >= 2
-            if mask:
+            k = (r.candidates < NUM_TYPES_OF_ACTIONS).sum(-1)
+            choice = k >= 2
+            if mode != "none":
                 skip = r.candidates.gather(1, r.action_idx.long()[:, None]).squeeze(1) == SKIP
-                choice &= ~(skip & compatible_calls(r.candidates, _round_override_limits(r)).any(-1))
+                lower = compatible_calls(r.candidates, _round_override_limits(r)).sum(-1)
+                choice &= ~(skip & ((lower > 0) if mode == "mask" else (lower + 1 == k)))
             counts[r.observer_grade] += int(choice.sum())
+            events += r.round_event_len - 1
+            discards += int((r.round_events[1:r.round_event_len, 0] == 3).sum())
+            t = len(r.action_idx)
+            rank_mass += t / max(1, r.observer_total_steps or t)
     total = sum(c * w for c, w in zip(counts, model.grade_weights, strict=True))
-    return total * min(len(rounds), global_rounds) / len(rounds)
+    scale = min(len(rounds), global_rounds) / max(1, len(rounds))
+    return {
+        "policy_den": total * scale, "ev_den": events * scale,
+        "td_den": discards * scale, "fr_den": FINAL_RANK_T_REF * rank_mass * scale,
+    }
+
+
+def _policy_reference(rounds: Any, model: TrajectoryBCModel, global_rounds: int) -> float:
+    return _bc_reference_denoms(rounds, model, global_rounds)["policy_den"]
 
 
 def _local_bc_microgroup_denoms(
     micro_batches: Sequence[dict[str, Tensor]],
+    model: TrajectoryBCModel | None = None,
 ) -> tuple[float, float, float, float]:
+    mode = model.handle_overridden_skips if model is not None else "partial_label"
+    grades = torch.tensor(model.grade_weights, device="cpu", dtype=torch.float32) if model is not None else None
     pol_den = 0.0
     fr_den = 0.0
     ev_den = 0.0
@@ -2269,9 +2333,7 @@ def _local_bc_microgroup_denoms(
     for bcpu in micro_batches:
         bw = float(bcpu["batch_weight"].item()) if "batch_weight" in bcpu else 1.0
         dmask = bcpu["decision_mask"].bool()
-        cands = bcpu["candidates"]
-        has_choice = dmask & ((cands < NUM_TYPES_OF_ACTIONS).sum(dim=-1) >= 2)
-        pol_den += float(has_choice.sum().item()) * bw
+        pol_den += float(_choice_weights(bcpu, mode, grades).sum().item()) * bw
         if "final_rank_weight" in bcpu:
             fr_den += float((bcpu["final_rank_weight"] * dmask.float()).sum().item())
         else:
@@ -2313,6 +2375,7 @@ def _compute_microgroup_denoms(
 def _sync_bc_microgroup_pull_and_denoms(
     micro_batches: Sequence[dict[str, Tensor]],
     *,
+    model: TrajectoryBCModel | None = None,
     local_pull_fatal: bool,
     local_exhausted: bool = False,
     is_dist: bool,
@@ -2320,7 +2383,7 @@ def _sync_bc_microgroup_pull_and_denoms(
     device: torch.device,
 ) -> tuple[dict[str, float] | None, bool, int, bool, bool]:
     """Synchronize BC batch-pull exceptions, exhaustion, microgroup length parity, and denominators in one DDP collective."""
-    pol_den, fr_den, ev_den, td_den = _local_bc_microgroup_denoms(micro_batches)
+    pol_den, fr_den, ev_den, td_den = _local_bc_microgroup_denoms(micro_batches, model)
     n_micro = len(micro_batches)
     has_data = 1 if n_micro > 0 else 0
     if not (is_dist and world_size > 1):
@@ -2382,12 +2445,19 @@ def _metrics_from_bc_step_stats(
         td_den,
         fr_num,
         fr_den,
+        nll_sum,
+        n_choices,
+        policy_opt,
+        loss_opt,
     ) = (float(x) for x in stats_vals)
     loss_policy = (pol_num / max(1e-8, pol_den)) if pol_den > 0.0 else 0.0
     loss_total = loss_policy
     metrics: dict[str, float] = {
-        "loss_policy": loss_policy,
-        "num_choice_steps": pol_den,
+        "loss_policy": nll_sum / max(1.0, n_choices),
+        "nll_policy": nll_sum / max(1.0, n_choices),
+        "loss_policy_opt": policy_opt,
+        "loss_opt": loss_opt,
+        "num_choice_steps": n_choices,
         "policy_den": pol_den,
     }
     if has_next_event:
@@ -2411,6 +2481,39 @@ def _metrics_from_bc_step_stats(
     return metrics
 
 
+def _check_validation_files(training: Sequence[Path], validation: Sequence[Path]) -> None:
+    def identities(files: Sequence[Path]) -> set[tuple[int, int] | Path]:
+        result: set[tuple[int, int] | Path] = set()
+        for path in files:
+            resolved = Path(path).resolve()
+            result.add(resolved)
+            if resolved.exists():
+                stat = resolved.stat()
+                if stat.st_ino:
+                    result.add((stat.st_dev, stat.st_ino))
+        return result
+
+    if identities(training) & identities(validation):
+        raise ValueError("BC validation_data overlaps training_data (shared source file).")
+
+
+def _check_validation_overlap(training: Any, validation: Any) -> None:
+    _check_validation_files(getattr(training, "source_files", ()), getattr(validation, "source_files", ()))
+    src_sha = getattr(training, "source_data_sha256", "")
+    if src_sha and src_sha == getattr(validation, "source_data_sha256", ""):
+        raise ValueError("BC validation_data overlaps training_data (same source_data_sha256).")
+    # The aggregate digest includes max_rounds. Compare individual file
+    # contents as well, even when the two splits have different limits.
+    train_hashes = {e["sha256"] for e in getattr(training, "source_file_fingerprints", ())}
+    if any(e["sha256"] in train_hashes for e in getattr(validation, "source_file_fingerprints", ())):
+        raise ValueError("BC validation_data overlaps training_data (identical file contents).")
+    if not hasattr(training, "get_rounds") and not hasattr(validation, "get_rounds"):
+        train_ids = {id(r) for r in training}
+        train_uuids = {r.uuid.strip() for r in training if r.uuid.strip()}
+        if any(id(r) in train_ids or r.uuid.strip() in train_uuids for r in validation):
+            raise ValueError("BC validation_data overlaps training_data (shared round or game UUID).")
+
+
 def train_trajectory_bc_steps(
     model: TrajectoryBCModel,
     rounds: Sequence[RoundTrajectory] | Any,
@@ -2429,6 +2532,7 @@ def train_trajectory_bc_steps(
     ckpt_dir: Path | None = None,
     checkpoint_every: int = 0,
     validation_rounds: Any | None = None,
+    allow_overlapping_validation: bool = False,
     validation_interval: int = 0,
     resume_from: Path | None = None,
     data_sha256: str = "",
@@ -2482,6 +2586,8 @@ def train_trajectory_bc_steps(
     def _validate_local(recipe: dict[str, Any] | None) -> tuple[dict[str, Any], tuple[Any, ...]]:
         if validation_interval < 0:
             raise ValueError("validation_interval must be non-negative.")
+        if validation_rounds is not None and not allow_overlapping_validation:
+            _check_validation_overlap(rounds, validation_rounds)
         if grad_accum_steps < 1:
             raise ValueError("grad_accum_steps must be >= 1.")
         if max_nonfinite_steps is not None and int(max_nonfinite_steps) < 0:
@@ -2666,10 +2772,17 @@ def train_trajectory_bc_steps(
                     is_ddp=is_dist, phase="bc_create_memory_sampler",
                 )
 
-        policy_reference = ddp_sync_local_call(
-            lambda: _policy_reference(rounds, raw, sampler.batch_size * world_size * grad_accum_steps),
+        denom_overrides = ddp_sync_local_call(
+            lambda: _bc_reference_denoms(rounds, raw, sampler.batch_size * world_size * grad_accum_steps),
             is_ddp=is_dist, phase="bc_policy_reference",
         )
+        if denom_overrides["policy_den"] <= 0.0:
+            raise ValueError(
+                "BC has zero effective policy supervision. Check grade_weights, min_observer_grade, "
+                "overridden skips and the number of non-forced choices."
+            )
+        has_next_event = raw.next_event_head is not None and raw.next_event_weight > 0.0
+        has_final_rank = raw.state_head is not None and raw.final_rank_weight > 0.0
 
         def _validation_batches() -> Iterator[dict[str, Tensor]]:
             # Disjoint rank shards, with a single collective after local evaluation.
@@ -2786,7 +2899,8 @@ def train_trajectory_bc_steps(
         last_step_stats: Tensor | None = None
         last_flushed_step: int = start_step
         last_saved_ckpt_step: int | None = None
-        zero_stats_f64 = torch.zeros((10,), device=device, dtype=torch.float64)
+        zero_stats_f64 = torch.zeros((14,), device=device, dtype=torch.float64)
+        empty_windows = int(stats_restored.get("empty_windows", 0))
         last_fatal_msg = ""
         last_fatal_exc: BaseException | None = None
 
@@ -2829,6 +2943,7 @@ def train_trajectory_bc_steps(
                 raise RuntimeError(msg)
             stats = {
                 "optimizer_steps": int(round(header_vals[0])),
+                "empty_windows": empty_windows,
                 "skipped_steps": int(round(header_vals[1])),
                 "nonfinite_loss_steps": int(round(header_vals[2])),
                 "nonfinite_grad_steps": int(round(header_vals[3])),
@@ -2853,9 +2968,9 @@ def train_trajectory_bc_steps(
                 )
             metrics_f = _metrics_from_bc_step_stats(
                 agg_vals,
-                has_next_event=(raw.next_event_head is not None and raw.next_event_weight > 0.0),
+                has_next_event=has_next_event,
                 next_event_weight=raw.next_event_weight,
-                has_final_rank=(raw.state_head is not None and raw.final_rank_weight > 0.0),
+                has_final_rank=has_final_rank,
                 final_rank_weight=raw.final_rank_weight,
             )
             return metrics_f, stats
@@ -2890,15 +3005,82 @@ def train_trajectory_bc_steps(
                         exc,
                     )
             logging.info(
-                "%s step=%d loss=%.6f loss_policy=%.6f opt_steps=%d skipped=%d lr=%.3e",
+                "%s step=%d loss_opt=%.6f loss_policy_opt=%.6f nll_policy=%.6f policy_den=%.6g "
+                "opt_steps=%d empty_windows=%d skipped=%d lr=%.3e",
                 log_prefix,
                 int(cur_step),
-                float(metrics_f.get("loss", 0.0)),
-                float(metrics_f.get("loss_policy", 0.0)),
+                metrics_f["loss_opt"],
+                metrics_f["loss_policy_opt"],
+                metrics_f["nll_policy"],
+                metrics_f["policy_den"],
                 int(stats_d.get("optimizer_steps", 0)),
+                stats_d["empty_windows"],
                 int(stats_d.get("skipped_steps", 0)),
                 lr,
             )
+
+        def _finish_window(step_stats: Tensor, all_exhausted: bool) -> None:
+            """Keep telemetry, validation and snapshots on the data cursor, including empty windows."""
+            nonlocal step, last_step_stats, last_metrics, last_stats, last_flushed_step, last_saved_ckpt_step
+            step += 1
+            last_step_stats = step_stats
+            at_end = (max_steps is not None and step >= max_steps) or (
+                max_steps is None
+                and (
+                    all_exhausted
+                    if (is_dist and world_size > 1)
+                    else sampler.cursor >= len(sampler)
+                )
+            )
+            need_ckpt = (
+                ckpt_dir is not None and checkpoint_every > 0 and step % checkpoint_every == 0
+            )
+            need_validation = (
+                validation_rounds is not None and validation_interval > 0
+                and step % validation_interval == 0
+            )
+            need_sync = (
+                device.type == "cpu"
+                or need_validation
+                or at_end
+                or need_ckpt
+                or (check_finite_interval > 0 and step % check_finite_interval == 0)
+                or (log_interval > 0 and step % log_interval == 0)
+            )
+            if need_sync:
+                last_metrics, last_stats = _flush_metrics(step_stats)
+                last_flushed_step = step
+                _emit_step_telemetry(last_metrics, last_stats, step)
+            # The scheduled flush already copied the nonfinite streak to the host.
+            if need_validation and last_stats["consecutive_nonfinite_steps"] == 0:
+                _validate_and_save_best(step)
+            if need_ckpt:
+                assert ckpt_dir is not None
+                if aug_gen is not None:
+                    sync_seed = bc_aug_seed_for_cursor(
+                        int(aug_seed),
+                        int(rank),
+                        int(sampler.epoch),
+                        int(sampler.cursor),
+                    )
+                    aug_gen.manual_seed(sync_seed)
+                save_trajectory_bc_checkpoint(
+                    ckpt_dir,
+                    raw,
+                    optimizer,
+                    sampler=sampler,
+                    step=step,
+                    recipe=recipe,
+                    scheduler=scheduler,
+                    grad_scaler=scaler,
+                    aug_generator=aug_gen,
+                    numerical_stats=last_stats,
+                    export_actor=(
+                        not require_optimizer_progress
+                        or last_stats["optimizer_steps"] > 0
+                    ),
+                )
+                last_saved_ckpt_step = step
 
         use_batched_fetch = hasattr(rounds, "get_rounds")
         has_bn_buffers = any(isinstance(m, nn.modules.batchnorm._BatchNorm) for m in raw.modules())
@@ -2977,19 +3159,18 @@ def train_trajectory_bc_steps(
                         if not micro_group:
                             break
                         all_exhausted = bool(max_steps is None and sampler.cursor >= len(sampler))
-                        denom_overrides = _compute_microgroup_denoms(
-                            micro_group, is_dist=False, world_size=1, device=device
-                        )
+                        pol, fr, ev, td = _local_bc_microgroup_denoms(micro_group, raw)
                     else:
                         local_exhausted = bool(max_steps is None and sampler.cursor >= len(sampler))
                         (
-                            denom_overrides,
+                            window_counts,
                             any_pull_fatal,
                             active_ranks,
                             all_exhausted,
                             micro_len_mismatch,
                         ) = _sync_bc_microgroup_pull_and_denoms(
                             micro_group,
+                            model=raw,
                             local_pull_fatal=(step_pull_exc is not None),
                             local_exhausted=local_exhausted,
                             is_dist=True,
@@ -3011,11 +3192,20 @@ def train_trajectory_bc_steps(
                             )
                             break
 
-                    if denom_overrides is None:
-                        _, fr, ev, td = _local_bc_microgroup_denoms(micro_group)
-                        denom_overrides = {"fr_den": fr, "ev_den": ev, "td_den": td}
-                    denom_overrides["policy_den"] = policy_reference
+                        assert window_counts is not None
+                        pol, fr = window_counts["policy_den"], window_counts["fr_den"]
+                        ev, td = window_counts["ev_den"], window_counts["td_den"]
+
+                    # These are CPU counts from the pull collective. Keep the
+                    # sampler/checkpoint clock independent of successful updates.
+                    empty_window = not (
+                        pol > 0 or (has_final_rank and fr > 0) or (has_next_event and (ev > 0 or td > 0))
+                    )
                     optimizer.zero_grad(set_to_none=True)
+                    if empty_window:
+                        empty_windows += 1
+                        _finish_window(zero_stats_f64, all_exhausted)
+                        continue
 
                     local_fatal = False
                     skipped_forward = bool(last_fatal_msg)
@@ -3258,8 +3448,6 @@ def train_trajectory_bc_steps(
 
                     optimizer.zero_grad(set_to_none=True)
 
-                    step += 1
-                    last_step_stats = step_stats
                     step_bad_i = count_bad.to(dtype=torch.int64)
                     skipped_steps_t.add_(step_bad_i)
                     optimizer_steps_t.add_(1 - step_bad_i)
@@ -3272,62 +3460,7 @@ def train_trajectory_bc_steps(
                         torch.maximum(peak_consecutive_bad_t, consecutive_bad_t)
                     )
 
-                    at_end = (max_steps is not None and step >= max_steps) or (
-                        max_steps is None
-                        and (
-                            all_exhausted
-                            if (is_dist and world_size > 1)
-                            else sampler.cursor >= len(sampler)
-                        )
-                    )
-                    need_ckpt = (
-                        ckpt_dir is not None and checkpoint_every > 0 and step % checkpoint_every == 0
-                    )
-                    need_validation = (
-                        validation_rounds is not None and validation_interval > 0
-                        and step % validation_interval == 0
-                    )
-                    need_sync = (
-                        device.type == "cpu"
-                        or need_validation
-                        or at_end
-                        or need_ckpt
-                        or (check_finite_interval > 0 and step % check_finite_interval == 0)
-                        or (log_interval > 0 and step % log_interval == 0)
-                    )
-                    if need_sync:
-                        last_metrics, last_stats = _flush_metrics(step_stats)
-                        last_flushed_step = step
-                        _emit_step_telemetry(last_metrics, last_stats, step)
-                    if need_validation and not bool(count_bad.item()):
-                        _validate_and_save_best(step)
-                    if need_ckpt:
-                        assert ckpt_dir is not None
-                        if aug_gen is not None:
-                            sync_seed = bc_aug_seed_for_cursor(
-                                int(aug_seed),
-                                int(rank),
-                                int(sampler.epoch),
-                                int(sampler.cursor),
-                            )
-                            aug_gen.manual_seed(sync_seed)
-                        save_trajectory_bc_checkpoint(
-                            ckpt_dir,
-                            raw,
-                            optimizer,
-                            sampler=sampler,
-                            step=step,
-                            recipe=recipe,
-                            scheduler=scheduler,
-                            grad_scaler=scaler,
-                            aug_generator=aug_gen,
-                            numerical_stats=last_stats,
-                            export_actor=(
-                                not require_optimizer_progress
-                                or last_stats["optimizer_steps"] > 0
-                            ),
-                        )
-                        last_saved_ckpt_step = step
+                    _finish_window(step_stats, all_exhausted)
             except BaseException as exc:  # noqa: BLE001
                 epoch_body_exc = exc
             finally:
@@ -3379,6 +3512,7 @@ def train_trajectory_bc_steps(
             "last_saved_ckpt_step": last_saved_ckpt_step,
             "best_validation_nll": raw.best_validation_nll,
             "optimizer_steps": last_stats["optimizer_steps"],
+            "empty_windows": empty_windows,
             "skipped_steps": last_stats["skipped_steps"],
             "nonfinite_loss_steps": last_stats["nonfinite_loss_steps"],
             "nonfinite_grad_steps": last_stats["nonfinite_grad_steps"],

@@ -17,7 +17,8 @@ from kanachan.training.bc.streaming_v2 import (
 )
 from kanachan.training.bc.trajectory_v2 import (
     LengthBucketBatchSampler, RoundTrajectory, TrajectoryBCModel, _check_public_action,
-    _policy_reference, collate_round_batch, evaluate_9_action_families, parse_bc_rounds,
+    _bc_reference_denoms, _policy_reference, _validate_games_completeness,
+    collate_round_batch, evaluate_9_action_families, parse_bc_rounds,
     train_trajectory_bc_steps,
 )
 from kanachan.training.core.config.optimizer import build_scheduler
@@ -45,10 +46,11 @@ def _round(n=1, ids=(0, 4), grade=0, limit=0):
 
 
 def _model(**kwargs):
+    options = {"use_next_event_head": False, "final_rank_weight": 0.0, **kwargs}
     model = TrajectoryBCModel(
         preset="v2_tiny", dimension=16, num_heads=2, dim_feedforward=32,
-        n_d1_layers=1, n_d2_layers=1, head_type="factorized", use_next_event_head=False,
-        final_rank_weight=0.0, device=CPU, dtype=torch.float32, **kwargs,
+        n_d1_layers=1, n_d2_layers=1, head_type="factorized",
+        device=CPU, dtype=torch.float32, **options,
     )
     with torch.no_grad():
         for p in model.policy_head.parameters():
@@ -70,7 +72,7 @@ class TestBCSignals(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             result = train_trajectory_bc_steps(
                 model, rounds, torch.optim.SGD((p for p in model.parameters() if p.requires_grad), lr=1e-4),
-                batch_size=1, device=CPU, validation_rounds=rounds,
+                batch_size=1, device=CPU, validation_rounds=rounds, allow_overlapping_validation=True,
                 validation_interval=1, ckpt_dir=Path(tmp), checkpoint_every=1,
             )
             self.assertEqual(denoms, [2.5, 2.5])
@@ -81,6 +83,101 @@ class TestBCSignals(unittest.TestCase):
             checkpoint = torch.load(Path(tmp) / "traj-bc-2.pt", weights_only=True)
             self.assertEqual(checkpoint["best_validation_nll"], result["best_validation_nll"])
             self.assertIn("validation_sha256", checkpoint["recipe"]["training_config"])
+
+    def test_empty_supervision_rejected_and_empty_windows_do_not_update(self):
+        with self.assertRaisesRegex(ValueError, "grade_weights"):
+            _model(grade_weights=[0.0] * 16)
+        model = _model(min_observer_grade=3)
+        opt = torch.optim.AdamW((p for p in model.parameters() if p.requires_grad), lr=0.01)
+        scheduler = torch.optim.lr_scheduler.StepLR(opt, step_size=1)
+        epoch = scheduler.last_epoch
+        empty = [_round(), _round(ids=(221, 222), grade=3, limit=312), _round(ids=(4,), grade=3)]
+        self.assertEqual(_policy_reference(empty, model, 3), 0)
+        self.assertEqual(model(collate_round_batch(empty))["policy_den"].item(), 0)
+        with self.assertRaisesRegex(ValueError, "zero effective policy"):
+            train_trajectory_bc_steps(model, empty, opt, batch_size=1, device=CPU)
+        self.assertFalse(opt.state)
+
+        rounds = [_round(grade=3), *empty]
+        result = train_trajectory_bc_steps(
+            model, rounds, opt, scheduler=scheduler, batch_size=1, grad_accum_steps=2, device=CPU,
+        )
+        self.assertEqual(result["step"], 2)
+        self.assertEqual(result["empty_windows"], 1)
+        self.assertEqual(result["optimizer_steps"], 1)
+        self.assertEqual(result["skipped_steps"], 0)
+        self.assertEqual(scheduler.last_epoch, epoch + 1)
+        self.assertEqual({int(state["step"]) for state in opt.state.values()}, {1})
+        self.assertTrue(all(p.grad is None for p in model.parameters()))
+
+    def test_fixed_aux_references_and_scaled_objective(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "game.bc.tsv"
+            path.write_text("".join(_make_complete_tonpuusen_bc_lines("game")), encoding="utf-8")
+            rounds = parse_bc_rounds(path, max_rounds=5)
+            model = _model(use_next_event_head=True, next_event_weight=0.25,
+                           use_final_rank_head=True, final_rank_weight=0.1)
+            ref = _bc_reference_denoms(rounds, model, 2)
+            self.assertEqual(ref, {"policy_den": 2, "ev_den": 0.8, "td_den": 0.8, "fr_den": 10})
+            for _ in range(2):
+                with SpoolingRoundBCDataSource(path, max_rounds=5, cache_dir=Path(tmp) / "cache") as ds:
+                    self.assertEqual(_bc_reference_denoms(ds, model, 2), ref)
+            seen = []
+            model.register_forward_hook(
+                lambda m, args, kwargs, out: seen.append((dict(kwargs["denom_overrides"]), out["loss"].item())),
+                with_kwargs=True,
+            )
+            opt = torch.optim.SGD((p for p in model.parameters() if p.requires_grad), lr=0)
+            result = train_trajectory_bc_steps(model, rounds, opt, batch_size=1, grad_accum_steps=2, device=CPU)
+            self.assertEqual([d for d, _ in seen], [ref] * 5)
+            metrics = result["metrics"]
+            self.assertAlmostEqual(metrics["loss_opt"], seen[-1][1])
+            self.assertAlmostEqual(metrics["loss_policy_opt"], metrics["nll_policy"] / 2)
+            self.assertEqual(metrics["policy_den"], 1)
+            self.assertEqual(metrics["num_choice_steps"], 1)
+
+    def test_aux_only_windows_and_unweighted_nll(self):
+        for event, rank in ((True, False), (False, True)):
+            model = _model(use_next_event_head=event, use_final_rank_head=rank,
+                           final_rank_weight=float(rank), min_observer_grade=1)
+            rounds = [_round(grade=1), _round(grade=0)]
+            for r in rounds:
+                r.final_rank = torch.zeros(1, dtype=torch.long)
+            rounds[1].round_events = rounds[1].round_events.repeat(2, 1)
+            rounds[1].round_events[1, 0] = 3
+            rounds[1].round_event_len = 2
+            opt = torch.optim.SGD((p for p in model.parameters() if p.requires_grad), lr=0)
+            result = train_trajectory_bc_steps(model, rounds, opt, batch_size=1, device=CPU)
+            self.assertEqual(result["optimizer_steps"], 2)
+
+        model = _model(grade_weights=[1.0, 3.0] + [1.0] * 14)
+        rounds = [_round(), _round(grade=1, ids=(0, 4, 8, 12))]
+        opt = torch.optim.SGD((p for p in model.parameters() if p.requires_grad), lr=0)
+        metrics = train_trajectory_bc_steps(model, rounds, opt, batch_size=2, device=CPU)["metrics"]
+        self.assertAlmostEqual(metrics["loss_policy"], 1.5 * math.log(2), places=6)
+        self.assertAlmostEqual(metrics["loss_policy_opt"], 1.75 * math.log(2), places=6)
+        self.assertEqual(metrics["policy_den"], 4)
+        self.assertEqual(metrics["num_choice_steps"], 2)
+
+    def test_reject_validation_overlap(self):
+        model = _model()
+        opt = torch.optim.SGD((p for p in model.parameters() if p.requires_grad), lr=0)
+
+        def check(train, val, message):
+            with self.assertRaisesRegex(ValueError, message):
+                train_trajectory_bc_steps(model, train, opt, validation_rounds=val, device=CPU)
+
+        train, val = _round(), _round()
+        train.uuid = val.uuid = "shared"
+        check([train], [val], "game UUID")
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = [Path(tmp) / f"{i}.bc.tsv" for i in range(3)]
+            for p, uid in zip(paths, ("a", "b", "a"), strict=True):
+                p.write_text("".join(_make_complete_tonpuusen_bc_lines(uid)), encoding="utf-8")
+            with SpoolingRoundBCDataSource(paths[:2]) as data:
+                check(data, parse_bc_rounds(paths[1]), "shared source file")
+                check(data, parse_bc_rounds(paths[2], max_rounds=2), "identical file contents")
+            check(parse_bc_rounds(paths[0]), parse_bc_rounds(paths[2]), "source_data_sha256")
 
     def test_random_tail_and_ddp_resume_disk_and_memory(self):
         lengths = list(range(10, 21))
@@ -189,6 +286,8 @@ class TestBCSignals(unittest.TestCase):
                 with SpoolingRoundBCDataSource(path, cache_dir=Path(tmp) / "cache") as ds:
                     self.assertEqual(ds.choices_by_grade[8], 1)
                     self.assertEqual(ds.ambiguous_by_grade[8], 1)
+                    self.assertEqual(ds.all_legal_by_grade[8], 1)
+                    self.assertEqual(_policy_reference(ds, _model(min_observer_grade=8), 4), 0.0)
                     self.assertEqual(_policy_reference(ds, mask, 4), 0.0)
                     self.assertTrue(collate_round_batch(ds.get_rounds([2]))["overridden_skip"].item())
             for index, field, new in ((0, 5, "1"), (1, 4, "221,544")):
@@ -274,6 +373,30 @@ class TestBCSignals(unittest.TestCase):
                 if mode == "cosine" and step >= 5:
                     self.assertEqual(sched.get_last_lr(), [0.05, 0.0125])
 
+    def test_post_riichi_recorded_discard_is_verified(self):
+        # Dealer declares riichi on 5m, then automatically discards a drawn 5m.
+        history = (0, 26, 27)
+        scores = (-1000, 51000, 25000, 25000)
+        actions = {(0, (0,)): {21}, (1, history): {219}}
+        info = dict(all_prs=[history], seat_prs={0: {(0,)}, 1: {history}}, seat_pr_actions=actions,
+                    rs_raw=(1,), results=(0, 0, 0, 0, 0, 0, *scores, *scores),
+                    init_nu=(0, 0, 25000, 25000, 25000, 25000))
+
+        def validate():
+            _validate_games_completeness({"g": (2, 5)}, {("g", 0, 0, 0): info})
+
+        validate()
+        info["seat_prs"][0].add(history[:2])
+        # Skipping an opponent discard (SKIP=221) before auto-tsumogiri is also valid.
+        actions[0, history[:2]] = {221}
+        validate()
+        actions[0, history[:2]] = {22}
+        validate()
+        for wrong in (20, 148, 219):
+            actions[0, history[:2]] = {wrong}
+            with self.assertRaisesRegex(ValueError, "expected exact action"):
+                validate()
+
     def test_legacy_abortive_draw_missing_riichi_stick_recovery(self):
         from kanachan.training.grp import _try_reconstruct_round_start_numeric_ints
 
@@ -283,6 +406,24 @@ class TestBCSignals(unittest.TestCase):
             0, [0, 0, -1000, 0, 1, 0, 19200, 42400, 21400, 16000, 19200, 42400, 21400, 16000]
         )
         self.assertEqual(rec, [0, 0, 19200, 42400, 22400, 16000])
+        self.assertIsNone(_try_reconstruct_round_start_numeric_ints(
+            0, [0, -1000, -1000, 0, 1, 0, 25000, 24000, 24000, 25000],
+        ))
+        final = (-1000, 51000, 25000, 25000)
+        for missing in (1, 2):
+            post = (25000, 24000, 26000 - 1000 * missing, 25000)
+            base = dict(all_prs=[(0,)], seat_prs={0: {(0,)}}, seat_pr_actions={(0, (0,)): {219}})
+            rounds = {
+                ("g", 0, 0, 0): dict(base, rs_raw=(28,), init_nu=(0, 0, 25000, 25000, 25000, 25000),
+                                     results=(0, -1000, post[2] - 25000, 0, 1, 0, *post, *final)),
+                ("g", 0, 0, 1): dict(base, rs_raw=(0,), init_nu=(1, missing, *post),
+                                     results=(0, 0, 0, 0, 0, 0, *final, *final)),
+            }
+            if missing == 1:
+                _validate_games_completeness({"g": (2, 5)}, rounds)
+            else:
+                with self.assertRaisesRegex(ValueError, "carryover mismatch"):
+                    _validate_games_completeness({"g": (2, 5)}, rounds)
         # Genuine non-riichi score corruption must still be rejected.
         self.assertIsNone(
             _try_reconstruct_round_start_numeric_ints(

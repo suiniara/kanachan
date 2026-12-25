@@ -81,6 +81,8 @@ def run_v2_trajectory_bc(
     from kanachan.training.bc.streaming_v2 import SpoolingRoundBCDataSource
     from kanachan.training.bc.trajectory_v2 import (
         TrajectoryBCModel,
+        _check_validation_files,
+        _check_validation_overlap,
         _expected_inactive_bc_param_ids,
         save_trajectory_bc_checkpoint,
         train_trajectory_bc_steps,
@@ -141,6 +143,19 @@ def run_v2_trajectory_bc(
     prepare_spool_only = bool(getattr(config, "prepare_spool_only", False))
     validation_data = getattr(config, "validation_data", None)
     validation_interval = int(getattr(config, "validation_interval", 0))
+    allow_overlap = bool(getattr(config, "allow_overlapping_validation", False))
+    if validation_data is not None and not allow_overlap:
+        from kanachan.training.core.dataset_fingerprint import resolve_dataset_source_files, sha256_file_bytes
+
+        training_files, _ = resolve_dataset_source_files(config.training_data, kind="bc", split="train")
+        validation_files, _ = resolve_dataset_source_files(validation_data, kind="bc", split="validation")
+        _check_validation_files(training_files, validation_files)
+        if prepare_spool_only or validation_interval == 0:
+            # No validation spool will be built to supply per-file digests.
+            sizes = {p.stat().st_size for p in training_files} & {p.stat().st_size for p in validation_files}
+            hashes = {sha256_file_bytes(p) for p in training_files if p.stat().st_size in sizes}
+            if any(sha256_file_bytes(p) in hashes for p in validation_files if p.stat().st_size in sizes):
+                raise ValueError("BC validation_data overlaps training_data (identical file contents).")
     validation_max_rounds = int(getattr(config, "validation_max_rounds", 2048))
     if validation_interval < 0 or validation_max_rounds < 1:
         raise ValueError("validation_interval must be nonnegative and validation_max_rounds positive.")
@@ -298,6 +313,11 @@ def run_v2_trajectory_bc(
                 verify_source_per_rank=verify_source_per_rank,
                 spool_workers=max(1, int(getattr(config, "num_workers", None) or 1)),
             )
+            if not allow_overlap:
+                ddp_sync_local_call(
+                    lambda: _check_validation_overlap(data_source, validation_source),
+                    is_ddp=(world_size >= 2), phase="bc_check_validation_overlap",
+                )
         sampler = data_source.create_sampler(
             batch_size=int(config.batch_size),
             seed=int(config.sampler_seed),
@@ -463,6 +483,7 @@ def run_v2_trajectory_bc(
                 ckpt_dir=ckpt_dir,
                 checkpoint_every=int(config.snapshot_interval),
                 validation_rounds=validation_source,
+                allow_overlapping_validation=allow_overlap,
                 validation_interval=validation_interval,
                 resume_from=config.resume_from,
                 data_sha256=data_source.data_sha256,
@@ -528,6 +549,7 @@ def run_v2_trajectory_bc(
                 aug_generator=final_aug_gen,
                 numerical_stats={
                     "optimizer_steps": int(result["optimizer_steps"]),
+                    "empty_windows": int(result.get("empty_windows", 0)),
                     "skipped_steps": int(result["skipped_steps"]),
                     "nonfinite_loss_steps": int(result["nonfinite_loss_steps"]),
                     "nonfinite_grad_steps": int(result["nonfinite_grad_steps"]),

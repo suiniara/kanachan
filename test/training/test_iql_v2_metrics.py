@@ -130,12 +130,19 @@ def _check_quantile_metrics(rank=None):
         # Mask all of rank 0's choices, retaining its forced transition for Q and V.
         batch["overridden_skip"] = torch.tensor([True, False, False, False])
         model = _model(keep_bc_anchor=True, kl_coef=0.0)
+        # Regression target 1 on the forced row, 2 on the two weighted
+        # choices. Only the unmasked choice (weight 2) contributes to V.
+        for head in (model.q1_target_head, model.q2_target_head):
+            head.register_forward_hook(
+                lambda m, args, out: torch.ones_like(out) + (args[0][:, 1:2] == 4).float()
+            )
         wrapped = DistributedDataParallel(model) if rank is not None else None
         with torch.no_grad():
             expected = {k: v.item() for k, v in model(batch).items()}
         local = batch if rank is None else batch[rank * 2 : rank * 2 + 2]
         actual = _train(model, local, ddp_wrapped=wrapped)["metrics"]
         torch.testing.assert_close(actual, expected, atol=1e-6, rtol=1e-6)
+        torch.testing.assert_close(actual["loss_v"], model.expectile * (1 + 2 * 4) / 3, atol=1e-6, rtol=1e-6)
 
 
 def _ddp_worker(rank, store):
@@ -172,7 +179,7 @@ class TestJointIqlMetrics(unittest.TestCase):
             )
 
         self.assertEqual(
-            denoms(), {"trans_den": 4, "choice_den": 3, "rank_den": 1.5, "q_den": 4, "kl_den": 3}
+            denoms(), {"trans_den": 4, "choice_den": 3, "rank_den": 1.5, "q_den": 4, "v_den": 4, "kl_den": 3}
         )
 
         del batch["next", "final_rank_weight"]

@@ -64,10 +64,39 @@ class TestStreamingShuffle(unittest.TestCase):
                         self.assertLessEqual(ds._reservoir.cap, capacity)
                         self.assertEqual(ds._reservoir.length, 0)
                         self.assertEqual(ds.pass_target_batches, len(batches))
-                        # A rank with no complete batch skips rescanning on subsequent passes.
+                        # A dropped tail still represents an owned game on this pass.
                         rows = len(self.expected)
-                        self.assertEqual(ds.pass_transitions_seen, rows if p == 0 or sizes else 0)
-                        self.assertEqual(ds._reservoir.total_seen, (p + 1 if sizes else 1) * rows)
+                        self.assertEqual(ds.pass_transitions_seen, rows)
+                        self.assertEqual(ds._reservoir.total_seen, (p + 1) * rows)
+
+    def test_multifile_dropped_pass_can_own_a_full_batch_next_pass(self):
+        # Use the real seeded file order and put the short game first in pass 0.
+        paths = [self.source.with_name(f"{i}.rl.tsv") for i in range(6)]
+        for i, p in enumerate(paths):
+            p.write_text("".join(_make_rl_game_lines(seat=0, n_transitions=4, uuid=f"u{i}")), encoding="utf-8")
+        opts = dict(seed=123, max_games=1, batch_size=4, drop_last=True, reservoir_size=5, max_prefetch=0)
+        with StreamingIQLDataset(paths, **opts) as probe:
+            short = probe._file_order[0]
+            for _ in range(16):
+                probe.reset_pass()
+                if probe._file_order[0] != short:
+                    break
+            self.assertNotEqual(probe._file_order[0], short)
+            target_pass = probe.pass_index
+        paths[short].write_text("".join(_make_rl_game_lines(
+            seat=0, n_transitions=2, uuid=f"u{short}",
+        )), encoding="utf-8")
+        for mode in ("shuffle", "reservoir"):
+            with StreamingIQLDataset(paths, sampling_mode=mode, **opts) as ds:
+                for _ in range(target_pass):
+                    self.assertEqual(list(ds), [])
+                    self.assertEqual(ds.pass_target_batches, 0)
+                    self.assertFalse(ds._rank_has_zero_games)
+                    ds.reset_pass()
+                    self.assertFalse(ds._eof)
+                    self.assertIsNone(ds.pass_target_batches)
+                self.assertEqual([len(b) for b in ds], [4])
+                self.assertEqual(ds.pass_transitions_seen, 4)
 
     def test_exact_pop_replace_order_and_new_pass_rng(self):
         rng = torch.Generator()

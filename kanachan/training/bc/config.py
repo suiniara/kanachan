@@ -40,6 +40,7 @@ class Config:
     min_observer_grade: int | None = None
     grade_weights: list[float] | None = None
     validation_data: Path | None = None
+    allow_overlapping_validation: bool = False
     validation_interval: int = 0
     validation_max_rounds: int = 2048
     suit_augmentation: bool = False

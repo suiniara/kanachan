@@ -273,6 +273,8 @@ class TestStructuredV2Phase1A(unittest.TestCase):
         self.assertEqual(tf[10, off2 + 0], 1.0)  # earlier landed 2p IS in seat2 river
         # Same check with PON non-reset of same-turn genbutsu for seat2 before seat3 kakan pending!
         prog_kakan = _pad_prog([
+            _dahai(0, 15),
+            _pon(1, 2, PON_ENCODE_MAP[(10, 15, 15)]),
             _dahai(2, 12),                  # seat2 discards 2p -> seat2 last discard step=1
             _dahai(3, 13),                  # seat3 discards 3p -> landed
             _pon(0, 2, c_pon),              # self PON -> does NOT reset seat2 same-turn!
@@ -290,6 +292,18 @@ class TestStructuredV2Phase1A(unittest.TestCase):
         self.assertEqual(tf_k[11, off2 + 10], 1.0)  # 3p in seat2 +10
         self.assertEqual(tf_k[19, off2 + 10], 1.0)  # 2s after pon STILL in seat2 +10
         self.assertEqual(tf_k[13, off2 + 10], 0.0)  # pending kakan 5p EXCLUDED from +10!
+
+    def test_kakan_without_matching_pon_rejected(self):
+        sp = _make_sparse(closed37={1: 3, 2: 3, 3: 3, 11: 3, 31: 1})
+        for prior in ([], [_dahai(0, 26), _pon(1, 2, PON_ENCODE_MAP[(26, 26, 26)])]):
+            inputs = [torch.tensor([row], dtype=torch.int32) for row in (
+                sp, [0, 0, 25000, 25000, 25000, 25000],
+                _pad_prog([*prior, _kakan(1, 15)]), _pad_cands([221]),
+            )]
+            with self.assertRaisesRegex(ValueError, "matching pon"):
+                derive_structured_v2_batch(*inputs)
+            with self.assertRaisesRegex(ValueError, "matching pon"):
+                derive_structured_v2_batch_py(*(x.numpy() for x in inputs))
 
     # Test #3: Riichi boundaries (called declare tile, pending riichi declare, dealer first moqie=0)
     def test_3_riichi_declaration_and_dealer_moqie_boundaries(self):

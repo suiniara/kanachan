@@ -616,8 +616,10 @@ class TestPreUpdateNumericalSafety(unittest.TestCase):
             )
             self.assertEqual(res2["optimizer_steps"], 4)
             self.assertEqual(res2["skipped_steps"], 1)
+            # CUDA torch.gather backward uses non-deterministic atomicAdd (1 float32 ULP ~1.5e-8).
+            tol = 1e-6 if dev.type == "cuda" else 0.0
             for k, v in mod1.state_dict().items():
-                torch.testing.assert_close(v, mod2.state_dict()[k], atol=0.0, rtol=0.0)
+                torch.testing.assert_close(v, mod2.state_dict()[k], atol=tol, rtol=tol)
 
             # max_nonfinite_steps raises AFTER preserving parameter & moment integrity
             mod3, opt3, rec3 = self._build_iql(dev, seed=607)
@@ -2046,8 +2048,10 @@ class TestGradScalerHardening(unittest.TestCase):
                 mod2, batches[3:5], opt2, recipe=rec1, device=dev, amp_dtype=torch.float16, scheduler=sc2, grad_scaler=gs2
             )
             self.assertEqual(gs2.state_dict(), gs1.state_dict())
+            # CUDA torch.gather backward uses non-deterministic atomicAdd (1 float32 ULP ~1.5e-8).
+            tol = 1e-6 if dev.type == "cuda" else 0.0
             for k, v in mod1.state_dict().items():
-                torch.testing.assert_close(v, mod2.state_dict()[k], atol=0.0, rtol=0.0)
+                torch.testing.assert_close(v, mod2.state_dict()[k], atol=tol, rtol=tol)
 
         # Layout validation rejects un-unscaled or malformed GradScaler state fail-closed
         gs_bad = GradScaler("cuda", init_scale=256.0, enabled=True)

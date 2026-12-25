@@ -9,6 +9,7 @@ from unittest.mock import Mock
 import torch
 
 from kanachan.data.validation import validate_rl_terminals
+from kanachan.structured_v2 import CHI_ENCODE_MAP
 from kanachan.training.iql.joint_v2 import (
     _compute_iql_microgroup_denoms, build_joint_iql_optimizer, train_joint_iql_batches,
 )
@@ -16,6 +17,23 @@ from kanachan.training.iql.streaming_v2 import StreamingIQLDataset, _overridden_
 from kanachan.training.iql.train import _validate_payoff_scale, _validate_stage2_start
 from test.training.test_iql_v2_metrics import CPU, _batch, _model, _recipe
 from test.training.test_structured_v2_readiness import _make_complete_rl_game_lines
+
+
+def _observer_rows(uuid, seat, *, following=(), summary=10, terminal_skip=False):
+    """Seat 1 can chi the 3m discarded by seat 0. Seat 2 can see later play."""
+    rows = [line.rstrip().split("\t") for line in _make_complete_rl_game_lines(seat=seat, uuid=uuid)]
+    first, second, last = rows
+    trigger = 5 + 4 * 3
+    second[3] = ",".join(map(str, (0, trigger, *(following if seat == 2 else ()))))
+    second[-2] = str(summary)
+    if seat == 1:
+        second[4:6] = [f"221,{222 + CHI_ENCODE_MAP[1, 2, 3]}", "0"]
+        if terminal_skip:
+            last[3:6] = second[3:6]
+            last[-2] = "10"
+    first[6:10] = second[1:5]
+    second[6:10] = last[1:5]
+    return ["\t".join(row) + "\n" for row in rows]
 
 
 class TestIQLSignals(unittest.TestCase):
@@ -109,7 +127,44 @@ class TestIQLSignals(unittest.TestCase):
         lr = {id(p): g["lr"] for g in groups for p in g["params"]}
         self.assertEqual({lr[id(p)] for p in other.backbone.tile_emb.parameters()}, {0.5})
 
-    def test_override_mask_preserves_v_rank_and_kl_denominators(self):
+    def test_transfer_check_defers_until_informative_window(self):
+        batch = _batch()
+        for accum in (1, 2):
+            model = _model(keep_bc_anchor=True, kl_coef=0.0)
+            bc = _model()
+            model.init_from_bc(bc.backbone, bc.policy_head)
+            model.bc_anchor_head.register_forward_hook(
+                lambda m, args, output: output + 8.0 * (args[0] == 4)
+            )
+            opt = build_joint_iql_optimizer(model, base_lr=1e-4, weight_decay=0.0)
+            with self.assertRaisesRegex(ValueError, "initial anchor_kl"):
+                train_joint_iql_batches(
+                    model, [batch[1:2], batch[:1]], opt, recipe=_recipe(model), device=CPU,
+                    verify_initial_anchor=True, grad_accum_steps=accum,
+                )
+            self.assertEqual(bool(opt.state), accum == 1)
+
+    def test_pending_transfer_check_survives_checkpoint(self):
+        batch = _batch()
+        batches = [batch[1:2], batch[:1]]
+        with tempfile.TemporaryDirectory() as tmp:
+            model = _model(keep_bc_anchor=True)
+            opt = build_joint_iql_optimizer(model, base_lr=1e-4, weight_decay=0.0)
+            result = train_joint_iql_batches(
+                model, batches, opt, recipe=_recipe(model), device=CPU, verify_initial_anchor=True,
+                max_steps=1, ckpt_dir=Path(tmp), checkpoint_every=1,
+            )
+            self.assertTrue(result["anchor_pending"])
+            model.bc_anchor_head.register_forward_hook(
+                lambda m, args, output: output + 8.0 * (args[0] == 4)
+            )
+            with self.assertRaisesRegex(ValueError, "initial anchor_kl"):
+                train_joint_iql_batches(
+                    model, batches, opt, recipe=_recipe(model), device=CPU,
+                    resume_from=Path(tmp) / "joint-iql-1.pt",
+                )
+
+    def test_override_mask_shares_trusted_v_q_denominator_and_preserves_rank_kl(self):
         sp = torch.zeros(4, 10, dtype=torch.long)
         sp[:, 6] = 72
         pr = torch.tensor([[0, 25, 2165]] * 4)
@@ -127,6 +182,7 @@ class TestIQLSignals(unittest.TestCase):
         )
         self.assertEqual(den["trans_den"], 4.0)
         self.assertEqual(den["q_den"], 1.0)
+        self.assertEqual(den["v_den"], 1.0)
         self.assertEqual(den["kl_den"], 3.0)
         self.assertEqual(den["choice_den"], 0.0)
         masked = _model()(batch)
@@ -135,6 +191,102 @@ class TestIQLSignals(unittest.TestCase):
         ordinary = _model(mask_overridden_skips=False)(batch)
         self.assertEqual(ordinary["num_choice_steps"].item(), 3)
         self.assertEqual(ordinary["loss_q"].item(), 2.25 / 4)
+        model = _model(final_rank=True, final_rank_weight=0.2, mc_value_weight=0.1)
+        # Large fake q_hat on ambiguous choices, unit q_hat on the trusted forced action.
+        for head in (model.q1_target_head, model.q2_target_head):
+            head.register_forward_hook(
+                lambda m, args, output: torch.ones_like(output) + 9 * (args[0][:, 1:2] == 4)
+            )
+        expected = model(batch)
+        self.assertAlmostEqual(expected["loss_v"].item(), model.expectile, places=6)
+        self.assertEqual(expected["rank_den"].item(), 1.5)
+        self.assertGreater(expected["loss_mc"].item(), 0)
+        opt = build_joint_iql_optimizer(model, base_lr=1e-4, weight_decay=0.0)
+        metrics = train_joint_iql_batches(
+            model, [batch[:2], batch[2:]], opt, recipe=_recipe(model), device=CPU, grad_accum_steps=2,
+        )["metrics"]
+        self.assertAlmostEqual(metrics["loss_v"], model.expectile, places=6)
+        self.assertEqual(metrics["rank_den"], 1.5)
+        self.assertAlmostEqual(metrics["loss_mc"], expected["loss_mc"].item())
+
+    def test_terminal_run_bridges_td_after_computing_original_mc_returns(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "bridge.rl.tsv"
+            path.write_text("".join(_observer_rows("a", 1, terminal_skip=True)), encoding="utf-8")
+            with StreamingIQLDataset(path, max_prefetch=0) as ds:
+                game = ds._read_next_owned_game()
+                self.assertEqual(game["overridden_skip"].tolist(), [False, True, True])
+                self.assertEqual(game["reward"][0], 0.5)
+                self.assertEqual(game["mc_return"].tolist(), [0.5] * 3)
+                self.assertTrue(game["done"][0] and game["eog"][0])
+                for key in ("nsp", "nnu", "npr", "nca"):
+                    torch.testing.assert_close(game[key][0], game[key][-1])
+
+                def plugin(episode, training):
+                    episode["next", "reward"] = torch.tensor([1.0, 2.0, 8.0])
+                    episode["next", "discount"] = torch.tensor([0.5, 0.25, 0.5])
+
+                ds.reset_pass()
+                ds.reward_fn = plugin
+                folded = ds._read_next_owned_game()
+                self.assertEqual(folded["mc_return"].tolist(), [3.0, 4.0, 8.0])
+                self.assertEqual(folded["reward"].tolist(), [3.0, 2.0, 8.0])
+                self.assertEqual(float(folded["discount"][0]), 0.0625)
+                state = ds.state_dict()
+            with StreamingIQLDataset(path, max_prefetch=0, mask_overridden_skips=False) as ds:
+                with self.assertRaisesRegex(ValueError, "preprocess_recipe"):
+                    ds.load_state_dict(state)
+                original = ds._read_next_owned_game()
+                self.assertEqual(original["reward"].tolist(), [0, 0, 0.5])
+                self.assertEqual(original["done"].tolist(), [False, False, True])
+
+    def test_cross_seat_public_response_and_cursor_rollback(self):
+        # The same observer EOR skip can be followed by a higher-priority open
+        # kan, or by a normal discard and a much later ron off the same seat.
+        dmk = 1437 + 2 * 111 + 37 + 3
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "four.rl.tsv"
+            lines = [
+                line for uuid, following, summary in (
+                    ("kan", (dmk,), 2), ("later", (5 + 148 + 4 * 9, 5 + 4 * 8), 10),
+                )
+                for seat in range(4)
+                for line in _observer_rows(uuid, seat, following=following, summary=summary)
+            ]
+            path.write_text("".join(lines), encoding="utf-8")
+            opts = dict(batch_size=2, reservoir_size=3, max_prefetch=0)
+            with StreamingIQLDataset(path, **opts) as ds:
+                for expected in (True, False):
+                    game = ds._read_next_owned_game()
+                    self.assertEqual(len(game["act"]), 12)
+                    self.assertEqual(bool(game["overridden_skip"][4]), expected)
+                    self.assertEqual(int(game["overridden_skip"].sum()), int(expected))
+                    if expected:
+                        self.assertFalse(game["done"][3])
+                        for key in ("sp", "nu", "pr", "ca"):
+                            torch.testing.assert_close(game["n" + key][3], game[key][5])
+                        self.assertEqual(ds.state_dict()["line_in_file"], 12)
+                self.assertIsNone(ds._read_next_owned_game())
+                ds.reset_pass()
+                first, snap = ds._produce_next_raw_with_rollback()
+                ds._rollback_snapshot(snap)
+                retry, _ = ds._produce_next_raw_with_rollback()
+                torch.testing.assert_close(first, retry, rtol=0, atol=0)
+                state = ds.state_dict()
+                self.assertIsNotNone(state["pending_game"])
+                with StreamingIQLDataset(path, **opts) as resumed:
+                    resumed.load_state_dict(state)
+                    while True:
+                        a, _ = ds._produce_next_raw_with_rollback()
+                        b, _ = resumed._produce_next_raw_with_rollback()
+                        torch.testing.assert_close(a, b, rtol=0, atol=0)
+                        if a is None:
+                            break
+            for rank in (0, 1):
+                with StreamingIQLDataset(path, rank=rank, world_size=2, **opts) as ds:
+                    game = ds._read_next_owned_game()
+                    self.assertEqual(game["sp"][:, 6].tolist(), [71] * 3 + [72] * 3 + [73] * 3 + [74] * 3)
+                    self.assertIsNone(ds._read_next_owned_game())
 
     def test_logging_interval_resume_and_reset(self):
         batch = _batch()

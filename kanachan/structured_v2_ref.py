@@ -859,12 +859,13 @@ def encode_structured_v2_sample_py(
                 if is_red5_tile37(t37):
                     flags |= 16
                 # Upgrade pon slot to kan
-                k_slot = 0
                 for mi, m in enumerate(melds_all[s]):
                     if m[0] == "pon" and tile34(m[1][0]) == tb:
                         melds_all[s][mi] = ("kan", (base34_to_tile37(tb),), True)
                         k_slot = mi
                         break
+                else:
+                    raise ValueError("Kakan without a matching pon.")
                 events[step, 9] = k_slot
                 meld34_counts[s][tb] += 1
                 open_meld34_counts[s][tb] += 1
