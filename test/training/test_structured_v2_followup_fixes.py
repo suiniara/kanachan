@@ -946,11 +946,13 @@ class TestStructuredV2FollowupFixes(unittest.TestCase):
             if label != "trailing_partial_with_ghost":
                 self.assertEqual(res["optimizer_steps"], 1)
                 _assert_state_close(cap, exp_grads, atol=1e-5, rtol=1e-5, path=f"{label}_grads")
-                _assert_iql_state_close(mod.state_dict(), exp_state, atol=1e-5, rtol=1e-5, path=f"{label}_state")
+                # AdamW (eps=1e-8, lr=1e-3) amplifies ~1e-9 FP32 reduction diffs on ~1e-8 grads to ~3e-5.
+                _assert_iql_state_close(mod.state_dict(), exp_state, atol=1e-4, rtol=1e-4, path=f"{label}_state")
                 _assert_metrics_close(res["metrics"], exp_metrics, atol=1e-5, rtol=1e-5, label=label)
             else:
-                # For [C2, A, B, G] with grad_accum=3: step 0 = [C2, A, B], step 1 (trailing!) = [G] -> all zero metrics!
-                self.assertEqual(res["optimizer_steps"], 2)
+                # For [C2, A, B, G] with grad_accum=3: step 0 = [C2, A, B], step 1 (trailing!) = [G] -> skipped empty window!
+                self.assertEqual(res["optimizer_steps"], 1)
+                self.assertEqual(res["empty_windows"], 1)
                 self.assertEqual(res["metrics"]["num_choice_steps"], 0.0)
                 self.assertEqual(res["metrics"]["loss"], 0.0)
                 # Real trailing partial step: [C2, C2, C2, A, B] with grad_accum=3 -> step 1 = [A, B]!

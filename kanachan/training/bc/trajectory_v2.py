@@ -866,14 +866,14 @@ def _validate_and_stage_bc_lines(
 
     out_items: list[Any] = []
     for obs_key, item in staged:
+        if max_rounds is not None and len(out_items) >= max_rounds:
+            break
         total_obs = obs_step_totals[obs_key]
         if derive_full_v2:
             item.observer_total_steps = total_obs
         else:
             item["observer_total_steps"] = total_obs
         out_items.append(item)
-        if max_rounds is not None and len(out_items) >= max_rounds:
-            break
     return out_items, seen_labeled, len(game_meta)
 
 
@@ -2794,7 +2794,7 @@ def train_trajectory_bc_steps(
                 )
                 yield collate_round_batch(group)
 
-        def _validate_and_save_best(step: int) -> None:
+        def _validate_and_save_best(step: int, *, allow_export: bool = True) -> None:
             result = evaluate_9_action_families(
                 raw.backbone, raw.policy_head, _validation_batches(), device=device, distributed=is_dist,
             )
@@ -2813,6 +2813,8 @@ def train_trajectory_bc_steps(
                 raise RuntimeError("Non-finite validation choice NLL.")
             if metrics["nll"] < raw.best_validation_nll:
                 if ckpt_dir is not None:
+                    if not allow_export:
+                        return
                     ddp_sync_local_call(
                         lambda: raw.dump_actor(ckpt_dir / "model.best.kanachan") if rank == 0 else None,
                         is_ddp=is_dist, phase="bc_save_best",
@@ -3053,7 +3055,13 @@ def train_trajectory_bc_steps(
                 _emit_step_telemetry(last_metrics, last_stats, step)
             # The scheduled flush already copied the nonfinite streak to the host.
             if need_validation and last_stats["consecutive_nonfinite_steps"] == 0:
-                _validate_and_save_best(step)
+                _validate_and_save_best(
+                    step,
+                    allow_export=(
+                        not require_optimizer_progress
+                        or last_stats["optimizer_steps"] > 0
+                    ),
+                )
             if need_ckpt:
                 assert ckpt_dir is not None
                 if aug_gen is not None:

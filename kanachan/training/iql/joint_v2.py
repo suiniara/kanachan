@@ -1344,6 +1344,7 @@ def train_joint_iql_batches(
     }
     last_flushed_step: int = start_step
     last_saved_ckpt_step: int | None = None
+    empty_windows = int(stats_restored.get("empty_windows", 0))
     last_fatal_msg = ""
     last_fatal_exc: BaseException | None = None
 
@@ -1657,282 +1658,306 @@ def train_joint_iql_batches(
                         device=device,
                     )
 
+            if denom_overrides is not None:
+                w_trans = float(denom_overrides["trans_den"])
+                w_choice = float(denom_overrides["choice_den"])
+                w_rank = float(denom_overrides["rank_den"])
+                w_q = float(denom_overrides["q_den"])
+                w_kl = float(denom_overrides["kl_den"])
+            else:
+                w_trans, w_choice, w_rank, w_q, w_kl = _local_iql_microgroup_denoms(
+                    micro_group,
+                    include_rank=raw.final_rank_weight > 0.0,
+                    mask_overridden_skips=raw.mask_overridden_skips,
+                )
+            empty_window = not (
+                w_q > 0.0
+                or w_choice > 0.0
+                or (raw.kl_coef > 0.0 and raw.bc_anchor_backbone is not None and w_kl > 0.0)
+                or (raw.final_rank_weight > 0.0 and raw.value_head.final_rank is not None and w_rank > 0.0)
+                or (raw.mc_value_weight > 0.0 and raw.mc_value_head is not None and w_trans > 0.0)
+            )
             optimizer.zero_grad(set_to_none=True)
 
             local_fatal = False
             skipped_forward = bool(last_fatal_msg)
-            last_forward_armed_reducer = False
-            backward_started_on_last_micro = False
-            local_fatal_msg = last_fatal_msg
-            local_fatal_exc: BaseException | None = None
-            loss_bad = zero_b
-            step_stats = zero_stats_f64
-            # All microbatches share one beta. Count successful optimizer
-            # updates only and keep the counter on device across AMP skips.
-            awr_beta_scale = (
-                (optimizer_steps_t.float() / raw.awr_warmup_steps).clamp_max_(1.0)
-                if raw.awr_warmup_steps > 0
-                else 1.0
-            )
-
-            if skipped_forward:
-                local_fatal = True
+            if empty_window and not skipped_forward:
+                empty_windows += 1
+                step += 1
+                cursor = seq_cursor
             else:
-                for m_idx, batch_cpu in enumerate(micro_group):
-                    try:
-                        batch = batch_cpu.to(device=device, non_blocking=True)
-                        is_last_micro = m_idx == len(micro_group) - 1
-                        sync_ctx = (
-                            runner.no_sync()
-                            if (ddp_runner and not is_last_micro)
-                            else contextlib.nullcontext()
-                        )
-                        with sync_ctx:
-                            with torch.autocast(
-                                device_type=device.type,
-                                dtype=amp_dtype or torch.float32,
-                                enabled=bool(is_amp),
-                                cache_enabled=False,
-                            ):
-                                out = runner(
-                                    batch,
-                                    amp_dtype=amp_dtype,
-                                    denom_overrides=denom_overrides,
-                                    ddp_world_size=world_size,
-                                    return_metric_stats=True,
-                                    awr_beta_scale=awr_beta_scale,
-                                )
-                            if ddp_runner and is_last_micro:
-                                last_forward_armed_reducer = True
-                            mb_stats = out["_metric_stats"]
-                            if m_idx == 0:
-                                step_stats = mb_stats.clone()
-                            else:
-                                step_stats.add_(mb_stats)
-                            loss = out["loss"]
-                            if loss_transform is not None:
-                                loss = loss_transform(loss, step)
+                last_forward_armed_reducer = False
+                backward_started_on_last_micro = False
+                local_fatal_msg = last_fatal_msg
+                local_fatal_exc: BaseException | None = None
+                loss_bad = zero_b
+                step_stats = zero_stats_f64
+                # All microbatches share one beta. Count successful optimizer
+                # updates only and keep the counter on device across AMP skips.
+                awr_beta_scale = (
+                    (optimizer_steps_t.float() / raw.awr_warmup_steps).clamp_max_(1.0)
+                    if raw.awr_warmup_steps > 0
+                    else 1.0
+                )
 
-                            if (
-                                not isinstance(loss, Tensor)
-                                or loss.numel() != 1
-                                or not loss.requires_grad
-                                or loss.grad_fn is None
-                            ):
-                                local_fatal = True
-                                local_fatal_msg = (
-                                    "Training loss has no autograd graph (requires_grad=False or grad_fn is None); "
-                                    "aborting before backward/optimizer update."
-                                )
-                                break
+                if skipped_forward:
+                    local_fatal = True
+                else:
+                    for m_idx, batch_cpu in enumerate(micro_group):
+                        try:
+                            batch = batch_cpu.to(device=device, non_blocking=True)
+                            is_last_micro = m_idx == len(micro_group) - 1
+                            sync_ctx = (
+                                runner.no_sync()
+                                if (ddp_runner and not is_last_micro)
+                                else contextlib.nullcontext()
+                            )
+                            with sync_ctx:
+                                with torch.autocast(
+                                    device_type=device.type,
+                                    dtype=amp_dtype or torch.float32,
+                                    enabled=bool(is_amp),
+                                    cache_enabled=False,
+                                ):
+                                    out = runner(
+                                        batch,
+                                        amp_dtype=amp_dtype,
+                                        denom_overrides=denom_overrides,
+                                        ddp_world_size=world_size,
+                                        return_metric_stats=True,
+                                        awr_beta_scale=awr_beta_scale,
+                                    )
+                                if ddp_runner and is_last_micro:
+                                    last_forward_armed_reducer = True
+                                mb_stats = out["_metric_stats"]
+                                if m_idx == 0:
+                                    step_stats = mb_stats.clone()
+                                else:
+                                    step_stats.add_(mb_stats)
+                                loss = out["loss"]
+                                if loss_transform is not None:
+                                    loss = loss_transform(loss, step)
 
-                            reachable_ids, has_reentrant_ckpt = _collect_reachable_autograd_param_ids(loss)
-                            opt_reach = any(id(p) in reachable_ids for _, p in expected_active_named)
-                            if not opt_reach:
-                                local_fatal = True
-                                local_fatal_msg = (
-                                    "Disconnected computation graph detected before backward: trainable parameters "
-                                    "not connected to loss (<no optimizer parameters connected to loss>)."
-                                )
-                                break
-                            if not has_reentrant_ckpt:
-                                pre_disc = [
-                                    n for n, p in expected_active_named if id(p) not in reachable_ids
-                                ]
-                                if pre_disc:
+                                if (
+                                    not isinstance(loss, Tensor)
+                                    or loss.numel() != 1
+                                    or not loss.requires_grad
+                                    or loss.grad_fn is None
+                                ):
                                     local_fatal = True
                                     local_fatal_msg = (
-                                        "Disconnected computation graph detected before backward: trainable parameters "
-                                        f"not connected to loss ({pre_disc[:8]}{'...' if len(pre_disc) > 8 else ''})."
+                                        "Training loss has no autograd graph (requires_grad=False or grad_fn is None); "
+                                        "aborting before backward/optimizer update."
                                     )
                                     break
 
-                            loss_bad = loss_bad | (~torch.isfinite(loss.detach())).reshape(())
-                            if ddp_runner and is_last_micro:
-                                backward_started_on_last_micro = True
-                            scaler.scale(loss).backward()
-                    except BaseException as exc:  # noqa: BLE001
-                        if not (is_dist and world_size > 1) or backward_started_on_last_micro:
-                            raise
-                        local_fatal = True
-                        local_fatal_exc = exc
-                        local_fatal_msg = f"{type(exc).__name__}: {exc}"
-                        break
+                                reachable_ids, has_reentrant_ckpt = _collect_reachable_autograd_param_ids(loss)
+                                opt_reach = any(id(p) in reachable_ids for _, p in expected_active_named)
+                                if not opt_reach:
+                                    local_fatal = True
+                                    local_fatal_msg = (
+                                        "Disconnected computation graph detected before backward: trainable parameters "
+                                        "not connected to loss (<no optimizer parameters connected to loss>)."
+                                    )
+                                    break
+                                if not has_reentrant_ckpt:
+                                    pre_disc = [
+                                        n for n, p in expected_active_named if id(p) not in reachable_ids
+                                    ]
+                                    if pre_disc:
+                                        local_fatal = True
+                                        local_fatal_msg = (
+                                            "Disconnected computation graph detected before backward: trainable parameters "
+                                            f"not connected to loss ({pre_disc[:8]}{'...' if len(pre_disc) > 8 else ''})."
+                                        )
+                                        break
 
-            if local_fatal:
-                last_fatal_msg = local_fatal_msg
-                if last_fatal_exc is None and local_fatal_exc is not None:
-                    last_fatal_exc = local_fatal_exc
-                optimizer.zero_grad(set_to_none=True)
-                if not (is_dist and world_size > 1):
-                    _grad_scaler_reset_optimizer_state(scaler, optimizer)
-                    if local_fatal_exc is not None:
-                        raise RuntimeError(local_fatal_msg) from local_fatal_exc
-                    raise RuntimeError(local_fatal_msg)
-                # Participate in DDP Reducer AllReduce cleanly via zero-grad dummy backward.
-                dummy_ddp_zero_loss(
-                    runner, device, prepare_reducer=(ddp_runner and not last_forward_armed_reducer)
-                ).backward()
-                _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
-                loss_bad = zero_b
-                grad_bad = zero_b
-                grad_norm = zero_f32
-                params_with_grad: list[Tensor] = []
-            else:
-                post_disc = [n for n, p in expected_active_named if p.grad is None]
-                if post_disc:
-                    local_fatal = True
-                    local_fatal_msg = (
-                        "Disconnected computation graph after backward: trainable parameters received "
-                        f"no gradients ({post_disc[:8]}{'...' if len(post_disc) > 8 else ''})."
-                    )
-                    last_fatal_msg = local_fatal_msg
-                    optimizer.zero_grad(set_to_none=True)
-                    if not (is_dist and world_size > 1):
-                        _grad_scaler_reset_optimizer_state(scaler, optimizer)
-                        raise RuntimeError(local_fatal_msg)
-                    _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
-                    loss_bad = zero_b
-                    grad_bad = zero_b
-                    grad_norm = zero_f32
-                    params_with_grad = []
-                else:
-                    if post_backward_hook is not None:
-                        try:
-                            post_backward_hook(runner, optimizer, step)
+                                loss_bad = loss_bad | (~torch.isfinite(loss.detach())).reshape(())
+                                if ddp_runner and is_last_micro:
+                                    backward_started_on_last_micro = True
+                                scaler.scale(loss).backward()
                         except BaseException as exc:  # noqa: BLE001
-                            if not (is_dist and world_size > 1):
+                            if not (is_dist and world_size > 1) or backward_started_on_last_micro:
                                 raise
                             local_fatal = True
                             local_fatal_exc = exc
                             local_fatal_msg = f"{type(exc).__name__}: {exc}"
-                            last_fatal_msg = local_fatal_msg
-                            if last_fatal_exc is None:
-                                last_fatal_exc = exc
-                            optimizer.zero_grad(set_to_none=True)
-                            _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
-                            loss_bad = zero_b
-                            grad_bad = zero_b
-                            grad_norm = zero_f32
-                            params_with_grad = []
-                    if not local_fatal:
-                        if scaler.is_enabled():
-                            scaler.unscale_(optimizer)
+                            break
 
-                        params_with_grad = []
-                        grads: list[Tensor] = []
-                        for group in optimizer.param_groups:
-                            for p in group["params"]:
-                                if p.requires_grad and p.grad is not None:
-                                    params_with_grad.append(p)
-                                    grads.append(p.grad)
-
-                        grad_norm, grad_bad = _compute_grad_norm_and_nonfinite(grads, device=device)
-                        if scaler.is_enabled():
-                            scaler_bad = _grad_scaler_detect_nonfinite(
-                                scaler, optimizer, device=device, zero_f32=zero_f32
-                            )
-                            grad_bad = grad_bad | scaler_bad
-
-            fatal_any, loss_bad, grad_bad = sync_ddp_step_status(
-                one_b if local_fatal else zero_b,
-                loss_bad,
-                grad_bad,
-                is_dist=is_dist,
-                world_size=world_size,
-                device=device,
-            )
-            step_bad = loss_bad | grad_bad | fatal_any
-            if anchor_pending and (denom_overrides is None or denom_overrides["choice_den"] > 0):
-                # Check the first informative global window before its update.
-                # The first microbatch (or a whole rank) may have only forced moves.
-                if not bool(fatal_any.item()):
-                    initial, _ = _flush_metrics(step_stats)
-                    if initial["num_choice_steps"] > 0:
-                        kl = initial["anchor_kl"]
-                        if rank == 0:
-                            logging.info("initial transfer anchor_kl=%.8g", kl)
-                        if not math.isfinite(kl) or abs(kl) > 1e-3:
-                            raise ValueError(f"BC transfer failed initial anchor_kl check ({kl}).")
-                        anchor_pending = False
-
-            if not can_gpu_fused_guard:
-                fatal_host, bad_host = torch.stack([fatal_any, step_bad]).cpu().tolist()
-                if fatal_host:
+                if local_fatal:
+                    last_fatal_msg = local_fatal_msg
+                    if last_fatal_exc is None and local_fatal_exc is not None:
+                        last_fatal_exc = local_fatal_exc
                     optimizer.zero_grad(set_to_none=True)
-                    _grad_scaler_reset_optimizer_state(scaler, optimizer)
-                    suffix = (
-                        " [propagated across DDP]"
-                        if (is_dist and world_size > 1 and not local_fatal)
-                        else ""
-                    )
-                    err_msg = (last_fatal_msg or "Fatal autograd/disconnected-graph error detected") + suffix
-                    if last_fatal_exc is not None:
-                        raise RuntimeError(err_msg) from last_fatal_exc
-                    raise RuntimeError(err_msg)
-                if params_with_grad and max_grad_norm > 0.0:
-                    safe_norm = torch.where(step_bad, clip_f32, grad_norm)
-                    torch.nn.utils.clip_grads_with_norm_(
-                        params_with_grad, float(max_grad_norm), safe_norm
-                    )
-                if scaler.is_enabled():
-                    _grad_scaler_inject_step_bad(scaler, optimizer, step_bad=step_bad, device=device)
-                if not bad_host:
+                    if not (is_dist and world_size > 1):
+                        _grad_scaler_reset_optimizer_state(scaler, optimizer)
+                        if local_fatal_exc is not None:
+                            raise RuntimeError(local_fatal_msg) from local_fatal_exc
+                        raise RuntimeError(local_fatal_msg)
+                    # Participate in DDP Reducer AllReduce cleanly via zero-grad dummy backward.
+                    dummy_ddp_zero_loss(
+                        runner, device, prepare_reducer=(ddp_runner and not last_forward_armed_reducer)
+                    ).backward()
+                    _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
+                    loss_bad = zero_b
+                    grad_bad = zero_b
+                    grad_norm = zero_f32
+                    params_with_grad: list[Tensor] = []
+                else:
+                    post_disc = [n for n, p in expected_active_named if p.grad is None]
+                    if post_disc:
+                        local_fatal = True
+                        local_fatal_msg = (
+                            "Disconnected computation graph after backward: trainable parameters received "
+                            f"no gradients ({post_disc[:8]}{'...' if len(post_disc) > 8 else ''})."
+                        )
+                        last_fatal_msg = local_fatal_msg
+                        optimizer.zero_grad(set_to_none=True)
+                        if not (is_dist and world_size > 1):
+                            _grad_scaler_reset_optimizer_state(scaler, optimizer)
+                            raise RuntimeError(local_fatal_msg)
+                        _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
+                        loss_bad = zero_b
+                        grad_bad = zero_b
+                        grad_norm = zero_f32
+                        params_with_grad = []
+                    else:
+                        if post_backward_hook is not None:
+                            try:
+                                post_backward_hook(runner, optimizer, step)
+                            except BaseException as exc:  # noqa: BLE001
+                                if not (is_dist and world_size > 1):
+                                    raise
+                                local_fatal = True
+                                local_fatal_exc = exc
+                                local_fatal_msg = f"{type(exc).__name__}: {exc}"
+                                last_fatal_msg = local_fatal_msg
+                                if last_fatal_exc is None:
+                                    last_fatal_exc = exc
+                                optimizer.zero_grad(set_to_none=True)
+                                _ensure_grad_scaler_unscaled_for_ddp_fatal(scaler, optimizer, device)
+                                loss_bad = zero_b
+                                grad_bad = zero_b
+                                grad_norm = zero_f32
+                                params_with_grad = []
+                        if not local_fatal:
+                            if scaler.is_enabled():
+                                scaler.unscale_(optimizer)
+
+                            params_with_grad = []
+                            grads: list[Tensor] = []
+                            for group in optimizer.param_groups:
+                                for p in group["params"]:
+                                    if p.requires_grad and p.grad is not None:
+                                        params_with_grad.append(p)
+                                        grads.append(p.grad)
+
+                            grad_norm, grad_bad = _compute_grad_norm_and_nonfinite(grads, device=device)
+                            if scaler.is_enabled():
+                                scaler_bad = _grad_scaler_detect_nonfinite(
+                                    scaler, optimizer, device=device, zero_f32=zero_f32
+                                )
+                                grad_bad = grad_bad | scaler_bad
+
+                fatal_any, loss_bad, grad_bad = sync_ddp_step_status(
+                    one_b if local_fatal else zero_b,
+                    loss_bad,
+                    grad_bad,
+                    is_dist=is_dist,
+                    world_size=world_size,
+                    device=device,
+                )
+                step_bad = loss_bad | grad_bad | fatal_any
+                if anchor_pending and (denom_overrides is None or denom_overrides["choice_den"] > 0):
+                    # Check the first informative global window before its update.
+                    # The first microbatch (or a whole rank) may have only forced moves.
+                    if not bool(fatal_any.item()):
+                        initial, _ = _flush_metrics(step_stats)
+                        if initial["num_choice_steps"] > 0:
+                            kl = initial["anchor_kl"]
+                            if rank == 0:
+                                logging.info("initial transfer anchor_kl=%.8g", kl)
+                            if not math.isfinite(kl) or abs(kl) > 1e-3:
+                                raise ValueError(f"BC transfer failed initial anchor_kl check ({kl}).")
+                            anchor_pending = False
+
+                if not can_gpu_fused_guard:
+                    fatal_host, bad_host = torch.stack([fatal_any, step_bad]).cpu().tolist()
+                    if fatal_host:
+                        optimizer.zero_grad(set_to_none=True)
+                        _grad_scaler_reset_optimizer_state(scaler, optimizer)
+                        suffix = (
+                            " [propagated across DDP]"
+                            if (is_dist and world_size > 1 and not local_fatal)
+                            else ""
+                        )
+                        err_msg = (last_fatal_msg or "Fatal autograd/disconnected-graph error detected") + suffix
+                        if last_fatal_exc is not None:
+                            raise RuntimeError(err_msg) from last_fatal_exc
+                        raise RuntimeError(err_msg)
+                    if params_with_grad and max_grad_norm > 0.0:
+                        safe_norm = torch.where(step_bad, clip_f32, grad_norm)
+                        torch.nn.utils.clip_grads_with_norm_(
+                            params_with_grad, float(max_grad_norm), safe_norm
+                        )
                     if scaler.is_enabled():
+                        _grad_scaler_inject_step_bad(scaler, optimizer, step_bad=step_bad, device=device)
+                    if not bad_host:
+                        if scaler.is_enabled():
+                            _optimizer_step_with_grad_scaler(scaler, optimizer, one_f32=one_f32)
+                            scaler.update()
+                        else:
+                            optimizer.step()
+                        if scheduler is not None:
+                            scheduler.step()
+                        raw.update_targets()
+                    elif scaler.is_enabled():
+                        scaler.update()
+                    count_bad = step_bad
+                else:
+                    fatal_steps_t.add_(fatal_any.to(dtype=torch.int64))
+                    sticky_bad = step_bad | (fatal_steps_t > 0)
+                    if params_with_grad and max_grad_norm > 0.0:
+                        safe_norm = torch.where(sticky_bad, clip_f32, grad_norm)
+                        torch.nn.utils.clip_grads_with_norm_(
+                            params_with_grad, float(max_grad_norm), safe_norm
+                        )
+                    if scaler.is_enabled():
+                        _grad_scaler_inject_step_bad(
+                            scaler, optimizer, step_bad=sticky_bad, device=device
+                        )
                         _optimizer_step_with_grad_scaler(scaler, optimizer, one_f32=one_f32)
                         scaler.update()
                     else:
-                        optimizer.step()
-                    if scheduler is not None:
-                        scheduler.step()
-                    raw.update_targets()
-                elif scaler.is_enabled():
-                    scaler.update()
-                count_bad = step_bad
-            else:
-                fatal_steps_t.add_(fatal_any.to(dtype=torch.int64))
-                sticky_bad = step_bad | (fatal_steps_t > 0)
-                if params_with_grad and max_grad_norm > 0.0:
-                    safe_norm = torch.where(sticky_bad, clip_f32, grad_norm)
-                    torch.nn.utils.clip_grads_with_norm_(
-                        params_with_grad, float(max_grad_norm), safe_norm
-                    )
-                if scaler.is_enabled():
-                    _grad_scaler_inject_step_bad(
-                        scaler, optimizer, step_bad=sticky_bad, device=device
-                    )
-                    _optimizer_step_with_grad_scaler(scaler, optimizer, one_f32=one_f32)
-                    scaler.update()
-                else:
-                    found_inf_f32 = sticky_bad.to(dtype=torch.float32)
-                    optimizer.grad_scale = one_f32  # type: ignore[attr-defined]
-                    optimizer.found_inf = found_inf_f32  # type: ignore[attr-defined]
-                    try:
-                        optimizer.step()
-                    finally:
-                        if hasattr(optimizer, "grad_scale"):
-                            del optimizer.grad_scale  # type: ignore[attr-defined]
-                        if hasattr(optimizer, "found_inf"):
-                            del optimizer.found_inf  # type: ignore[attr-defined]
-                raw.update_targets(valid=~sticky_bad)
-                count_bad = sticky_bad
+                        found_inf_f32 = sticky_bad.to(dtype=torch.float32)
+                        optimizer.grad_scale = one_f32  # type: ignore[attr-defined]
+                        optimizer.found_inf = found_inf_f32  # type: ignore[attr-defined]
+                        try:
+                            optimizer.step()
+                        finally:
+                            if hasattr(optimizer, "grad_scale"):
+                                del optimizer.grad_scale  # type: ignore[attr-defined]
+                            if hasattr(optimizer, "found_inf"):
+                                del optimizer.found_inf  # type: ignore[attr-defined]
+                    raw.update_targets(valid=~sticky_bad)
+                    count_bad = sticky_bad
 
-            optimizer.zero_grad(set_to_none=True)
+                optimizer.zero_grad(set_to_none=True)
 
-            step += 1
-            cursor = seq_cursor
-            interval_stats.add_(torch.where(count_bad, zero_stats_f64, step_stats))
-            step_bad_i = count_bad.to(dtype=torch.int64)
-            skipped_steps_t.add_(step_bad_i)
-            optimizer_steps_t.add_(1 - step_bad_i)
-            nonfinite_loss_steps_t.add_(loss_bad.to(dtype=torch.int64))
-            nonfinite_grad_steps_t.add_(grad_bad.to(dtype=torch.int64))
-            consecutive_bad_t.copy_(
-                torch.where(count_bad, consecutive_bad_t + 1, zero_i64)
-            )
-            peak_consecutive_bad_t.copy_(
-                torch.maximum(peak_consecutive_bad_t, consecutive_bad_t)
-            )
+                step += 1
+                cursor = seq_cursor
+                interval_stats.add_(torch.where(count_bad, zero_stats_f64, step_stats))
+                step_bad_i = count_bad.to(dtype=torch.int64)
+                skipped_steps_t.add_(step_bad_i)
+                optimizer_steps_t.add_(1 - step_bad_i)
+                nonfinite_loss_steps_t.add_(loss_bad.to(dtype=torch.int64))
+                nonfinite_grad_steps_t.add_(grad_bad.to(dtype=torch.int64))
+                consecutive_bad_t.copy_(
+                    torch.where(count_bad, consecutive_bad_t + 1, zero_i64)
+                )
+                peak_consecutive_bad_t.copy_(
+                    torch.maximum(peak_consecutive_bad_t, consecutive_bad_t)
+                )
 
             at_end = (max_steps is not None and step >= max_steps) or reached_end
             need_ckpt = ckpt_dir is not None and checkpoint_every > 0 and step % checkpoint_every == 0
@@ -1988,7 +2013,11 @@ def train_joint_iql_batches(
                     recipe=recipe,
                     scheduler=scheduler,
                     grad_scaler=scaler,
-                    numerical_stats={**last_stats, "anchor_pending": int(anchor_pending)},
+                    numerical_stats={
+                        **last_stats,
+                        "anchor_pending": int(anchor_pending),
+                        "empty_windows": int(empty_windows),
+                    },
                     interval_totals=global_interval,
                     stream_state=cur_stream_state,
                     export_actor=(
@@ -2048,6 +2077,7 @@ def train_joint_iql_batches(
         "last_flushed_step": last_flushed_step,
         "last_saved_ckpt_step": last_saved_ckpt_step,
         "anchor_pending": anchor_pending,
+        "empty_windows": empty_windows,
         "optimizer_steps": last_stats["optimizer_steps"],
         "skipped_steps": last_stats["skipped_steps"],
         "nonfinite_loss_steps": last_stats["nonfinite_loss_steps"],

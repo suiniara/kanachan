@@ -747,7 +747,7 @@ class TestStructuredV2ReviewFixes(unittest.TestCase):
                 saved = torch.load(Path(tmp) / f"{case_name}_r0.pt", map_location="cpu", weights_only=True)
                 _assert_state_close(saved["grads"], exp_grads, atol=1e-5, rtol=1e-5, path=f"ddp_{case_name}_grads")
                 # AdamW (eps=1e-8) amplifies ~1e-9 FP32 reduction order diffs on near-zero grads to ~1e-5.
-            _assert_iql_state_match(saved["state"], exp_state, atol=1e-4, rtol=1e-4, path=f"ddp_{case_name}_state")
+                _assert_iql_state_match(saved["state"], exp_state, atol=1e-4, rtol=1e-4, path=f"ddp_{case_name}_state")
 
             port_f = _free_port()
             procs_f = [

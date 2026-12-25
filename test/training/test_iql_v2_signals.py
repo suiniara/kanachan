@@ -386,3 +386,55 @@ class TestIQLSignals(unittest.TestCase):
             with StreamingIQLDataset(path, max_prefetch=0) as ds:
                 with self.assertRaisesRegex(RuntimeError, "cross-seat"):
                     list(ds)
+
+    def test_empty_supervision_window_skips_update_and_multifile_rank_not_starved(self):
+        # P1-1: An all-overridden-SKIP IQL window must skip optimizer, scheduler, and EMA.
+        torch.manual_seed(91)
+        model = _model(final_rank_weight=0.0, mc_value_weight=0.0, kl_coef=0.0)
+        opt = build_joint_iql_optimizer(model, base_lr=1e-4, weight_decay=0.0, device=CPU)
+        sched = torch.optim.lr_scheduler.StepLR(opt, step_size=1, gamma=0.5)
+        rec = _recipe(model)
+        b_ambig = _batch().clone()
+        b_ambig["overridden_skip"] = torch.ones(4, dtype=torch.bool)
+        b_real = _batch().clone()
+        b_real["overridden_skip"] = torch.zeros(4, dtype=torch.bool)
+        pre_sd = {k: v.clone() for k, v in model.state_dict().items()}
+
+        res_empty = train_joint_iql_batches(
+            model, [b_ambig], opt, recipe=rec, device=CPU, scheduler=sched,
+            require_optimizer_progress=False,
+        )
+        self.assertEqual(res_empty["empty_windows"], 1)
+        self.assertEqual(res_empty["optimizer_steps"], 0)
+        self.assertEqual(sched.last_epoch, 0)
+        for k, v in pre_sd.items():
+            torch.testing.assert_close(model.state_dict()[k], v, rtol=0, atol=0)
+
+        # Followed by a real window: updates cleanly once.
+        res_mix = train_joint_iql_batches(
+            model, [b_ambig, b_real], opt, recipe=rec, device=CPU, scheduler=sched,
+            require_optimizer_progress=True,
+        )
+        self.assertEqual(res_mix["empty_windows"], 1)
+        self.assertEqual(res_mix["optimizer_steps"], 1)
+        self.assertEqual(sched.last_epoch, 1)
+
+        # P1-2: Multi-file reshuffling must NOT permanently starve a rank whose first pass had 0 groups.
+        with tempfile.TemporaryDirectory() as tmp:
+            p0 = Path(tmp) / "f0.rl.tsv"
+            p1 = Path(tmp) / "f1.rl.tsv"
+            p2 = Path(tmp) / "f2.rl.tsv"
+            p0.write_text("".join(_make_complete_rl_game_lines(seat=0, uuid="A")), encoding="utf-8")
+            p1.write_text("".join(_make_complete_rl_game_lines(seat=1, uuid="A")), encoding="utf-8")
+            p2.write_text("".join(_make_complete_rl_game_lines(seat=0, uuid="B")), encoding="utf-8")
+            with StreamingIQLDataset(
+                [p0, p1, p2], batch_size=1, reservoir_size=4, seed=1,
+                rank=0, world_size=3, max_prefetch=0,
+            ) as ds:
+                seen_per_pass = []
+                for _ in range(3):
+                    batches = list(ds)
+                    seen_per_pass.append(len(batches))
+                    ds.reset_pass()
+                # Pass 2 reshuffles into [0, 2, 1] -> 3 groups -> rank 0 gets group 2!
+                self.assertGreater(max(seen_per_pass), 0)

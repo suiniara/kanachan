@@ -430,3 +430,30 @@ class TestBCSignals(unittest.TestCase):
                 0, [1000, -2000, 0, 0, 1, 0, 19200, 42400, 21400, 16000, 19200, 42400, 21400, 16000]
             )
         )
+
+    def test_max_rounds_zero_and_best_export_respects_progress_guard(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            bc_p = Path(tmp) / "one.bc.tsv"
+            bc_p.write_text("".join(_make_complete_tonpuusen_bc_lines("g0")), encoding="utf-8")
+            self.assertEqual(len(parse_bc_rounds(bc_p, max_rounds=0)), 0)
+            # An empty first window must not export an untrained model.best.kanachan.
+            rounds = [_round(1, grade=0), _round(1, grade=1)]
+            val_rounds = [_round(1, grade=1)]
+            # Pick a seed whose first sampled round is deterministically index 0 (grade=0, empty).
+            seed = next(
+                s for s in range(50)
+                if next(iter(LengthBucketBatchSampler([1, 1], batch_size=1, seed=s))) == [0]
+            )
+            out_dir = Path(tmp) / "ckpt"
+            out_dir.mkdir()
+            model = _model(min_observer_grade=1)
+            opt = torch.optim.SGD((p for p in model.parameters() if p.requires_grad), lr=1e-4)
+            with self.assertRaisesRegex(RuntimeError, "zero effective optimizer updates"):
+                train_trajectory_bc_steps(
+                    model, rounds, opt, batch_size=1, max_steps=1, sampler_seed=seed, device=CPU,
+                    validation_rounds=val_rounds, validation_interval=1,
+                    ckpt_dir=out_dir, checkpoint_every=0,
+                    require_optimizer_progress=True, allow_overlapping_validation=True,
+                )
+            self.assertFalse((out_dir / "model.best.kanachan").exists())
+            self.assertEqual(model.best_validation_nll, math.inf)

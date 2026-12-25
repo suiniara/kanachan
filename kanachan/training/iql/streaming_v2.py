@@ -1067,7 +1067,11 @@ class StreamingIQLDataset:
             self.pass_target_batches = budget // self.batch_size
         else:
             self.pass_target_batches = math.ceil(budget / self.batch_size)
-        self._rank_has_zero_games = self._owned_games_in_pass == 0
+        # Only cache permanent zero-game status for single-file streams; multi-file
+        # streams reshuffle file order per pass so cross-file grouping can change.
+        self._rank_has_zero_games = (
+            self._owned_games_in_pass == 0 and len(self.source_files) == 1
+        )
 
     def _next_reservoir_batch(self, snap: dict[str, Any]) -> dict[str, Tensor] | None:
         needed_pass_transitions = (self.pass_batches_emitted + 1) * self.batch_size
@@ -1602,10 +1606,11 @@ class StreamingIQLDataset:
             self._pending_game = None
             if self.sampling_mode == "shuffle":
                 self._reservoir.length = 0
-            if self._rank_has_zero_games:
+            if self._rank_has_zero_games and len(self.source_files) == 1:
                 self._eof = True
                 self.pass_target_batches = 0
             else:
+                self._rank_has_zero_games = False
                 self._eof = False
                 self.pass_target_batches = None
             self.pass_index += 1
